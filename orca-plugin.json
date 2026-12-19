@@ -1,0 +1,68 @@
+{
+  "manifestVersion": 2,
+  "publisher": "novarave",
+  "id": "model-router",
+  "name": "Multi-Model Dynamic Router",
+  "version": "1.0.0",
+  "description": "Global 4-stage multi-model routing panel (Plan / Build / Review / Ops) with blank-guided setup, EN/ZH bilingual UI, cross-family blind-review checks, deterministic dispatch simulator, native effort filtering, and safe global rule sync.",
+  "author": {
+    "name": "Novarave",
+    "url": "https://github.com/Novarave"
+  },
+  "repository": "https://github.com/Novarave/orca-model-router",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.jpg",
+    "alt": "Multi-Model Dynamic Router 4-stage pipeline diagram: 01 Plan, 02 Build, 03 Review with cross-family verification shield, and 04 Ops"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "model-router",
+        "title": "Model Router",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "active-route",
+        "text": "Router",
+        "icon": "layers",
+        "tone": "accent",
+        "tooltip": "Multi-Model Dynamic Router — click to configure global 4-stage model pools",
+        "command": "model-router.openPanel"
+      }
+    ],
+    "commands": [
+      {
+        "id": "model-router.openPanel",
+        "title": "Model Router: Open Configuration Panel"
+      },
+      {
+        "id": "model-router.syncNow",
+        "title": "Model Router: Sync Global Routing Files Now"
+      },
+      {
+        "id": "model-router.removeManagedBlocks",
+        "title": "Model Router: Remove Managed Global Rule Blocks (Pre-Uninstall Cleanup)"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

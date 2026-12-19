@@ -1,0 +1,351 @@
+// Domain unit tests + automated privacy & depersonalization repository scanner.
+import fs from 'node:fs'
+import path from 'node:path'
+import { assert, test } from 'orca/testing'
+import {
+  BUILTIN_MODEL_OPTIONS,
+  CLAUDE_SUPPORTED_EFFORTS,
+  DEEPSEEK_V4_EFFORTS,
+  GEMINI_XHIGH_EFFORTS,
+  GLM52_EFFORTS,
+  KIMI_K3_EFFORTS,
+  autoFillDraftFromDiscoveredModels,
+  buildDecisionTable,
+  buildDispatchMap,
+  buildDispatchTarget,
+  coerceEffortForModel,
+  computeRouteAlerts,
+  configsEqual,
+  createEmptyConfig,
+  evaluateCrossFamilyWarnings,
+  getSupportedEffortsForModel,
+  inferHermesNativeEfforts,
+  inferModelFamily,
+  isConfigAllEmpty,
+  isSameModelFamily,
+  resolveL3PlanModel,
+  resolveStageRoute,
+  validateModelId,
+  type ModelOption,
+  type RoutingConfig
+} from './types'
+
+const SAMPLE_DISCOVERED: ModelOption[] = [
+  {
+    value: 'antigravity/gemini-2.5-pro',
+    label: 'antigravity / gemini-2.5-pro',
+    family: 'gemini',
+    shortName: 'gemini-2.5-pro',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    tier: 2
+  },
+  {
+    value: 'antigravity/gemini-2.5-flash',
+    label: 'antigravity / gemini-2.5-flash',
+    family: 'gemini',
+    shortName: 'gemini-2.5-flash',
+    supportedEfforts: ['low', 'medium', 'high'],
+    tier: 1
+  },
+  {
+    value: 'codex/gpt-5',
+    label: 'codex / gpt-5',
+    family: 'openai',
+    shortName: 'gpt-5',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    tier: 3
+  },
+  {
+    value: 'claude/claude-opus-4',
+    label: 'claude / claude-opus-4',
+    family: 'claude',
+    shortName: 'claude-opus-4',
+    supportedEfforts: ['low', 'medium', 'high'],
+    tier: 3
+  }
+]
+
+test('blank config defaults to empty 4 stages, locale en, and zero builtin models', () => {
+  assert.equal(BUILTIN_MODEL_OPTIONS.length, 0)
+  const blank = createEmptyConfig('en', 1700000000000)
+  assert.equal(blank.schemaVersion, 3)
+  assert.equal(blank.locale, 'en')
+  assert.equal(blank.syncGlobalRules, true)
+  assert.equal(isConfigAllEmpty(blank.stages), true)
+  assert.equal(blank.stages.plan.models.length, 0)
+  assert.equal(blank.stages.build.models.length, 0)
+  assert.equal(blank.stages.review.models.length, 0)
+  assert.equal(blank.stages.ops.models.length, 0)
+  assert.equal(resolveL3PlanModel(blank.stages.plan), null)
+  assert.equal(evaluateCrossFamilyWarnings(blank.stages, 'en').length, 0)
+
+  const blankZh = createEmptyConfig('zh', 1700000000000)
+  assert.equal(blankZh.locale, 'zh')
+  assert.equal(configsEqual(blank, blankZh), false)
+  assert.equal(configsEqual(blank, blankZh, { compareLocale: false }), true)
+})
+
+test('autoFillDraftFromDiscoveredModels builds cross-family Build/Review draft dynamically', () => {
+  const emptyStages = autoFillDraftFromDiscoveredModels([])
+  assert.equal(isConfigAllEmpty(emptyStages), true)
+
+  const filled = autoFillDraftFromDiscoveredModels(SAMPLE_DISCOVERED)
+  assert.equal(isConfigAllEmpty(filled), false)
+  assert.ok(filled.plan.models.length >= 1)
+  assert.ok(filled.build.models.length >= 1)
+  assert.ok(filled.review.models.length >= 2)
+  assert.ok(filled.ops.models.length >= 1)
+
+  const buildPrimary = filled.build.models[0]!.model
+  for (const rev of filled.review.models) {
+    assert.equal(isSameModelFamily(buildPrimary, rev.model), false)
+  }
+  assert.equal(evaluateCrossFamilyWarnings(filled, 'en').filter((w) => w.severity === 'error').length, 0)
+  assert.equal(filled.ops.models[0]!.model, 'antigravity/gemini-2.5-flash')
+})
+
+test('validateModelId enforces strict safe identifiers and rejects injection characters', () => {
+  assert.equal(validateModelId('codex/gpt-5').ok, true)
+  assert.equal(validateModelId('hermes/openrouter/deepseek-v4:free').ok, true)
+  assert.equal(validateModelId('').ok, false)
+  assert.equal(validateModelId('  codex/gpt-5').ok, false)
+  assert.equal(validateModelId('/codex/gpt-5').ok, false)
+  assert.equal(validateModelId('codex//gpt-5').ok, false)
+  assert.equal(validateModelId('codex/gpt-5`rm -rf`').ok, false)
+  assert.equal(validateModelId('codex/gpt-5<!--x-->').ok, false)
+  assert.equal(validateModelId('__custom__').ok, false)
+})
+
+test('model family inference prioritizes leaf model slug over relay prefixes', () => {
+  assert.equal(inferModelFamily('claude/claude-sonnet-4'), 'claude')
+  assert.equal(inferModelFamily('codex/gpt-5'), 'openai')
+  assert.equal(inferModelFamily('openai/o3'), 'openai')
+  assert.equal(inferModelFamily('antigravity/gemini-2.5-pro'), 'gemini')
+  assert.equal(inferModelFamily('hermes/provider/deepseek-v4'), 'deepseek')
+  assert.equal(inferModelFamily('hermes/provider/kimi-k2'), 'kimi')
+  assert.equal(inferModelFamily('hermes/provider/glm-5.4'), 'glm')
+  assert.equal(inferModelFamily('hermes/provider/qwen-3-coder'), 'qwen')
+  assert.equal(inferModelFamily('hermes/provider/minimax-m1'), 'minimax')
+  assert.equal(inferModelFamily('openrouter/meta-llama-4-70b'), 'llama')
+  assert.equal(inferModelFamily('openrouter/mistral-large'), 'mistral')
+  assert.equal(inferModelFamily('openrouter/grok-3'), 'grok')
+  assert.equal(inferModelFamily('local/my-custom-model'), 'custom')
+
+  // P2-2: relay/channel prefix must not override leaf model family
+  assert.equal(inferModelFamily('openai-proxy/claude-sonnet-4'), 'claude')
+  assert.equal(inferModelFamily('custom/openai-proxy/claude-sonnet'), 'claude')
+  assert.equal(inferModelFamily('hermes/gemini-relay/cn:deepseek-v4-chat'), 'deepseek')
+  assert.equal(inferModelFamily('codex/custom-internal-v1'), 'openai')
+})
+
+test('autoFillDraftFromDiscoveredModels skips fromConfigFallback entries', () => {
+  const onlyFallback: ModelOption[] = [
+    {
+      value: 'custom/old-model',
+      label: 'custom/old-model',
+      family: 'custom',
+      shortName: 'old-model',
+      fromConfigFallback: true
+    }
+  ]
+  const filledFromFallback = autoFillDraftFromDiscoveredModels(onlyFallback)
+  assert.equal(isConfigAllEmpty(filledFromFallback), true)
+
+  const mixed: ModelOption[] = [
+    ...onlyFallback,
+    SAMPLE_DISCOVERED[0]!,
+    SAMPLE_DISCOVERED[2]!
+  ]
+  const filledMixed = autoFillDraftFromDiscoveredModels(mixed)
+  assert.equal(isConfigAllEmpty(filledMixed), false)
+  const allPicked = [
+    ...filledMixed.plan.models,
+    ...filledMixed.build.models,
+    ...filledMixed.review.models,
+    ...filledMixed.ops.models
+  ].map((m) => m.model)
+  assert.equal(allPicked.includes('custom/old-model'), false)
+})
+
+test('native effort inference and ladder coercion behave deterministically', () => {
+  assert.deepEqual(inferHermesNativeEfforts('hermes/p/gemini-2.5-pro'), GEMINI_XHIGH_EFFORTS)
+  assert.deepEqual(inferHermesNativeEfforts('hermes/p/claude-sonnet-4'), CLAUDE_SUPPORTED_EFFORTS)
+  assert.deepEqual(inferHermesNativeEfforts('hermes/p/deepseek-v4-chat'), DEEPSEEK_V4_EFFORTS)
+  assert.deepEqual(inferHermesNativeEfforts('hermes/p/kimi-k3-pro'), KIMI_K3_EFFORTS)
+  assert.deepEqual(inferHermesNativeEfforts('hermes/p/glm-5.2'), GLM52_EFFORTS)
+
+  assert.equal(coerceEffortForModel('xhigh', 'hermes/p/deepseek-v4-chat'), 'max')
+  assert.equal(coerceEffortForModel('medium', 'hermes/p/kimi-k3-pro'), 'high')
+  assert.equal(coerceEffortForModel('ultra', 'claude/claude-opus-4', SAMPLE_DISCOVERED), 'high')
+  assert.equal(
+    coerceEffortForModel('high', 'custom/none-only', [
+      { value: 'custom/none-only', label: 'none', family: 'custom', shortName: 'none', supportedEfforts: ['none'] }
+    ]),
+    'default'
+  )
+  assert.deepEqual(getSupportedEffortsForModel('hermes/p/claude-opus-4'), CLAUDE_SUPPORTED_EFFORTS)
+})
+
+test('buildDispatchTarget maps orca agents, hermes providers, and custom models accurately', () => {
+  const orcaTarget = buildDispatchTarget({ model: 'codex/gpt-5', effort: 'high' })
+  assert.equal(orcaTarget.cli, 'orca')
+  assert.equal(orcaTarget.executable, true)
+  assert.equal(orcaTarget.agent, 'codex')
+  assert.equal(orcaTarget.effortFlag, '--effort high')
+  assert.ok(orcaTarget.commandTemplate?.includes('--agent codex --model gpt-5 --effort high'))
+
+  const claudeTarget = buildDispatchTarget({ model: 'claude/claude-sonnet-4', effort: 'default' })
+  assert.equal(claudeTarget.cli, 'orca')
+  assert.equal(claudeTarget.executable, true)
+  assert.equal(claudeTarget.effortFlag, null)
+
+  const hermesTarget = buildDispatchTarget({ model: 'hermes/openrouter/deepseek-v4', effort: 'max' })
+  assert.equal(hermesTarget.cli, 'hermes')
+  assert.equal(hermesTarget.executable, true)
+  assert.equal(hermesTarget.provider, 'openrouter')
+  assert.equal(hermesTarget.effortFlag, '--reasoning max')
+  assert.ok(hermesTarget.commandTemplate?.includes('--provider openrouter -m deepseek-v4 --reasoning max'))
+
+  const customTarget = buildDispatchTarget({ model: 'ollama/qwen3:32b', effort: 'medium' })
+  assert.equal(customTarget.cli, 'custom')
+  assert.equal(customTarget.executable, false)
+  assert.equal(customTarget.commandTemplate, null)
+})
+
+test('resolveStageRoute handles blank stages, L0 skip, L2 parallel split, and L3 arch review gate', () => {
+  const blank = createEmptyConfig('en', 1700000000000)
+  const blankBuild = resolveStageRoute(blank, { stage: 'build', risk: 'L2' })
+  assert.equal(blankBuild.dispatchNow.length, 0)
+  assert.ok(blankBuild.blocked && blankBuild.blocked.includes('no models configured'))
+
+  const blankL0 = resolveStageRoute(blank, { stage: 'build', risk: 'L0' })
+  assert.equal(blankL0.blocked, null)
+  assert.equal(blankL0.dispatchNow.length, 0)
+
+  const stages = autoFillDraftFromDiscoveredModels(SAMPLE_DISCOVERED)
+  const cfg: RoutingConfig = {
+    schemaVersion: 3,
+    locale: 'en',
+    syncGlobalRules: true,
+    updatedAt: 1700000000000,
+    stages,
+    dispatch: buildDispatchMap(stages)
+  }
+
+  const l3Plan = resolveStageRoute(cfg, { stage: 'plan', risk: 'L3' }, SAMPLE_DISCOVERED)
+  assert.equal(l3Plan.blocked, null)
+  assert.equal(l3Plan.dispatchNow.length, 2)
+  assert.equal(l3Plan.dispatchNow[1]!.role, 'arch_reviewer')
+
+  const l3Review = resolveStageRoute(cfg, { stage: 'review', risk: 'L3' }, SAMPLE_DISCOVERED)
+  assert.equal(l3Review.blocked, null)
+  assert.equal(l3Review.dispatchNow.length, 2)
+
+  // Same-family review block + L3 plan alert
+  const sameFamCfg: RoutingConfig = {
+    ...cfg,
+    stages: {
+      ...cfg.stages,
+      plan: { strategy: 'primary_fallback', models: [{ model: 'claude/claude-opus-4', effort: 'high' }], note: '' },
+      build: { strategy: 'primary_fallback', models: [{ model: 'claude/claude-sonnet-4', effort: 'high' }], note: '' },
+      review: { strategy: 'risk_tiered', models: [{ model: 'claude/claude-opus-4', effort: 'high' }], note: '' }
+    }
+  }
+  const blockedPlanL3 = resolveStageRoute(sameFamCfg, { stage: 'plan', risk: 'L3' })
+  assert.ok(blockedPlanL3.blocked !== null)
+  const blockedRev = resolveStageRoute(sameFamCfg, { stage: 'review', risk: 'L2' })
+  assert.ok(blockedRev.blocked !== null)
+  const alerts = computeRouteAlerts(sameFamCfg, { hermesAccounts: [] })
+  assert.ok(alerts.some((a) => a.id === 'plan_l3_same_family'))
+
+  const table = buildDecisionTable(cfg, SAMPLE_DISCOVERED)
+  assert.ok(table.rows.length >= 5)
+})
+
+const HYGIENE_CHECKS: ReadonlyArray<{ name: string; re: RegExp }> = [
+  {
+    name: 'hardcoded OS home path',
+    re: new RegExp('(?:\\/Users\\/|\\/home\\/|[A-Za-z]:\\\\Users\\\\)[A-Za-z0-9._-]+')
+  },
+  {
+    name: 'private LAN IP',
+    re: new RegExp('\\b(?:192\\.168\\.|10\\.0\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.)\\d{1,3}\\b')
+  },
+  {
+    name: 'email address',
+    re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/
+  },
+  {
+    name: 'secret key prefix',
+    re: /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{8,})\b/
+  }
+]
+
+function scanTextForHygieneViolations(relPath: string, content: string): string[] {
+  const hits: string[] = []
+  const lines = content.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!
+    for (const { name, re } of HYGIENE_CHECKS) {
+      if (re.test(line)) {
+        // Strictly report path:line [category] only — never echo matched secret/PII text
+        hits.push(`${relPath}:${i + 1} [${name}]`)
+      }
+    }
+  }
+  return hits
+}
+
+test('hygiene scanner reports only path:line [category] and never echoes matched secret text', () => {
+  const fakeSecret = ['sk', 'synthetic99999999'].join('-')
+  const synthetic = `const ok = true\nconst leaked = "${fakeSecret}"\n`
+  const violations = scanTextForHygieneViolations('synthetic.ts', synthetic)
+  assert.deepEqual(violations, ['synthetic.ts:2 [secret key prefix]'])
+  assert.equal(violations.some((v) => v.includes(fakeSecret)), false)
+})
+
+test('public repository hygiene scan: zero hardcoded home paths, LAN IPs, emails, secrets, symlinks, or binaries', () => {
+  const repoRoot = path.resolve(process.cwd())
+
+  const textFiles: string[] = []
+  const symlinks: string[] = []
+  const binaries: string[] = []
+
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === '.orca' || entry.name === 'node_modules') {
+        continue
+      }
+      const fullPath = path.join(dir, entry.name)
+      const relPath = path.relative(repoRoot, fullPath)
+      if (entry.isSymbolicLink()) {
+        symlinks.push(relPath)
+        continue
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath)
+        continue
+      }
+      if (/\.(ts|tsx|md|json)$/i.test(entry.name)) {
+        textFiles.push(fullPath)
+      } else if (!/\.(png|svg|jpg|jpeg|webp)$/i.test(entry.name) && entry.name !== 'LICENSE' && entry.name !== '.gitignore') {
+        const stat = fs.statSync(fullPath)
+        if ((stat.mode & 0o111) !== 0) {
+          binaries.push(relPath)
+        }
+      }
+    }
+  }
+  walk(repoRoot)
+  assert.ok(textFiles.length >= 10, 'Expected at least 10 repo files to scan')
+  assert.deepEqual(symlinks, [], 'Repository must not contain symlinks')
+  assert.deepEqual(binaries, [], 'Repository must not contain executable binaries')
+
+  const hits: string[] = []
+  for (const filePath of textFiles) {
+    const content = fs.readFileSync(filePath, 'utf8')
+    const relPath = path.relative(repoRoot, filePath)
+    hits.push(...scanTextForHygieneViolations(relPath, content))
+  }
+  assert.deepEqual(hits, [])
+})
