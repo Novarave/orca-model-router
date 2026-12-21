@@ -23,11 +23,13 @@ import {
 import {
   CUSTOM_MODEL_SENTINEL,
   MAX_MODELS_PER_STAGE,
-  MAX_NOTE_LENGTH,
   STAGE_META,
   STAGE_ORDER,
   coerceEffortForModel,
+  computeHeaderQuotaSummary,
   evaluateCrossFamilyWarnings,
+  generateStageNote,
+  getAutoNoteHint,
   getEffortOptionsForModel,
   getStageTitle,
   getStrategyMeta,
@@ -57,7 +59,6 @@ import {
   handleEffortChange,
   handleModelSelect,
   handleMoveModelUp,
-  handleNoteChange,
   handleRefreshDiagnostics,
   handleRemoveManagedBlocks,
   handleRemoveModel,
@@ -65,6 +66,7 @@ import {
   handleStrategyChange,
   handleSyncNow,
   handleSyncToggle,
+  handleTabChange,
   handleToggleLocale,
   loadSnapshot,
   validateCustomRowValue
@@ -129,11 +131,23 @@ export function renderPanelHeader(
   dirty: boolean
 ): OrcaNode {
   const statusBadge = getSyncStatusBadge(saving, dirty, snapshot.diagnostics.syncState, locale)
+  const quotaSummary = computeHeaderQuotaSummary(snapshot.diagnostics, locale)
   return (
     <Stack gap="none">
       <Row justify="between" align="center" gap="xs" wrap={true}>
         <Heading level={3}>{pickText(locale, 'Model Router', '多模型动态路由')}</Heading>
-        <Row gap="xs" align="center">
+        <Row gap="xs" align="center" wrap={true}>
+          {quotaSummary ? (
+            <Button
+              size="xs"
+              variant="outline"
+              tone={quotaSummary.tone}
+              tooltip={quotaSummary.tooltip}
+              onPress={() => handleTabChange('status')}
+            >
+              {quotaSummary.label}
+            </Button>
+          ) : null}
           <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
           <Button
             size="xs"
@@ -551,7 +565,6 @@ export function renderStagesTab(params: {
     (item) => item.fromConfigFallback !== true
   ).length
   const allEmpty = isConfigAllEmpty(draft.stages)
-  const hasAnyNote = STAGE_ORDER.some((stageId) => draft.stages[stageId].note.trim().length > 0)
   const showSyncNowButton =
     (diagnostics.syncState === 'stale_rules' || diagnostics.syncState === 'partial_failure') &&
     !dirty &&
@@ -672,6 +685,10 @@ export function renderStagesTab(params: {
                     'Unassigned — click "+ Add Model" to configure.',
                     '未分配 — 点击右上角「+ 添加模型」配置。'
                   )}
+                </Text>
+              ) : stage.models.length > 0 ? (
+                <Text size="xs" muted={true}>
+                  {generateStageNote(stage.models, locale)}
                 </Text>
               ) : null}
 
@@ -905,7 +922,7 @@ export function renderStagesTab(params: {
             size="sm"
             variant="outline"
             icon="delete"
-            disabled={saving || (allEmpty && !hasAnyNote)}
+            disabled={saving || allEmpty}
             onPress={handleClearAll}
           >
             {pickText(locale, 'Clear All', '清空全部')}
@@ -970,6 +987,7 @@ export function renderStagesTab(params: {
             {STAGE_ORDER.map((stageId, idx) => {
               const stageTitle = getStageTitle(stageId, locale)
               const stage = draft.stages[stageId]
+              const autoNote = generateStageNote(stage.models, locale)
               return (
                 <Stack key={`note-${stageId}`} gap="xs">
                   {idx > 0 ? <Separator /> : null}
@@ -981,19 +999,12 @@ export function renderStagesTab(params: {
                       {formatStageFamilySummary(stage.models, locale)}
                     </Text>
                   </Row>
-                  <Input
-                    label={pickText(locale, `${stageTitle} note`, `${stageTitle}备注`)}
-                    labelHidden={true}
-                    placeholder={pickText(
-                      locale,
-                      'Optional dispatch note for this stage',
-                      '可选备注，供派发时参考'
-                    )}
-                    maxLength={MAX_NOTE_LENGTH}
-                    value={stage.note}
-                    disabled={saving}
-                    onChange={(value) => handleNoteChange(stageId, value)}
-                  />
+                  <Text size="xs">
+                    {autoNote || pickText(locale, 'Unassigned', '未分配')}
+                  </Text>
+                  <Text muted={true} size="xs">
+                    {getAutoNoteHint(locale)}
+                  </Text>
                 </Stack>
               )
             })}

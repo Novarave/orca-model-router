@@ -1,0 +1,942 @@
+// Pure bilingual renderer for the Live Route Monitor tab (Live / 实时监控).
+// Never defines custom JSX tags; strictly imports only 'orca', '../types', '../live/types', '../live/classifier' (zero-IO), and sibling panel modules.
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  EmptyState,
+  RelativeTime,
+  Row,
+  Separator,
+  Spinner,
+  Stack,
+  Text,
+  type OrcaNode,
+  type Tone
+} from 'orca'
+import {
+  plainAgentTypeLabel,
+  plainDispatchState,
+  plainDispatchVerdict,
+  plainToolActivity,
+  stripMarkdownForSnippet
+} from '../live/classifier'
+import type {
+  LiveAgentSession,
+  LiveDispatchRecord,
+  LiveHermesProcess,
+  LiveMonitorSnapshot,
+  LiveWorkspaceView
+} from '../live/types'
+import { pickText, type StageId, type UiLocale } from '../types'
+import {
+  handleLiveScopeChange,
+  handleLiveSelectPane,
+  handleLiveSelectWorkspace,
+  handleLiveUnpinChat,
+  loadLiveSnapshot
+} from './actions-helpers'
+import {
+  pickMostRecentActiveAgent,
+  resolveVisibleWorkspaceAgents,
+  type LiveScope
+} from './state'
+
+const STAGE_PILL_LABEL: Record<UiLocale, Record<StageId, string>> = {
+  en: {
+    plan: '1. Plan & Architect',
+    build: '2. Build & Fix',
+    review: '3. Review & Gate',
+    ops: '4. Ops & Deploy'
+  },
+  zh: {
+    plan: '① 需求架构',
+    build: '② 开发修复',
+    review: '③ 审核终审',
+    ops: '④ 杂活部署'
+  }
+}
+
+function isValidTimestamp(ts: number | null | undefined): ts is number {
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0
+}
+
+function formatDuration(ms: number | null | undefined, locale: UiLocale): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    return '—'
+  }
+  const totalSec = Math.floor(ms / 1000)
+  if (totalSec < 60) {
+    return pickText(locale, `${totalSec}s`, `${totalSec} 秒`)
+  }
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  if (mins < 60) {
+    return secs > 0
+      ? pickText(locale, `${mins}m ${secs}s`, `${mins} 分 ${secs} 秒`)
+      : pickText(locale, `${mins}m`, `${mins} 分钟`)
+  }
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0
+    ? pickText(locale, `${hours}h ${remMins}m`, `${hours} 小时 ${remMins} 分`)
+    : pickText(locale, `${hours}h`, `${hours} 小时`)
+}
+
+function truncatePlainText(text: string, maxChars: number): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim()
+  if (!cleaned) return ''
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, maxChars).trimEnd()}…`
+}
+
+function truncateTabTitle(text: string, maxChars = 12): string {
+  const cleaned = stripMarkdownForSnippet(text).trim()
+  if (!cleaned) return ''
+  const withoutVerdict = cleaned
+    .replace(/^(?:APPROVED|PASS|NEEDS[_ -]?FIX|BLOCK|ESCALATION)\s*[｜|:：，,\-—]\s*/i, '')
+    .trim()
+  const candidate = withoutVerdict || cleaned
+  if (candidate.length <= maxChars) {
+    return candidate
+  }
+  return `${candidate.slice(0, maxChars).trimEnd()}…`
+}
+
+function formatWorkspacePlainStatus(
+  ws: LiveWorkspaceView,
+  locale: UiLocale
+): { text: string; tone: Tone } {
+  if (ws.stalledCount > 0) {
+    return { text: pickText(locale, 'May Be Stalled', '可能卡住了'), tone: 'danger' }
+  }
+  if (ws.waitingCount > 0) {
+    return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'warning' }
+  }
+  if (ws.activeAgentCount > 0) {
+    return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
+  }
+  return { text: pickText(locale, 'Idle', '空闲'), tone: 'neutral' }
+}
+
+function formatWorkspaceSubtitle(ws: LiveWorkspaceView, locale: UiLocale): string {
+  const cleanBranch = ws.branch.replace(/^refs\/heads\//, '').trim()
+  if (cleanBranch) {
+    return pickText(
+      locale,
+      `Repo ${ws.repo} · Branch ${cleanBranch}`,
+      `仓库 ${ws.repo} · 分支 ${cleanBranch}`
+    )
+  }
+  return pickText(locale, `Group ${ws.repo}`, `所属分组 ${ws.repo}`)
+}
+
+function formatAgentPlainStatus(
+  agent: LiveAgentSession,
+  locale: UiLocale
+): { text: string; tone: Tone } {
+  if (agent.stallLevel !== 'none') {
+    return { text: pickText(locale, 'May Be Stalled', '可能卡住了'), tone: 'danger' }
+  }
+  switch (agent.state) {
+    case 'working':
+      return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
+    case 'waiting':
+    case 'blocked':
+      return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'warning' }
+    case 'done':
+      return { text: pickText(locale, 'Done', '已结束'), tone: 'success' }
+  }
+}
+
+function formatDispatchStatusTone(statusText: string): Tone {
+  if (
+    statusText === 'Passed' ||
+    statusText === 'Completed' ||
+    statusText === '已通过' ||
+    statusText === '已完成'
+  ) {
+    return 'success'
+  }
+  if (statusText === 'Running' || statusText === '进行中') return 'accent'
+  if (
+    statusText === 'Needs Fix' ||
+    statusText === 'Waiting on You' ||
+    statusText === '需要修改' ||
+    statusText === '等你确认'
+  ) {
+    return 'warning'
+  }
+  if (
+    statusText === 'Blocked' ||
+    statusText === 'Failed' ||
+    statusText === 'Escalated' ||
+    statusText === '被打回' ||
+    statusText === '已失败' ||
+    statusText === '需要处理'
+  ) {
+    return 'danger'
+  }
+  return 'neutral'
+}
+
+function resolveDisplayedWorkspace(
+  snapshot: LiveMonitorSnapshot,
+  scope: LiveScope,
+  selectedWorkspaceId: string | null
+): LiveWorkspaceView | null {
+  if (snapshot.workspaces.length === 0) return null
+  if (scope === 'current') {
+    return snapshot.workspaces.find((w) => w.isFocused) ?? null
+  }
+  if (selectedWorkspaceId) {
+    const picked = snapshot.workspaces.find((w) => w.worktreeId === selectedWorkspaceId)
+    if (picked) return picked
+  }
+  return snapshot.workspaces.find((w) => w.isFocused) ?? snapshot.workspaces[0] ?? null
+}
+
+function resolveSelectedAgent(
+  visibleAgents: readonly LiveAgentSession[],
+  selectedPaneKey: string | null
+): LiveAgentSession | null {
+  if (visibleAgents.length === 0) return null
+  if (selectedPaneKey) {
+    const picked = visibleAgents.find((a) => a.paneKey === selectedPaneKey)
+    if (picked) return picked
+  }
+  return pickMostRecentActiveAgent(visibleAgents)
+}
+
+function formatChatTabLabel(
+  agent: LiveAgentSession,
+  index: number,
+  workspace: LiveWorkspaceView,
+  locale: UiLocale
+): string {
+  const wsNameLower = workspace.displayName.trim().toLowerCase()
+  let title = ''
+  const conv = agent.conversationName?.trim() ?? ''
+  if (conv && conv.toLowerCase() !== wsNameLower) {
+    title = truncateTabTitle(conv, 12)
+  }
+  if (!title && agent.promptSnippet) {
+    title = truncateTabTitle(agent.promptSnippet, 12)
+  }
+  if (!title && agent.linkedDispatchId) {
+    const linked = workspace.dispatches.find((d) => d.dispatchId === agent.linkedDispatchId)
+    if (linked?.subjectSnippet) {
+      title = truncateTabTitle(linked.subjectSnippet, 12)
+    }
+  }
+  if (!title) {
+    title = agent.isChild
+      ? pickText(locale, 'Sub-chat', '子会话')
+      : index === 0
+        ? pickText(locale, 'Main chat', '主聊天')
+        : pickText(locale, `Chat #${index + 1}`, `聊天 #${index + 1}`)
+  }
+  return title
+}
+
+function renderProjectSummaryCard(
+  workspace: LiveWorkspaceView,
+  visibleAgents: readonly LiveAgentSession[],
+  locale: UiLocale
+): OrcaNode {
+  const statusBadge = formatWorkspacePlainStatus(workspace, locale)
+  const runningChatCount = visibleAgents.filter((a) => a.state === 'working').length
+  return (
+    <Card title={workspace.displayName} description={formatWorkspaceSubtitle(workspace, locale)}>
+      <Row justify="between" align="center" gap="xs" wrap={true}>
+        <Text size="xs" muted={true}>
+          {pickText(
+            locale,
+            `${runningChatCount} active chat(s)`,
+            `${runningChatCount} 个聊天在运行`
+          )}
+        </Text>
+        <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+      </Row>
+    </Card>
+  )
+}
+
+function renderCurrentChatCard(
+  workspace: LiveWorkspaceView,
+  visibleAgents: readonly LiveAgentSession[],
+  selected: LiveAgentSession | null,
+  chatPinned: boolean,
+  locale: UiLocale
+): OrcaNode {
+  if (!selected) {
+    return (
+      <Card title={pickText(locale, 'Most Recent Chat', '最近有动静的聊天')}>
+        <Text size="xs" muted={true}>
+          {pickText(
+            locale,
+            'No active chats in this project yet.',
+            '当前项目还没有正在进行的聊天'
+          )}
+        </Text>
+      </Card>
+    )
+  }
+
+  const agentStatus = formatAgentPlainStatus(selected, locale)
+  const baseActivity = plainToolActivity(selected.toolName, locale)
+  const paramSummary =
+    selected.toolName && selected.toolInputSnippet
+      ? truncatePlainText(selected.toolInputSnippet, 80)
+      : ''
+  const activityLine =
+    selected.state === 'done'
+      ? pickText(locale, 'Idle — waiting for your next message', '没有在运行，等你说下一句')
+      : paramSummary
+        ? locale === 'zh'
+          ? `${baseActivity}：${paramSummary}`
+          : `${baseActivity}: ${paramSummary}`
+        : baseActivity
+
+  const cleanedPrompt = selected.promptSnippet ? stripMarkdownForSnippet(selected.promptSnippet) : ''
+  const cleanedLastMessage = selected.lastMessageSnippet
+    ? stripMarkdownForSnippet(selected.lastMessageSnippet)
+    : ''
+
+  return (
+    <Card
+      title={
+        chatPinned
+          ? pickText(locale, 'Selected Chat', '当前聊天')
+          : pickText(locale, 'Most Recent Chat', '最近有动静的聊天')
+      }
+    >
+      <Stack gap="xs">
+        {visibleAgents.length > 1 ? (
+          <Row gap="xs" wrap={true} align="center">
+            {visibleAgents.map((agent, idx) => {
+              const isSelected = agent.paneKey === selected.paneKey
+              return (
+                <Button
+                  key={agent.paneKey}
+                  size="xs"
+                  variant={isSelected ? 'solid' : 'outline'}
+                  tone={isSelected ? 'accent' : 'neutral'}
+                  onPress={() => handleLiveSelectPane(agent.paneKey)}
+                >
+                  {formatChatTabLabel(agent, idx, workspace, locale)}
+                </Button>
+              )
+            })}
+            {chatPinned ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                tone="neutral"
+                onPress={() => handleLiveUnpinChat()}
+              >
+                {pickText(locale, 'Auto-Follow', '自动跟随')}
+              </Button>
+            ) : null}
+          </Row>
+        ) : null}
+
+        {!chatPinned && visibleAgents.length > 1 ? (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              'Showing the most recently active chat; click a tab above to pin one.',
+              'Orca 不提供正在看哪个聊天，这里显示最近有动静的；点上方标签可固定看某一个'
+            )}
+          </Text>
+        ) : null}
+
+        {selected.stallLevel !== 'none' ? (
+          <Text size="xs" weight="medium">
+            {pickText(
+              locale,
+              `No progress for ${formatDuration(selected.idleMs, locale)} — may be stalled`,
+              `已经 ${formatDuration(selected.idleMs, locale)} 没有新动静，可能卡住了`
+            )}
+          </Text>
+        ) : null}
+
+        <Text size="xs">
+          {pickText(
+            locale,
+            `Agent: ${plainAgentTypeLabel(selected.agentType, locale)}`,
+            `哪个 AI：${plainAgentTypeLabel(selected.agentType, locale)}`
+          )}
+        </Text>
+
+        <Row gap="xs" align="center" wrap={true}>
+          <Text size="xs">
+            {pickText(locale, `Status: ${agentStatus.text}`, `状态：${agentStatus.text}`)}
+          </Text>
+          <Badge tone={agentStatus.tone}>{agentStatus.text}</Badge>
+        </Row>
+
+        <Text size="xs">
+          {pickText(locale, `Activity: ${activityLine}`, `正在做什么：${activityLine}`)}
+        </Text>
+
+        {isValidTimestamp(selected.stateStartedAt) ? (
+          <Row gap="none" align="center">
+            <Text size="xs" muted={true}>
+              {pickText(locale, 'Elapsed: ', '已进行：')}
+            </Text>
+            <RelativeTime at={selected.stateStartedAt} format="duration" muted={true} />
+          </Row>
+        ) : null}
+
+        {cleanedPrompt ? (
+          <Stack gap="none">
+            <Separator />
+            <Text size="xs" muted={true}>
+              {pickText(locale, `Task: ${cleanedPrompt}`, `任务：${cleanedPrompt}`)}
+            </Text>
+          </Stack>
+        ) : null}
+
+        {cleanedLastMessage ? (
+          <Stack gap="none">
+            <Separator />
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                `Latest reply: ${cleanedLastMessage}`,
+                `最新回复：${cleanedLastMessage}`
+              )}
+            </Text>
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function formatStageDispatchLine(workspace: LiveWorkspaceView, locale: UiLocale): string | null {
+  const assessment = workspace.activeStageAssessment
+  const isStageDispatch =
+    assessment.stageDispatch === true || assessment.reason.startsWith('stage-dispatch')
+  if (!isStageDispatch) {
+    return null
+  }
+  const stageLabel = assessment.stage ? STAGE_PILL_LABEL[locale][assessment.stage] : null
+  const model = assessment.matchedModel?.trim() || null
+  if (stageLabel && model) {
+    return pickText(
+      locale,
+      `Active stage-dispatch: ${stageLabel} · ${model}`,
+      `正在按流程派发：${stageLabel} · 用 ${model}`
+    )
+  }
+  if (stageLabel) {
+    return pickText(locale, `Active stage-dispatch: ${stageLabel}`, `正在按流程派发：${stageLabel}`)
+  }
+  if (model) {
+    return pickText(locale, `Active stage-dispatch: ${model}`, `正在按流程派发：用 ${model}`)
+  }
+  return null
+}
+
+function isLiveChildDispatch(item: LiveDispatchRecord): boolean {
+  const livenessLower = (item.liveness ?? '').toLowerCase()
+  const stateLower = item.state.toLowerCase()
+  const stageLower = (item.stage ?? '').toLowerCase()
+  if (
+    livenessLower === 'exited' ||
+    stageLower === 'settled' ||
+    stateLower === 'succeeded' ||
+    stateLower === 'failed' ||
+    stateLower === 'stopped' ||
+    stateLower === 'cancelled' ||
+    stateLower === 'completed'
+  ) {
+    return false
+  }
+  if (livenessLower === 'live') {
+    return true
+  }
+  return (
+    stateLower === 'ready' ||
+    stateLower === 'running' ||
+    stateLower === 'working' ||
+    stateLower === 'starting'
+  )
+}
+
+function formatChildTaskLabel(
+  item: LiveDispatchRecord,
+  allWorkspaces: readonly LiveWorkspaceView[],
+  locale: UiLocale
+): string {
+  if (item.workspace) {
+    const matchedWs = allWorkspaces.find((w) => w.worktreeId === item.workspace)
+    if (matchedWs?.displayName.trim()) {
+      return matchedWs.displayName.trim()
+    }
+    const pathPart = item.workspace.includes('::')
+      ? item.workspace.split('::').slice(1).join('::')
+      : item.workspace
+    const base = pathPart.split(/[\\/]/).filter(Boolean).pop()?.trim()
+    if (base) {
+      return base
+    }
+  }
+  return item.subjectSnippet?.trim() || pickText(locale, 'Unnamed Subtask', '未命名子任务')
+}
+
+function formatShortModelName(model: string): string {
+  const trimmed = model.trim()
+  const idx = trimmed.lastIndexOf('/')
+  if (idx >= 0) {
+    const tail = trimmed.slice(idx + 1).trim()
+    return tail || trimmed
+  }
+  return trimmed
+}
+
+function renderModelCard(
+  workspace: LiveWorkspaceView,
+  selected: LiveAgentSession | null,
+  allWorkspaces: readonly LiveWorkspaceView[],
+  locale: UiLocale
+): OrcaNode {
+  const stageDispatchLine = formatStageDispatchLine(workspace, locale)
+  const resolvedModel =
+    selected?.stageAssessment.matchedModel?.trim() || selected?.model?.trim() || null
+  const resolvedStage =
+    selected?.stageAssessment.stage ?? workspace.activeStageAssessment.stage ?? null
+  const liveChildDispatches = workspace.dispatches.filter(
+    (d) =>
+      d.workspace !== null &&
+      d.workspace !== workspace.worktreeId &&
+      d.dispatchId !== selected?.linkedDispatchId &&
+      isLiveChildDispatch(d)
+  )
+  const latestDispatchModel =
+    !selected && liveChildDispatches.length === 0
+      ? workspace.dispatches[0]?.model?.trim() || null
+      : null
+
+  return (
+    <Card title={pickText(locale, 'Active Model', '正在用哪个模型')}>
+      <Stack gap="xs">
+        {resolvedModel ? (
+          <>
+            <Text size="xs" weight="medium">
+              {pickText(locale, `Model: ${resolvedModel}`, `模型：${resolvedModel}`)}
+            </Text>
+            {resolvedStage ? (
+              <Text size="xs" muted={true}>
+                {pickText(
+                  locale,
+                  `Stage: ${STAGE_PILL_LABEL.en[resolvedStage]}`,
+                  `阶段：${STAGE_PILL_LABEL.zh[resolvedStage]}`
+                )}
+              </Text>
+            ) : null}
+          </>
+        ) : latestDispatchModel ? (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              `Last dispatched model: ${latestDispatchModel}`,
+              `最近一次用的模型：${latestDispatchModel}`
+            )}
+          </Text>
+        ) : !stageDispatchLine ? (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              'Model name is not exposed by Orca for this chat.',
+              '这个聊天的模型 Orca 没有提供'
+            )}
+          </Text>
+        ) : null}
+
+        {stageDispatchLine ? (
+          <Text size="xs" weight="medium">
+            {stageDispatchLine}
+          </Text>
+        ) : null}
+
+        {liveChildDispatches.length > 0 ? (
+          <Stack gap="xs">
+            <Separator />
+            <Text size="xs" weight="semibold">
+              {pickText(
+                locale,
+                `Active Subtasks (${liveChildDispatches.length})`,
+                `子任务正在调用（${liveChildDispatches.length}）`
+              )}
+            </Text>
+            {liveChildDispatches.slice(0, 8).map((item) => {
+              const childLabel = formatChildTaskLabel(item, allWorkspaces, locale)
+              const rawChildModel =
+                item.stageAssessment.matchedModel?.trim() || item.model?.trim() || null
+              const childEffort = item.effort?.trim() || null
+              const childModelText = rawChildModel
+                ? childEffort
+                  ? `${formatShortModelName(rawChildModel)} · ${childEffort}`
+                  : formatShortModelName(rawChildModel)
+                : pickText(locale, 'Model not recorded', '模型未记录')
+              const stageLabel = item.stageAssessment.stage
+                ? STAGE_PILL_LABEL[locale][item.stageAssessment.stage]
+                : pickText(locale, 'Running', '进行中')
+              return (
+                <Stack key={`child-model-${item.dispatchId}`} gap="none">
+                  <Row justify="between" align="center" gap="xs" wrap={true}>
+                    <Text size="xs" weight="medium">
+                      {childLabel}
+                    </Text>
+                    <Badge tone="accent">{stageLabel}</Badge>
+                  </Row>
+                  <Text size="xs" muted={true}>
+                    {childModelText}
+                  </Text>
+                </Stack>
+              )
+            })}
+            {liveChildDispatches.length > 8 ? (
+              <Text size="xs" muted={true}>
+                {pickText(
+                  locale,
+                  `${liveChildDispatches.length - 8} more subtask(s) listed below`,
+                  `还有 ${liveChildDispatches.length - 8} 个子任务见下方列表`
+                )}
+              </Text>
+            ) : null}
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderDispatchesCard(
+  dispatches: readonly LiveDispatchRecord[],
+  locale: UiLocale
+): OrcaNode {
+  return (
+    <Card
+      title={pickText(
+        locale,
+        `Dispatched Tasks (${dispatches.length})`,
+        `派出去的任务（${dispatches.length}）`
+      )}
+    >
+      {dispatches.length === 0 ? (
+        <Text size="xs" muted={true}>
+          {pickText(locale, 'No dispatched tasks in this project yet.', '当前项目还没有派出去的任务')}
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          {dispatches.slice(0, 10).map((item, idx) => {
+            const verdictLabel = plainDispatchVerdict(item.verdict, locale)
+            const statusText =
+              verdictLabel ??
+              plainDispatchState(item.state, item.liveness, item.waitingOnHuman, locale)
+            const statusTone = formatDispatchStatusTone(statusText)
+            const titleText =
+              item.subjectSnippet?.trim() || pickText(locale, 'Unnamed Task', '未命名任务')
+            const modelText = item.model?.trim()
+              ? pickText(
+                  locale,
+                  `Model: ${formatShortModelName(item.model)}`,
+                  `用的模型：${formatShortModelName(item.model)}`
+                )
+              : pickText(locale, 'Model: Not recorded', '用的模型：模型未记录')
+
+            return (
+              <Stack key={item.dispatchId} gap="none">
+                {idx > 0 ? <Separator /> : null}
+                <Row justify="between" align="center" gap="xs" wrap={true}>
+                  <Text size="xs" weight="semibold">
+                    {titleText}
+                  </Text>
+                  <Badge tone={statusTone}>{statusText}</Badge>
+                </Row>
+                <Text size="xs" muted={true}>
+                  {modelText}
+                </Text>
+              </Stack>
+            )
+          })}
+        </Stack>
+      )}
+    </Card>
+  )
+}
+
+function renderHermesProcessesCard(
+  processes: readonly LiveHermesProcess[],
+  locale: UiLocale
+): OrcaNode {
+  if (processes.length === 0) {
+    return null
+  }
+  return (
+    <Card
+      title={pickText(
+        locale,
+        `External Hermes CLI Tasks (${processes.length})`,
+        `外部 Hermes 命令行任务（${processes.length}）`
+      )}
+    >
+      <Stack gap="xs">
+        {processes.map((proc, index) => {
+          const modelLine = [
+            proc.provider ? proc.provider : null,
+            proc.model ? proc.model : pickText(locale, 'Unspecified model', '未指定模型')
+          ]
+            .filter(Boolean)
+            .join(' · ')
+          return (
+            <Stack key={`hermes-proc-${proc.pid}`} gap="none">
+              {index > 0 ? <Separator /> : null}
+              <Row justify="between" align="center" gap="xs" wrap={true}>
+                <Text size="xs" weight="semibold">
+                  {pickText(
+                    locale,
+                    `PID ${proc.pid} · Elapsed ${proc.elapsed}`,
+                    `进程 ${proc.pid} · 已运行 ${proc.elapsed}`
+                  )}
+                </Text>
+                <Badge tone="accent">
+                  {proc.stageAssessment.stage
+                    ? STAGE_PILL_LABEL[locale][proc.stageAssessment.stage]
+                    : pickText(locale, 'Working', '正在工作')}
+                </Badge>
+              </Row>
+              <Text size="xs">{modelLine}</Text>
+              {proc.queryFileName ? (
+                <Text size="xs" muted={true}>
+                  {pickText(
+                    locale,
+                    `Spec file: ${proc.queryFileName}`,
+                    `任务文件：${proc.queryFileName}`
+                  )}
+                </Text>
+              ) : null}
+            </Stack>
+          )
+        })}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderAllActiveWorkspacesCard(
+  workspaces: readonly LiveWorkspaceView[],
+  selectedWorktreeId: string | null,
+  locale: UiLocale
+): OrcaNode {
+  const activeOrRecent = workspaces.filter(
+    (w) =>
+      w.isFocused ||
+      w.activeAgentCount > 0 ||
+      w.waitingCount > 0 ||
+      w.stalledCount > 0 ||
+      w.dispatches.length > 0
+  )
+  const list = activeOrRecent.length > 0 ? activeOrRecent : workspaces
+
+  return (
+    <Card
+      title={pickText(locale, 'All Projects', '所有项目')}
+      description={pickText(locale, 'Click any project to inspect details', '点击任意项目查看详情')}
+    >
+      {list.length === 0 ? (
+        <Text size="xs" muted={true}>
+          {pickText(locale, 'No active projects detected.', '当前没有检测到任何活跃项目')}
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          {list.map((ws) => {
+            const isSelected = ws.worktreeId === selectedWorktreeId
+            const repoName = ws.repo.trim()
+            const baseLabel =
+              repoName && repoName !== ws.displayName
+                ? `${repoName} · ${ws.displayName}`
+                : ws.displayName
+            const statusBadge = formatWorkspacePlainStatus(ws, locale)
+
+            return (
+              <Row key={ws.worktreeId} justify="between" align="center" gap="xs" wrap={true}>
+                <Button
+                  size="xs"
+                  variant={isSelected ? 'solid' : 'outline'}
+                  tone={isSelected ? 'accent' : 'neutral'}
+                  icon="folder"
+                  onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
+                >
+                  {ws.isFocused
+                    ? pickText(locale, `${baseLabel} (Current)`, `${baseLabel}（当前）`)
+                    : baseLabel}
+                </Button>
+                <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+              </Row>
+            )
+          })}
+        </Stack>
+      )}
+    </Card>
+  )
+}
+
+export function renderLiveTab(params: {
+  snapshot: LiveMonitorSnapshot | null
+  locale: UiLocale
+  scope: LiveScope
+  selectedPaneKey: string | null
+  chatPinned?: boolean
+  selectedWorkspaceId: string | null
+  loading: boolean
+  error: string | null
+}): OrcaNode {
+  const {
+    snapshot,
+    locale,
+    scope,
+    selectedPaneKey,
+    chatPinned = false,
+    selectedWorkspaceId,
+    loading,
+    error
+  } = params
+  const displayedWorkspace = snapshot
+    ? resolveDisplayedWorkspace(snapshot, scope, selectedWorkspaceId)
+    : null
+  const visibleAgents = resolveVisibleWorkspaceAgents(displayedWorkspace)
+  const selectedAgent = displayedWorkspace
+    ? resolveSelectedAgent(visibleAgents, selectedPaneKey)
+    : null
+
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" gap="xs" wrap={true}>
+        <Row gap="xs" align="center">
+          <Button
+            size="xs"
+            variant={scope === 'current' ? 'solid' : 'outline'}
+            tone={scope === 'current' ? 'accent' : 'neutral'}
+            onPress={() => handleLiveScopeChange('current')}
+          >
+            {pickText(locale, 'Current Project', '当前项目')}
+          </Button>
+          <Button
+            size="xs"
+            variant={scope === 'all' ? 'solid' : 'outline'}
+            tone={scope === 'all' ? 'accent' : 'neutral'}
+            onPress={() => handleLiveScopeChange('all')}
+          >
+            {pickText(locale, 'All Active', '全部活跃')}
+          </Button>
+        </Row>
+
+        <Row gap="xs" align="center">
+          {snapshot ? (
+            <Row gap="xs" align="center">
+              <RelativeTime at={snapshot.generatedAt} format="short" muted={true} />
+              <Text size="xs" muted={true}>
+                {pickText(locale, 'checked', '检测')}
+              </Text>
+            </Row>
+          ) : null}
+          <Button
+            size="xs"
+            variant="outline"
+            icon="refresh"
+            tooltip={pickText(locale, 'Refresh Live Monitor', '刷新实时监控')}
+            disabled={loading}
+            onPress={() => void loadLiveSnapshot({ forceRefresh: true })}
+          >
+            {loading
+              ? pickText(locale, 'Refreshing…', '刷新中…')
+              : pickText(locale, 'Refresh', '刷新')}
+          </Button>
+        </Row>
+      </Row>
+
+      {error ? (
+        <Callout
+          tone="warning"
+          title={pickText(locale, 'Live Monitor Refresh Failed', '实时监控刷新失败')}
+          icon="warning"
+        >
+          <Text size="xs">{error}</Text>
+        </Callout>
+      ) : null}
+
+      {snapshot && !snapshot.cliAvailable ? (
+        <Callout
+          tone="neutral"
+          title={pickText(locale, 'Live Status Unavailable', '实时状态暂不可用')}
+          icon="info"
+        >
+          <Text size="xs">
+            {snapshot.unavailableReason ??
+              pickText(
+                locale,
+                'Could not read live status; click Refresh to retry.',
+                '当前未能读取实时状态，请稍后点击刷新'
+              )}
+          </Text>
+        </Callout>
+      ) : null}
+
+      {!snapshot && loading ? (
+        <Stack gap="sm" align="center">
+          <Spinner
+            label={pickText(locale, 'Loading live project status…', '正在读取当前项目状态…')}
+          />
+        </Stack>
+      ) : null}
+
+      {snapshot && scope === 'all'
+        ? renderAllActiveWorkspacesCard(
+            snapshot.workspaces,
+            displayedWorkspace?.worktreeId ?? null,
+            locale
+          )
+        : null}
+
+      {snapshot && !displayedWorkspace && snapshot.cliAvailable ? (
+        <EmptyState
+          icon="gauge"
+          title={pickText(locale, 'No Focused Project Yet', '还没有正在看的项目')}
+          description={pickText(
+            locale,
+            'Open or switch to any project chat and its live status will appear here automatically.',
+            '切换到任意项目聊天后，这里会自动显示它的情况'
+          )}
+        />
+      ) : null}
+
+      {displayedWorkspace ? (
+        <Stack gap="sm">
+          {renderProjectSummaryCard(displayedWorkspace, visibleAgents, locale)}
+          {renderCurrentChatCard(
+            displayedWorkspace,
+            visibleAgents,
+            selectedAgent,
+            chatPinned,
+            locale
+          )}
+          {renderModelCard(displayedWorkspace, selectedAgent, snapshot?.workspaces ?? [], locale)}
+          {renderDispatchesCard(displayedWorkspace.dispatches, locale)}
+          {snapshot && scope === 'all'
+            ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
+            : null}
+        </Stack>
+      ) : null}
+
+      {!displayedWorkspace && snapshot && scope === 'all' && snapshot.hermesProcesses.length > 0
+        ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
+        : null}
+    </Stack>
+  )
+}

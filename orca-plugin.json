@@ -3,8 +3,8 @@
   "publisher": "novarave",
   "id": "model-router",
   "name": "Multi-Model Dynamic Router",
-  "version": "1.0.0",
-  "description": "Global 4-stage multi-model routing panel (Plan / Build / Review / Ops) with blank-guided setup, EN/ZH bilingual UI, cross-family blind-review checks, deterministic dispatch simulator, native effort filtering, and safe global rule sync.",
+  "version": "2.3.3",
+  "description": "Global 4-stage multi-model routing panel (Plan / Build / Review / Ops) with blank-guided setup, EN/ZH bilingual UI, live route monitor, Hermes session model lookup, stage-dispatch failover runner, official Antigravity effort mapping, multi-provider quota overview, auto-generated stage notes, and safe atomic global rule sync.",
   "author": {
     "name": "Novarave",
     "url": "https://github.com/Novarave"
@@ -40,12 +40,24 @@
         "tone": "accent",
         "tooltip": "Multi-Model Dynamic Router — click to configure global 4-stage model pools",
         "command": "model-router.openPanel"
+      },
+      {
+        "id": "live-route",
+        "text": "Live: Idle",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Multi-Model Dynamic Router — click to open Live Monitor",
+        "command": "model-router.openLive"
       }
     ],
     "commands": [
       {
         "id": "model-router.openPanel",
         "title": "Model Router: Open Configuration Panel"
+      },
+      {
+        "id": "model-router.openLive",
+        "title": "Model Router: Open Live Monitor"
       },
       {
         "id": "model-router.syncNow",
@@ -55,6 +67,20 @@
         "id": "model-router.removeManagedBlocks",
         "title": "Model Router: Remove Managed Global Rule Blocks (Pre-Uninstall Cleanup)"
       }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
     ]
   },
   "capabilities": [
@@ -63,6 +89,12 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
     }
   ]
 }

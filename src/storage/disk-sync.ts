@@ -54,6 +54,7 @@ import {
   type PathIdentity,
   type RouterPaths
 } from './fs-safe'
+import { collectAccountQuotas } from './probes-accounts'
 import {
   MAX_DISCOVERED_MODELS,
   discoverCliModelsSnapshot,
@@ -1508,7 +1509,6 @@ export function inspectSyncTargets(
     })
   } else {
     const synced = configsEqual(jsonRead.config, config, {
-      compareNotes: true,
       compareLocale: true
     })
     targets.push({
@@ -1878,10 +1878,17 @@ export async function collectDiagnostics(
     : discoverHermesConfigModels(paths.homeDir)
 
   const hermesDetected = !isolated && hasHermesEnvironment(paths, config)
-  const hermesHealth =
-    isolated || !hermesDetected
-      ? { accounts: [], truncated: false, quotaSummary: null }
-      : await collectHermesHealth(paths, { ...options, config })
+  const [hermesHealth, accountQuotas] = isolated
+    ? [
+        { accounts: [], truncated: false, quotaSummary: null },
+        { fetchState: 'skipped' as const, providers: [], hiddenUnconfiguredCount: 0, checkedAt: null }
+      ]
+    : await Promise.all([
+        hermesDetected
+          ? collectHermesHealth(paths, { ...options, config })
+          : Promise.resolve({ accounts: [], truncated: false, quotaSummary: null }),
+        collectAccountQuotas(config, options)
+      ])
 
   const hermesAccounts = hermesHealth.accounts
   const hermesPoolSummary = formatHermesPoolSummary(hermesAccounts, locale)
@@ -1926,6 +1933,7 @@ export async function collectDiagnostics(
     hermesAccounts,
     hermesPoolSummary,
     hermesQuotaSummary,
+    accountQuotas,
     syncTargets,
     discoveredModels,
     warnings,

@@ -14,13 +14,14 @@ import {
   VALID_STRATEGY_SET,
   buildDispatchMap,
   buildDispatchTarget,
-  cloneStages,
   coerceEffortForModel,
+  generateStageNote,
   getStageTitle,
   getSupportedEffortsForModel,
   inferHermesNativeEfforts,
   pickText,
   validateModelId,
+  withAutoStageNotes,
   type EffortLevel,
   type ModelOption,
   type RoutingConfig,
@@ -561,7 +562,7 @@ export function normalizeRoutingInput(
     normalizedStages[stageId] = {
       strategy,
       models: normalizedModels,
-      note: sanitizeNote(rawStage.note)
+      note: generateStageNote(normalizedModels, locale)
     }
   }
 
@@ -579,8 +580,8 @@ export function normalizeRoutingInput(
 }
 
 export function serializeRoutingConfig(config: RoutingConfig): RoutingConfig {
-  const stages = cloneStages(config.stages)
   const locale: UiLocale = config.locale === 'zh' ? 'zh' : 'en'
+  const stages = withAutoStageNotes(config.stages, locale)
   return {
     schemaVersion: 3,
     locale,
@@ -758,7 +759,7 @@ function validateStoredV3Stage(
     stage: {
       strategy: rawStage.strategy as StageStrategy,
       models,
-      note: sanitizeNote(rawStage.note)
+      note: generateStageNote(models, locale)
     },
     capabilityUnverified,
     effortCoerced

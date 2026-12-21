@@ -1,7 +1,8 @@
-// Trusted Node.js worker entrypoint for novarave.model-router (v1.0.0).
-// Thin lifecycle shell delegating state, RPC/command handlers, and external file watching to src/worker/*.
+// Trusted Node.js worker entrypoint for novarave.model-router (v2.3.3).
+// Thin lifecycle shell delegating state, RPC/command handlers, live monitoring, and external file watching to src/worker/*.
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
+import type { LiveCommandRunner } from './live/collector'
 import {
   handleExternalFileChange,
   registerWorkerHandlers,
@@ -9,6 +10,11 @@ import {
   startDesktopStartupSync,
   type OpenPanelRunner
 } from './worker/handlers'
+import {
+  createLiveMonitorController,
+  setLiveCommandRunnerForTest,
+  shouldStartLiveMonitor
+} from './worker/live-service'
 import {
   CONFLICT_CREATED_ERROR_MSG,
   CONFLICT_ERROR_MSG,
@@ -23,6 +29,7 @@ import {
   beginActivation,
   deactivateRuntime,
   setActiveDisposables,
+  setActiveLiveController,
   setActiveWatcher,
   setDiagnosticsCollectorForTest,
   type DiagnosticsCollector
@@ -49,19 +56,23 @@ export {
   STALE_EPOCH_ERROR_MSG,
   STORAGE_CACHE_WRITE_WARNING,
   setDiagnosticsCollectorForTest,
+  setLiveCommandRunnerForTest,
   setOpenPanelRunner,
   setWatcherFactoryForTest,
   type DiagnosticsCollector,
   type FsWatcherFactory,
   type FsWatcherLike,
   type FsWatcherListener,
+  type LiveCommandRunner,
   type OpenPanelRunner,
   type WatcherClockHooks
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
   const { epoch } = beginActivation()
-  setActiveDisposables(registerWorkerHandlers(orca, epoch))
+  const liveController = createLiveMonitorController(orca, epoch)
+  setActiveLiveController(liveController)
+  setActiveDisposables(registerWorkerHandlers(orca, epoch, liveController))
 
   if (shouldStartExternalWatcher()) {
     setActiveWatcher(
@@ -69,6 +80,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         onExternalChange: () => handleExternalFileChange(orca, epoch)
       })
     )
+  }
+
+  if (shouldStartLiveMonitor()) {
+    liveController.start()
   }
 
   startDesktopStartupSync(orca, epoch)

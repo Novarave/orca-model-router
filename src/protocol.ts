@@ -1,4 +1,5 @@
-// Panel <-> worker typed RPC & event contract for novarave.model-router (v1.0.0).
+// Panel <-> worker typed RPC & event contract for novarave.model-router (v2.3.3).
+import type { LiveMonitorSnapshot } from './live/types'
 import type { RouterSnapshot, RoutingConfig, StageConfig, StageId, UiLocale } from './types'
 
 export {}
@@ -36,7 +37,7 @@ declare module 'orca' {
       }
       output: RouterSnapshot
     }
-    /** Re-scan local installed models, sync targets, and optional Hermes health without modifying config. */
+    /** Re-scan local installed models, account quotas, sync targets, and optional Hermes health without modifying config. */
     'routing.refreshDiagnostics': { output: RouterSnapshot }
     /** Re-write ~/.orca/model-routing.{json,md} and managed global rule blocks from current persisted config. */
     'routing.syncNow': {
@@ -70,11 +71,28 @@ declare module 'orca' {
       }
       output: RemoveManagedBlocksResponse
     }
+    /** Read live workspace / agent / worker / external Hermes process status (strictly read-only). */
+    'live.get': {
+      input?: {
+        workspaceId?: string
+        includeAll?: boolean
+        forceRefresh?: boolean
+      }
+      output: LiveMonitorSnapshot
+    }
+    /** Consume one-shot intent to open the live monitor tab after model-router.openLive. */
+    'live.consumeOpenIntent': {
+      output: { openLive: boolean }
+    }
   }
 
   interface PluginPanelEvents {
     /** Broadcast to every open panel whenever routing config or diagnostics change. */
     'routing.updated': RouterSnapshot
+    /** Broadcast to open panels whenever focused workspace or live agent/worker status updates. */
+    'live.updated': LiveMonitorSnapshot
+    /** Hint asking open panels to switch directly to the live monitor tab. */
+    'live.openTab': { requestedAt: number }
   }
 }
 

@@ -1,21 +1,21 @@
 # 多模型动态路由（`novarave.model-router`）
 
-[English](./README.md) | **简体中文**
+[English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md)
 
-面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、跨家族独立盲审校验、原生推理强度过滤与安全原子写盘。
+面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.3.3**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、自动跟随当前项目的 **实时监控看板**、**阶段自动兜底派发器（`bin/stage-dispatch.py`）**、Antigravity 官方档位映射、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
 
 ---
 
 ## 插件解决什么痛点？
 
-当你同时使用多款 AI 编程 Agent（Antigravity、Codex、Claude、Hermes 或自定义通道）时，手写分散在各处的全局规则很容易过期，还常遇到：同一模型家族既写代码又自己审稿、简单问答/日志杂活浪费旗舰模型额度、遇到限流或假死长时间干等等问题。
+当你同时使用多款 AI 编程 Agent（Antigravity、Codex、Claude、Hermes 或自定义通道）时，手写分散在各处的全局规则很容易过期，还常遇到：同一模型家族既写代码又自己审稿、简单问答/日志杂活浪费旗舰模型额度、遇到限流或假死长时间干等、后台派发的子任务与实际调用模型不透明等问题。
 
-**多模型动态路由**提供一个集中的侧边栏配置面板，并以 `~/.orca/model-routing.json`（`schemaVersion: 3`）作为跨项目唯一真源：
+**多模型动态路由**提供集中的侧边栏配置面板、实时监控看板、阶段兜底派发脚本，并以 `~/.orca/model-routing.json`（`schemaVersion: 3`）作为跨项目唯一真源：
 
 - **4 阶段多模型池（每阶段支持 0–4 个模型，按需自由配置）**：
   1. **① 需求与架构（Plan）**：澄清需求边界、划分 L0–L3 风险等级、冻结契约、单次识图转文字清单。
   2. **② 开发与修复（Build）**：支持**多任务并行分流**（独立 worktree 零文件冲突）或**主用 + 按序兜底**。
-  3. **③ 审核与终审（Review）**：强制**跨家族只读盲审**（绝不让同家族模型自审），支持**按风险分级**（L1/L2 单审、L3 并行双审）、**全员双审**与**主用+兜底**，仅因 P0/P1 打回（最多 2 轮熔断）。
+  3. **③ 审核与终审（Review）**：强制**跨家族只读盲审**（绝不让同家族模型自审），支持**按风险分级**（L1/L2 单审、L3 并行双审）、**全员双审**与**主用+兜底**；仅因真实使用可触发的 P0/P1 打回（对抗性 fuzz 降级为 P2 / 已知限制不阻断），连续 2 轮无收敛立即刹车，按需最多 10 轮硬上限（放行即停）。
   4. **④ 杂活与部署（Ops）**：承接部署验证、长日志压缩与 0-Token 确定性巡检脚本，不越权修改核心业务代码。
 - **快速切换熔断规范**：遇明确限流/余额不足/认证错误 **0 秒等待**立即顺延切换；连续 **90–120 秒**无进展判定假死，先核查工作区无半成品冲突并确认旧任务已终止后再切换下一顺位模型。
 
@@ -23,13 +23,20 @@
 
 ## 核心特性
 
-- **完全空白开箱引导**：零私人模型预设、零硬编码中转渠道；首次打开时 4 个阶段均为空白且**零磁盘写入**，直到你点击「保存并全局生效」。支持只配置其中任意几个阶段，也支持随时一键「清空全部」。
-- **自动发现本机已装模型**：自动探测本机 Orca CLI 可用模型（`orca agent models --json`），并在本机存在 `~/.hermes/config.yaml` 时于本地内存中只读解析文本模型名称（不提取密钥内容）。空白引导卡片提供一键**「按本机已装模型自动填充参考」**，优先为开发与审核分配不同模型家族（仅改草稿，不写盘）。
-- **完整中英双语实时切换（`EN` ↔ `中文`）**：顶栏一键切换语言，界面全部文案、诊断提示、派发模拟器实时刷新；保存后自动按所选语言重绘 `~/.orca/model-routing.md` 与全局规则受管区块，中英互切零冲突。
-- **原生推理强度精准过滤**：仅展示各模型原生支持的推理档位，切换模型时自动按能力阶梯归并。
-- **交互式派发模拟器**：在「规则与模拟」标签页基于当前草稿实时推演 L0–L3 实际派发模型、顺延备选、跨家族跳过原因与可执行 CLI 命令。
-- **只读外部文件监听**：按需监听 `~/.orca`、`~/.gemini`、`~/.codex`、`~/.hermes`，采用 `(realPath, SHA-256)` 自写精确去重与防抖，外部改写及时同步且无写入死循环。
-- **原子安全写盘与卸载前一键清理**：`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁，以及卸载前一键安全移除全部受管区块。
+- **完全空白开箱引导**：零私人模型预设、零硬编码中转渠道；首次打开时 4 个阶段均为空白且**零磁盘写入**，直到你点击「保存并全局生效」。支持只配置任意阶段，也支持随时一键「清空全部」。
+- **实时监控看板与独立双状态栏（「实时监控」标签页）**：
+  - 自动监听 Orca 的 `workspace.changed`、`agent.status.changed`、`workspace.created` 与 `workspace.removed` 事件，切换项目时自动跟随。
+  - 展示当前项目聊天状态（支持多聊天固定与自动跟随）、阶段归类（`精确` / `推断` / `未知`）、≥90s 停滞提醒 / ≥120s 假死告警、子任务调用模型、审核结论（`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`）、外部 `hermes chat` 命令行任务（含 `--provider custom` 叶子匹配），并支持切换「当前项目 / 全部活跃」。
+  - **Hermes 主会话真实模型只读查询**：对 Orca 未暴露模型名的 Hermes 主会话，动态基于当前用户主目录只读解析 `~/.hermes/orca-sessions/*.json` 与 `~/.hermes/state.db`（优先取 `prompt_cache_clock.route` 末项，空时回落 `sessions.model`），将唯一命中的 Hermes 叶子模型映射回路由池条目。
+  - **独立双底部状态栏**：`active-route` 展示全局路由与同步健康，`live-route` 实时展示当前焦点项目阶段、待确认或停滞秒数（点击直达「实时监控」标签页）。
+- **阶段自动兜底派发器（`bin/stage-dispatch.py`）**：
+  - 实时读取 `~/.orca/model-routing.json`，严格按阶段池 `#1 → #2 → #3 …` 顺序执行，遇额度/限流/认证/Worker 失败自动顺延池内下一模型（跨 Hermes / Antigravity / Codex / Claude），**绝不使用池外模型**。
+  - 支持 `--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`；自动隔离 Hermes 全局 `fallback_providers`，跳过本地额度已耗尽的桶，对已回复且空闲 ≥90s 的 Worker 自动收口，并原子写入 `~/.orca/stage-dispatch-runs/*.json` 向实时监控提供精确阶段强信号。
+- **Antigravity 官方推理档位映射**：当推理强度超出 Orca 静态预校验集合 `{low, medium, high}`（如 `xhigh` / `none` / `minimal` / `max`）时，在 `dispatch` JSON、Markdown 手册、派发模拟器与 `bin/stage-dispatch.py` 中统一映射为官方复合模型 ID（如 `--model <model>-xhigh` 并省略 `--effort`）。
+- **全渠道脱敏额度总览与顶栏快捷胶囊**：只读解析本地 `orca account list --json` 自动发现所有活跃订阅渠道的剩余百分比与重置倒计时（零邮箱、零密钥、零令牌），顶栏展示紧凑额度胶囊一键直达「状态与检测」；「全局同步文件状态」在全部正常时默认折叠，存在异常时自动展开。
+- **阶段备注全自动生成**：各阶段 `note` 由模型池（主用 / 兜底 + 推理强度）实时确定性推导，面板中只读展示并随模型/档位/顺序/语言切换即时更新，彻底消除过时手写备注。
+- **自动发现本机模型 + 完整中英双语实时切换（`EN` ↔ `中文`）**：自动探测本机 Orca CLI 模型及可选 `~/.hermes/config.yaml` 文本模型，支持一键「按本机已装模型自动填充参考」，顶栏一键实时切换全部 UI、实时监控文案、Markdown 手册与受管规则区块语言。
+- **交互式派发模拟器与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
 
 ---
 
@@ -63,37 +70,64 @@ orca plugin install .
 orca plugin dev load .
 ```
 
+> **从 v1.0.0 升级提示**：v2.3.3 新增两项只读权限（`workspace:read` 与 `agent:read`）以支持实时监控自动跟随当前项目；确认授权后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
+
 ---
 
 ## 快速上手与使用方法
 
-1. **打开侧边栏**：在 Orca 侧边栏点击 **Model Router**（或点击状态栏按钮 / 运行命令 `Model Router: Open Configuration Panel`）。
-2. **切换语言**：点击面板右上角 **`中文`** / **`EN`** 按钮即可实时切换中英文界面与规则文档语言。
+1. **打开侧边栏**：在 Orca 侧边栏点击 **Model Router**（或点击状态栏 **Router** / **Live** 按钮，或运行命令 `Model Router: Open Configuration Panel` / `Model Router: Open Live Monitor`）。
+2. **切换语言**：点击面板右上角 **`中文`** / **`EN`** 按钮即可实时切换全部界面、实时监控、自动备注与规则文档语言。
 3. **配置 4 阶段模型池**：
    - 若本机已安装模型，可直接点击引导卡片中的 **「按本机已装模型自动填充参考」** 一键生成跨家族起始草稿；
-   - 或点击任意阶段右上角 **「+ 添加模型」**，从已发现列表选择或直接输入自定义模型 ID（如 `codex/gpt-5`、`claude/claude-sonnet`、`antigravity/gemini-pro`、`hermes/provider/model`）；不需要的阶段可留空。
+   - 或点击任意阶段右上角 **「+ 添加模型」**，从已发现列表选择或直接输入自定义模型 ID（如 `codex/gpt-5`、`claude/claude-sonnet-4`、`antigravity/gemini-2.5-pro`、`hermes/provider/model`）；不需要的阶段可留空。
 4. **选择协作策略与推理强度**：为各阶段选择合适的策略与原生推理强度；若开发/架构与审核出现同家族冲突，界面会实时高亮提醒。
 5. **保存并全局生效**：点击 **「保存并全局生效」**，插件将原子写入：
    - `~/.orca/model-routing.json`（机器可读唯一真源，权限 `0o600`）
    - `~/.orca/model-routing.md`（完整工程手册，权限 `0o600`）
    - 若开启全局同步，向已存在的 `~/.gemini/GEMINI.md`、`~/.codex/AGENTS.md`、`~/.hermes/SOUL.md` 安全注入带 `SIG v1` 签名的受管区块（≤ 20 行，完整保留你原有的个人规则）。
-6. **派发模拟与预览**：切换到「规则与模拟」标签页，按 L0–L3 模拟派发结果并预览生成的 Markdown / JSON。
-7. **卸载前安全清理**：在「高级设置」或「状态与检测」标签页展开卸载清理区域，点击 **「移除全局受管区块」** 并二次确认，即可干净移除所有受管区块并自动关闭同步开关。
+6. **使用阶段自动兜底派发器（`bin/stage-dispatch.py`）**：
+   ```bash
+   # 预检解析后的执行顺序与命令（不真正派发）
+   python3 <plugin-dir>/bin/stage-dispatch.py \
+     --stage build --spec-file '/path/to/spec.md' --repo '<repo>' --dry-run
+
+   # 按当前阶段池顺序执行，失败自动顺延池内下一模型
+   python3 <plugin-dir>/bin/stage-dispatch.py \
+     --stage build --spec-file '/path/to/spec.md' --repo '<repo>'
+
+   # 并行多路子工作区开发（各路传 --slot 1 / 2 / … 及独立 --name）
+   python3 <plugin-dir>/bin/stage-dispatch.py \
+     --stage build --slot 1 --name feat-api --spec-file '/path/to/api-spec.md' --repo '<repo>'
+   ```
+7. **查看实时监控**：切换到「实时监控」标签页（或点击底部状态栏实时监控入口），实时查看当前项目聊天状态、模型归属、子任务、审核结论、外部 Hermes 任务与停滞告警。
+8. **卸载前安全清理**：在「高级设置」或「状态与检测」标签页展开卸载清理区域，点击 **「移除全局受管区块」** 并二次确认，即可干净移除所有受管区块并自动关闭同步开关。
 
 ---
 
 ## 安全、权限与隐私说明
 
-- **最小权限声明**：`orca-plugin.json` 仅申请 `storage:own`（插件私有状态缓存）与 `notifications:show`（同步与告警通知），不申请任何多余权限。
-- **零遥测、零网络外传**：所有文件读写严格限于本机，绝不向任何外部服务器发送配置、模型信息或日志。
-- **按需本地内存解析与三层安全边界（Hermes 可选）**：
-  1. **本地读取**：仅当本机存在 `~/.hermes/config.yaml` 或 `~/.hermes/auth.json`（或你显式配置了 `hermes/*` 模型）时，由本地 `trusted-worker` 在内存中只读解析非媒体模型名与健康/冷却状态，不提取密钥内容。
-  2. **进程内短暂缓存**：60 秒单飞探针缓存在 Worker 内存中临时保存用于行关联的短 ID 前缀与邮箱 SHA-256 摘要，绝不落盘或写入日志。
-  3. **脱敏输出**：快照、面板界面状态、磁盘文件与日志绝不含 API Key、Token、邮箱、账号 ID、Base URL 或原始时间戳，零网络外传。
+- **最小只读权限声明（仅 4 项）**：`orca-plugin.json` 仅申请 `storage:own`、`notifications:show`、`workspace:read` 与 `agent:read`，绝不申请终端写入或编辑器修改权限。
+- **零遥测、零网络外传**：所有文件读写与 CLI 探测严格限于本机，绝不向任何外部服务器发送配置、模型信息或日志。
+- **严格脱敏（额度 / Hermes / 实时监控）**：
+  - 账号额度探测（`orca account list --json`）、可选 Hermes 本地探测（`~/.hermes/config.yaml`、`~/.hermes/auth.json`、`~/.hermes/orca-sessions/*.json`、`~/.hermes/state.db`）与实时监控采集器均为严格只读。
+  - 所有快照、界面文本与命令行解析均剥离或脱敏邮箱、API Key、OAuth Token、JWT、Cookie、认证头、账号 ID、Base URL 及 `--query` / `--prompt` 之后的提示正文。
 - **文件系统安全加固**：
-  - 核心文件 `~/.orca/model-routing.{json,md}` 强制原子写入 + `0o600` 权限，拒绝直接软链与越出 `$HOME` 围栏的路径。
+  - 核心文件 `~/.orca/model-routing.{json,md}` 与 `stage-dispatch` 运行记录均原子写入并强制 `0o600` 权限，拒绝直接软链与越出 `$HOME` 围栏的路径。
   - 用户全局规则文件保留原始文件权限，首次改写前自动生成排他原始字节备份（`.bak-before-model-router`），并通过严格 `SIG v1` 与代码围栏扫描防止破坏手写规则。
   - 所有保存操作均具备 `(updatedAt + SHA-256)` 双乐观锁与损坏文件先备份再覆盖的二次确认保护。
+
+---
+
+## 开发与验证
+
+```bash
+orca plugin validate .
+orca plugin test .
+orca plugin check .
+python3 -m py_compile bin/stage-dispatch.py
+python3 bin/stage-dispatch.py --help
+```
 
 ---
 

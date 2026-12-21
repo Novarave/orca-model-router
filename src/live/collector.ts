@@ -1,0 +1,1574 @@
+// Strictly read-only live route monitor collector for novarave.model-router (v2.3.3).
+// Invokes Orca CLI & `ps` via execFile (never shell) with bounded timeouts, concurrency, and settled worker-show LRU cache.
+import { execFile } from 'node:child_process'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { findOrcaCliBinary, isIsolatedCheckOrTestHost, resolveHomeDir } from '../storage-sync'
+import {
+  DEFAULT_LOCALE,
+  pickText,
+  type StageConfig,
+  type StageId,
+  type UiLocale
+} from '../types'
+import {
+  classifyStageFromModelAndText,
+  computeStallLevel,
+  extractReviewVerdict,
+  isQualifiedReviewVerdict,
+  parseHermesPsOutput,
+  redactSensitiveText,
+  resolveModelToPoolDisplayId,
+  stripMarkdownForSnippet,
+  stripOrcaMailBoilerplate
+} from './classifier'
+import {
+  HERMES_SESSION_MODEL_SOURCE,
+  loadHermesSessionModels,
+  scratchDirHashForOrcaSessionId,
+  type HermesSessionModelMap
+} from './hermes-sessions'
+import { formatLiveStatusBar } from './status-bar'
+import type {
+  LiveAgentSession,
+  LiveAgentState,
+  LiveDispatchRecord,
+  LiveHermesProcess,
+  LiveMonitorSnapshot,
+  LiveReviewVerdict,
+  LiveStageAssessment,
+  LiveWorkspaceView
+} from './types'
+
+const execFileAsync = promisify(execFile)
+
+const ORCA_CMD_TIMEOUT_MS = 4_000
+const PS_CMD_TIMEOUT_MS = 2_000
+const MAX_CMD_BUFFER_BYTES = 2 * 1024 * 1024
+const MAX_SETTLED_CACHE_ENTRIES = 200
+const MAX_WORKERS_PER_WORKSPACE = 8
+const MAX_UNCACHED_WORKER_SHOW_PER_CYCLE = 20
+const WORKER_SHOW_CONCURRENCY = 4
+const MAX_WORKSPACES_IN_SNAPSHOT = 40
+const MAX_AGENTS_PER_WORKSPACE = 16
+const MAX_DISPATCHES_PER_WORKSPACE = 12
+const MAX_HERMES_PROCESSES = 20
+export const MAX_LIVE_SNAPSHOT_BYTES = 200 * 1024
+
+export interface StageDispatchRunRecord {
+  runId: string
+  stage: StageId
+  repo: string
+  status: 'running' | 'ok' | 'failed'
+  startedAt: number
+  updatedAt: number
+  current?: { index?: number; model?: string; dispatchId?: string | null }
+  usedModel?: string
+}
+
+const STAGE_DISPATCH_RUN_STALE_MS = 3 * 3600_000
+const STAGE_DISPATCH_RUN_KEEP_MS = 6 * 3600_000
+
+function parseStageDispatchRun(raw: unknown): StageDispatchRunRecord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const stage = String(obj.stage ?? '')
+  if (!['plan', 'build', 'review', 'ops'].includes(stage)) return null
+  const updatedAt = Number(obj.updatedAt) || 0
+  if (!updatedAt) return null
+  const status = obj.status === 'ok' || obj.status === 'failed' ? obj.status : 'running'
+  const cur =
+    obj.current && typeof obj.current === 'object'
+      ? (obj.current as Record<string, unknown>)
+      : null
+  const out: StageDispatchRunRecord = {
+    runId: String(obj.runId ?? ''),
+    stage: stage as StageId,
+    repo: typeof obj.repo === 'string' ? obj.repo : '',
+    status,
+    startedAt: Number(obj.startedAt) || updatedAt,
+    updatedAt
+  }
+  if (cur) {
+    out.current = {
+      ...(Number.isFinite(Number(cur.index)) ? { index: Number(cur.index) } : {}),
+      ...(typeof cur.model === 'string' ? { model: cur.model } : {}),
+      ...(typeof cur.dispatchId === 'string'
+        ? { dispatchId: cur.dispatchId }
+        : { dispatchId: null })
+    }
+  }
+  if (typeof obj.usedModel === 'string') out.usedModel = obj.usedModel
+  return out
+}
+
+export function loadStageDispatchRuns(
+  nowMs: number,
+  dir: string = process.env.MODEL_ROUTER_STAGE_RUNS_DIR ||
+    join(resolveHomeDir(), '.orca', 'stage-dispatch-runs')
+): StageDispatchRunRecord[] {
+  let names: string[] = []
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return []
+  }
+  const out: StageDispatchRunRecord[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    try {
+      const parsed = parseStageDispatchRun(JSON.parse(readFileSync(join(dir, name), 'utf8')))
+      if (!parsed) continue
+      if (nowMs - parsed.updatedAt > STAGE_DISPATCH_RUN_KEEP_MS) continue
+      out.push(parsed)
+    } catch {
+      // ignore malformed / concurrently-replaced run files
+    }
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt)
+  return out
+}
+
+export function pickActiveStageDispatchRun(
+  runs: readonly StageDispatchRunRecord[],
+  target: { repo: string; displayName: string; path: string; dispatchIds?: readonly string[] },
+  nowMs: number
+): StageDispatchRunRecord | null {
+  const active = runs.filter(
+    (r) => r.status === 'running' && nowMs - r.updatedAt <= STAGE_DISPATCH_RUN_STALE_MS
+  )
+  if (active.length === 0) return null
+  const ids = new Set(target.dispatchIds ?? [])
+  for (const r of active) {
+    if (r.current?.dispatchId && ids.has(r.current.dispatchId)) return r
+  }
+  const base = target.path.split('/').filter(Boolean).pop() ?? ''
+  const keys = [target.repo, target.displayName, base]
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0)
+  for (const r of active) {
+    if (r.current?.dispatchId) continue
+    if (r.repo && keys.includes(r.repo.trim().toLowerCase())) return r
+  }
+  return null
+}
+
+export interface LiveCommandRunner {
+  exec: (
+    bin: string,
+    args: readonly string[],
+    options: { timeout: number; maxBuffer: number }
+  ) => Promise<{ stdout: string; stderr?: string }>
+}
+
+const defaultLiveCommandRunner: LiveCommandRunner = {
+  async exec(bin, args, options) {
+    const res = await execFileAsync(bin, [...args], {
+      timeout: options.timeout,
+      maxBuffer: options.maxBuffer
+    })
+    return {
+      stdout: typeof res.stdout === 'string' ? res.stdout : String(res.stdout ?? ''),
+      stderr: typeof res.stderr === 'string' ? res.stderr : String(res.stderr ?? '')
+    }
+  }
+}
+
+interface RawWorkerShowData {
+  dispatchId: string
+  taskId: string | null
+  runId: string | null
+  followUpOf: string | null
+  state: string | null
+  stage: string | null
+  liveness: string | null
+  waitingOnHuman: string | null
+  terminal: string | null
+  sessionId: string | null
+  paneKey: string | null
+  workspace: string | null
+  model: string | null
+  effort: string | null
+  modelSource: string | null
+  progressSnippet: string | null
+}
+
+interface RawWorkerListItem {
+  dispatchId: string
+  taskId: string | null
+  state: string
+  liveness: string | null
+  agent: string | null
+  terminal: string | null
+  sessionId: string | null
+  workspace: string | null
+}
+
+interface RawInboxEntry {
+  dispatchId: string | null
+  taskId: string | null
+  type: string | null
+  from: string | null
+  subject: string | null
+  body: string | null
+  handled: boolean
+  verdict: LiveReviewVerdict | null
+  subjectSnippet: string | null
+}
+
+interface RawWorktreeEntry {
+  worktreeId: string
+  repoId: string | null
+  repo: string
+  displayName: string
+  path: string
+  branch: string
+  status: string
+  isActive: boolean
+  isMainWorktree: boolean
+  workspaceKind: string
+  childWorktreeIds: string[]
+  rawAgents: unknown[]
+}
+
+const settledWorkerShowCache = new Map<string, RawWorkerShowData>()
+let collectorCacheEpoch = 0
+
+export function clearLiveCollectorCache(): void {
+  collectorCacheEpoch += 1
+  settledWorkerShowCache.clear()
+}
+
+export function getSettledWorkerShowCacheSize(): number {
+  return settledWorkerShowCache.size
+}
+
+const HANDLE_ALIAS_PREFIXES = ['orca_session_id:', 'terminal:', 'pty:', 'pane:'] as const
+
+function normalizeHandleAliases(value: string | null | undefined): string[] {
+  if (!value) return []
+  const trimmed = value.trim()
+  if (!trimmed) return []
+  const aliases = [trimmed]
+  for (const prefix of HANDLE_ALIAS_PREFIXES) {
+    if (trimmed.startsWith(prefix) && trimmed.length > prefix.length) {
+      aliases.push(trimmed.slice(prefix.length))
+    }
+  }
+  return aliases
+}
+
+function setSettledCache(dispatchId: string, data: RawWorkerShowData): void {
+  if (settledWorkerShowCache.has(dispatchId)) {
+    settledWorkerShowCache.delete(dispatchId)
+  }
+  settledWorkerShowCache.set(dispatchId, data)
+  if (settledWorkerShowCache.size > MAX_SETTLED_CACHE_ENTRIES) {
+    const oldestKey = settledWorkerShowCache.keys().next().value
+    if (oldestKey !== undefined) {
+      settledWorkerShowCache.delete(oldestKey)
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+function readTimestamp(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+  return null
+}
+
+function safeJsonParse(stdout: string): unknown {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+}
+
+function isSettledWorker(
+  state: string | null,
+  liveness: string | null,
+  stage?: string | null
+): boolean {
+  const livenessLower = (liveness ?? '').toLowerCase()
+  const stateLower = (state ?? '').toLowerCase()
+  const stageLower = (stage ?? '').toLowerCase()
+  if (livenessLower === 'exited' || stageLower === 'settled') {
+    return true
+  }
+  return (
+    stateLower === 'succeeded' ||
+    stateLower === 'failed' ||
+    stateLower === 'stopped' ||
+    stateLower === 'cancelled' ||
+    stateLower === 'completed'
+  )
+}
+
+function isLiveWorker(state: string | null, liveness: string | null): boolean {
+  const livenessLower = (liveness ?? '').toLowerCase()
+  if (livenessLower === 'live') {
+    return !isSettledWorker(state, 'unknown')
+  }
+  if (livenessLower === 'exited') {
+    return false
+  }
+  const stateLower = (state ?? '').toLowerCase()
+  return (
+    stateLower === 'ready' ||
+    stateLower === 'running' ||
+    stateLower === 'working' ||
+    stateLower === 'starting'
+  )
+}
+
+function normalizeAgentState(rawState: unknown): LiveAgentState {
+  const lower = typeof rawState === 'string' ? rawState.trim().toLowerCase() : ''
+  if (
+    lower === 'working' ||
+    lower === 'running' ||
+    lower === 'in-progress' ||
+    lower === 'in_progress'
+  ) {
+    return 'working'
+  }
+  if (lower === 'blocked') {
+    return 'blocked'
+  }
+  if (lower === 'waiting' || lower === 'permission' || lower === 'waiting_on_human') {
+    return 'waiting'
+  }
+  return 'done'
+}
+
+function parseWorktreePs(stdout: string): RawWorktreeEntry[] | null {
+  const parsed = safeJsonParse(stdout)
+  if (!isRecord(parsed)) return null
+
+  let list: unknown[] | null = null
+  if (parsed.ok === true && isRecord(parsed.result) && Array.isArray(parsed.result.worktrees)) {
+    list = parsed.result.worktrees
+  } else if (Array.isArray(parsed.worktrees)) {
+    list = parsed.worktrees
+  }
+  if (!list) return null
+
+  const out: RawWorktreeEntry[] = []
+  for (const item of list) {
+    if (!isRecord(item)) continue
+    const worktreeId = readString(item.worktreeId)
+    if (!worktreeId) continue
+    const displayName =
+      readString(item.displayName) ??
+      readString(item.repo) ??
+      worktreeId.split(/[\\/]/).pop() ??
+      worktreeId
+    const childIds = Array.isArray(item.childWorktreeIds)
+      ? item.childWorktreeIds.filter(
+          (c): c is string => typeof c === 'string' && c.trim().length > 0
+        )
+      : []
+
+    out.push({
+      worktreeId,
+      repoId: readString(item.repoId),
+      repo: readString(item.repo) ?? displayName,
+      displayName,
+      path: typeof item.path === 'string' ? item.path : '',
+      branch: typeof item.branch === 'string' ? item.branch : '',
+      status: readString(item.status) ?? readString(item.workspaceStatus) ?? 'idle',
+      isActive: item.isActive === true,
+      isMainWorktree: item.isMainWorktree === true,
+      workspaceKind: readString(item.workspaceKind) ?? 'worktree',
+      childWorktreeIds: childIds,
+      rawAgents: Array.isArray(item.agents) ? item.agents : []
+    })
+  }
+  return out
+}
+
+function parseWorkerList(stdout: string): RawWorkerListItem[] | null {
+  const parsed = safeJsonParse(stdout)
+  if (!isRecord(parsed)) return null
+
+  let list: unknown[] | null = null
+  if (parsed.ok === true && isRecord(parsed.result) && Array.isArray(parsed.result.workers)) {
+    list = parsed.result.workers
+  } else if (Array.isArray(parsed.workers)) {
+    list = parsed.workers
+  }
+  if (!list) return null
+
+  const out: RawWorkerListItem[] = []
+  for (const item of list) {
+    if (!isRecord(item)) continue
+    const dispatchId = readString(item.dispatchId)
+    if (!dispatchId) continue
+    out.push({
+      dispatchId,
+      taskId: readString(item.taskId),
+      state: readString(item.state) ?? 'unknown',
+      liveness: readString(item.liveness),
+      agent: readString(item.agent),
+      terminal: readString(item.terminal),
+      sessionId: readString(item.orcaSessionId) ?? readString(item.sessionId),
+      workspace: readString(item.workspace)
+    })
+  }
+  return out
+}
+
+function parseWorkerShow(stdout: string, fallbackDispatchId: string): RawWorkerShowData | null {
+  const parsed = safeJsonParse(stdout)
+  if (!isRecord(parsed)) return null
+  const result = parsed.ok === true && isRecord(parsed.result) ? parsed.result : parsed
+  const dispatchId = readString(result.dispatchId) ?? fallbackDispatchId
+
+  let model: string | null = null
+  let effort: string | null = null
+  let modelSource: string | null = null
+
+  if (isRecord(result.settings)) {
+    const runtime = isRecord(result.settings.runtime) ? result.settings.runtime : null
+    const configured = isRecord(result.settings.configured) ? result.settings.configured : null
+    if (runtime && readString(runtime.model)) {
+      model = readString(runtime.model)
+      effort = readString(runtime.effort)
+      modelSource = readString(runtime.source) ?? 'runtime'
+    } else if (configured && readString(configured.model)) {
+      model = readString(configured.model)
+      effort = readString(configured.effort)
+      modelSource = 'configured'
+    }
+  }
+
+  return {
+    dispatchId,
+    taskId: readString(result.taskId),
+    runId: readString(result.runId),
+    followUpOf: readString(result.followUpOf),
+    state: readString(result.state),
+    stage: readString(result.stage),
+    liveness: readString(result.liveness),
+    waitingOnHuman: readString(result.waitingOnHuman),
+    terminal: readString(result.terminal),
+    sessionId: readString(result.orcaSessionId) ?? readString(result.sessionId),
+    paneKey: readString(result.paneKey) ?? readString(result.address),
+    workspace: readString(result.workspace),
+    model,
+    effort,
+    modelSource,
+    progressSnippet: redactSensitiveText(readString(result.progress), 160)
+  }
+}
+
+function parseInbox(stdout: string): RawInboxEntry[] | null {
+  const parsed = safeJsonParse(stdout)
+  if (!isRecord(parsed)) return null
+
+  let list: unknown[] | null = null
+  if (parsed.ok === true && isRecord(parsed.result) && Array.isArray(parsed.result.messages)) {
+    list = parsed.result.messages
+  } else if (Array.isArray(parsed.messages)) {
+    list = parsed.messages
+  }
+  if (!list) return null
+
+  const out: RawInboxEntry[] = []
+  for (const item of list) {
+    if (!isRecord(item)) continue
+    const payload = isRecord(item.payload) ? item.payload : null
+    const dispatchId = payload ? readString(payload.dispatchId) : null
+    const taskId = payload ? readString(payload.taskId) : null
+    const type = readString(item.type)
+    const subject = readString(item.subject)
+    const body = readString(item.body)
+    const handled = item.handled === true
+    const verdict = extractReviewVerdict(subject, body, type)
+    if (handled && verdict === 'ESCALATION') {
+      continue
+    }
+    out.push({
+      dispatchId,
+      taskId,
+      type,
+      from: readString(item.from),
+      subject,
+      body,
+      handled,
+      verdict,
+      subjectSnippet: redactSensitiveText(subject, 160)
+    })
+  }
+  return out
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+  const poolSize = Math.max(1, Math.min(limit, items.length))
+
+  const workers = Array.from({ length: poolSize }, async () => {
+    while (nextIdx < items.length) {
+      const current = nextIdx
+      nextIdx += 1
+      results[current] = await worker(items[current]!)
+    }
+  })
+
+  await Promise.all(workers)
+  return results
+}
+
+function inferRepoFromWorkspaceKey(workspace: string | null): string | null {
+  if (!workspace) return null
+  const pathPart = workspace.includes('::')
+    ? workspace.split('::').slice(1).join('::')
+    : workspace
+  const segments = pathPart.split(/[\\/]/).filter(Boolean)
+  if (segments.length === 0) return null
+  const workspacesIdx = segments.lastIndexOf('workspaces')
+  if (workspacesIdx >= 0 && workspacesIdx + 1 < segments.length) {
+    return segments[workspacesIdx + 1] ?? null
+  }
+  return segments[segments.length - 1] ?? null
+}
+
+const KNOWN_AGENT_PREFIXES = new Set(['antigravity', 'codex', 'claude', 'hermes'])
+
+function combineAgentAndModel(
+  agentField: string | null,
+  showModel: string | null
+): {
+  agentType: string | null
+  fullModel: string | null
+} {
+  let agentType: string | null = null
+  let listModel: string | null = null
+  if (agentField) {
+    const slashIdx = agentField.indexOf('/')
+    if (slashIdx > 0) {
+      agentType = agentField.slice(0, slashIdx)
+      listModel = agentField
+    } else {
+      agentType = agentField
+    }
+  }
+
+  if (showModel) {
+    const agentLower = agentType?.toLowerCase() ?? null
+    if (showModel.includes('/')) {
+      const firstSegment = showModel.split('/')[0]!.toLowerCase()
+      if (KNOWN_AGENT_PREFIXES.has(firstSegment)) {
+        return { agentType: agentType ?? firstSegment, fullModel: showModel }
+      }
+      if (agentLower && KNOWN_AGENT_PREFIXES.has(agentLower)) {
+        return { agentType, fullModel: `${agentType}/${showModel}` }
+      }
+      return { agentType: agentType ?? firstSegment, fullModel: showModel }
+    }
+    if (agentLower && KNOWN_AGENT_PREFIXES.has(agentLower)) {
+      return { agentType, fullModel: `${agentType}/${showModel}` }
+    }
+    return { agentType, fullModel: showModel }
+  }
+
+  return { agentType, fullModel: listModel }
+}
+
+const ORCA_EXPLICIT_TASK_ID_RE = /\bYour task ID is:\s*(task_[a-zA-Z0-9_-]+)/i
+const ORCA_FALLBACK_TASK_ID_RE = /\btask_[a-f0-9]{6,}\b/
+const ORCA_TASK_MARKER_RE = /===\s*TASK\s*===/i
+const ORCA_WORKER_PREAMBLE_RE =
+  /You are working inside Orca|Your task ID is:|You are a dispatched worker|=== CLI COMMANDS ===/i
+
+export function extractTaskIdFromPrompt(rawPrompt: string | null | undefined): string | null {
+  if (typeof rawPrompt !== 'string' || !rawPrompt) {
+    return null
+  }
+  const explicit = ORCA_EXPLICIT_TASK_ID_RE.exec(rawPrompt)
+  if (explicit?.[1]) {
+    return explicit[1]
+  }
+  const fallback = ORCA_FALLBACK_TASK_ID_RE.exec(rawPrompt)
+  return fallback ? fallback[0] : null
+}
+
+export function stripOrcaWorkerBoilerplate(rawPrompt: string): string {
+  const trimmed = rawPrompt.trim()
+  if (!trimmed) {
+    return ''
+  }
+  const markerMatch = ORCA_TASK_MARKER_RE.exec(trimmed)
+  if (markerMatch) {
+    const beforeMarker = trimmed.slice(0, markerMatch.index)
+    if (ORCA_WORKER_PREAMBLE_RE.test(beforeMarker) || beforeMarker.trim().length === 0) {
+      const after = trimmed.slice(markerMatch.index + markerMatch[0].length).trimStart()
+      if (after.length > 0) {
+        return after
+      }
+    }
+  }
+  return trimmed
+}
+
+function cleanRedactedSnippet(raw: string | null | undefined, maxLen = 160): string | null {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const mailStripped = stripOrcaMailBoilerplate(raw)
+  const redacted = redactSensitiveText(mailStripped, Math.max(maxLen, 240))
+  if (!redacted) {
+    return null
+  }
+  const cleaned = stripMarkdownForSnippet(redacted)
+  if (!cleaned) {
+    return null
+  }
+  const safeLimit = Math.max(8, Math.floor(maxLen))
+  if (cleaned.length > safeLimit) {
+    return `${cleaned.slice(0, safeLimit - 1).trimEnd()}…`
+  }
+  return cleaned
+}
+
+function parseAgentEntry(
+  raw: unknown,
+  isChild: boolean,
+  nowMs: number,
+  stages: Record<StageId, StageConfig> | null,
+  locale: UiLocale,
+  workspaceDisplayName: string,
+  dispatchByHandle: ReadonlyMap<string, LiveDispatchRecord>,
+  workspaceDispatchByTaskId: ReadonlyMap<string, LiveDispatchRecord>,
+  fallbackKeyPrefix: string,
+  workspaceAgentHandles: Set<string>,
+  representedDispatchIds: Set<string>,
+  hermesSessionModels: HermesSessionModelMap | null
+): LiveAgentSession[] {
+  if (!isRecord(raw)) return []
+  const orcaSessionId = readString(raw.orcaSessionId)
+  const rawAddress = readString(raw.address)
+  const rawTerminal = readString(raw.terminal) ?? readString(raw.terminalId)
+  const paneKey = readString(raw.paneKey) ?? rawAddress ?? orcaSessionId ?? fallbackKeyPrefix
+  const agentType = readString(raw.agentType) ?? 'unknown'
+  const state = normalizeAgentState(raw.state)
+
+  const rawPrompt = readString(raw.prompt)
+  const extractedTaskId = readString(raw.taskId) ?? extractTaskIdFromPrompt(rawPrompt)
+  const isDispatchedPrompt =
+    rawPrompt !== null &&
+    (ORCA_WORKER_PREAMBLE_RE.test(rawPrompt) || ORCA_EXPLICIT_TASK_ID_RE.test(rawPrompt))
+  const isSubworker = isChild || readString(raw.parentPaneKey) !== null || isDispatchedPrompt
+
+  const wsNameLower = workspaceDisplayName.trim().toLowerCase()
+  const rawConversationName = readString(raw.conversationName)
+  const rawDisplayName = readString(raw.displayName)
+  const rawTaskTitle = readString(raw.taskTitle)
+  const distinctConvName =
+    rawConversationName && rawConversationName.toLowerCase() !== wsNameLower
+      ? rawConversationName
+      : null
+  const distinctDisplayName =
+    rawDisplayName && rawDisplayName.toLowerCase() !== wsNameLower ? rawDisplayName : null
+  const preferredConversationName =
+    distinctConvName ?? rawTaskTitle ?? distinctDisplayName ?? rawConversationName
+
+  const conversationName = cleanRedactedSnippet(preferredConversationName, 80)
+  const taskTitle = cleanRedactedSnippet(rawTaskTitle, 120)
+  const strippedPrompt = rawPrompt ? stripOrcaWorkerBoilerplate(rawPrompt) : null
+  const promptSnippet = cleanRedactedSnippet(strippedPrompt, 160)
+  const toolName = readString(raw.toolName)
+  const toolInputSnippet = redactSensitiveText(readString(raw.toolInput), 160)
+  const lastMessageSnippet = cleanRedactedSnippet(readString(raw.lastAssistantMessage), 160)
+
+  const mainAgent = isRecord(raw.mainAgent) ? raw.mainAgent : null
+  const stateStartedAt =
+    readTimestamp(raw.stateStartedAt) ?? readTimestamp(mainAgent?.stateStartedAt)
+  const updatedAt = readTimestamp(raw.updatedAt) ?? readTimestamp(mainAgent?.updatedAt)
+
+  const elapsedMs = stateStartedAt !== null ? Math.max(0, nowMs - stateStartedAt) : null
+  const idleMs = updatedAt !== null ? Math.max(0, nowMs - updatedAt) : null
+  const stallLevel = computeStallLevel(state, updatedAt, nowMs)
+
+  const rawChildren = Array.isArray(raw.children) ? raw.children : []
+
+  const ownHandles = [
+    ...normalizeHandleAliases(paneKey),
+    ...normalizeHandleAliases(rawAddress),
+    ...normalizeHandleAliases(orcaSessionId),
+    ...normalizeHandleAliases(rawTerminal)
+  ]
+  for (const h of ownHandles) {
+    workspaceAgentHandles.add(h)
+  }
+
+  let linkedDispatch: LiveDispatchRecord | null = null
+  for (const h of ownHandles) {
+    const found = dispatchByHandle.get(h)
+    if (found) {
+      linkedDispatch = found
+      representedDispatchIds.add(found.dispatchId)
+      break
+    }
+  }
+  if (!linkedDispatch && extractedTaskId) {
+    const foundByTask = workspaceDispatchByTaskId.get(extractedTaskId)
+    if (foundByTask) {
+      linkedDispatch = foundByTask
+      representedDispatchIds.add(foundByTask.dispatchId)
+    }
+  }
+
+  const combinedText = [
+    taskTitle,
+    promptSnippet,
+    linkedDispatch?.subjectSnippet,
+    linkedDispatch?.progressSnippet
+  ]
+    .filter((part): part is string => typeof part === 'string' && part.length > 0)
+    .join(' ')
+
+  let sessionModel: string | null = null
+  if (!linkedDispatch?.model && orcaSessionId && hermesSessionModels) {
+    const rawSessionModel = hermesSessionModels.get(
+      scratchDirHashForOrcaSessionId(orcaSessionId)
+    )
+    if (rawSessionModel) {
+      sessionModel = resolveModelToPoolDisplayId(rawSessionModel, stages)
+    }
+  }
+
+  const computedAssessment = classifyStageFromModelAndText({
+    agentType,
+    model: linkedDispatch?.model ?? sessionModel,
+    effort: linkedDispatch?.effort ?? null,
+    text: combinedText,
+    toolName,
+    verdict: linkedDispatch?.verdict ?? null,
+    stages,
+    isSubworker,
+    locale
+  })
+  const stageAssessment =
+    linkedDispatch &&
+    linkedDispatch.stageAssessment.confidence === 'exact' &&
+    linkedDispatch.stageAssessment.stage !== null &&
+    computedAssessment.confidence !== 'exact'
+      ? linkedDispatch.stageAssessment
+      : computedAssessment
+
+  const resolvedModel = linkedDispatch?.model ?? sessionModel
+  const currentSession: LiveAgentSession = {
+    paneKey,
+    orcaSessionId,
+    agentType,
+    state,
+    conversationName: conversationName ?? taskTitle,
+    promptSnippet,
+    toolName,
+    toolInputSnippet,
+    lastMessageSnippet,
+    stateStartedAt,
+    updatedAt,
+    elapsedMs,
+    idleMs,
+    stallLevel,
+    stageAssessment,
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    ...(linkedDispatch?.modelSource
+      ? { modelSource: linkedDispatch.modelSource }
+      : sessionModel
+        ? { modelSource: HERMES_SESSION_MODEL_SOURCE }
+        : {}),
+    ...(linkedDispatch ? { linkedDispatchId: linkedDispatch.dispatchId } : {}),
+    isChild: isSubworker,
+    childrenCount: rawChildren.length
+  }
+
+  const out: LiveAgentSession[] = [currentSession]
+  for (let childIdx = 0; childIdx < rawChildren.length; childIdx += 1) {
+    out.push(
+      ...parseAgentEntry(
+        rawChildren[childIdx],
+        true,
+        nowMs,
+        stages,
+        locale,
+        workspaceDisplayName,
+        dispatchByHandle,
+        workspaceDispatchByTaskId,
+        `${paneKey}#${childIdx}`,
+        workspaceAgentHandles,
+        representedDispatchIds,
+        hermesSessionModels
+      )
+    )
+  }
+  return out
+}
+
+function agentSortRank(agent: LiveAgentSession): number {
+  if (agent.state === 'working' && agent.stallLevel === 'danger') return 0
+  if (agent.state === 'working' && agent.stallLevel === 'warning') return 1
+  if (agent.state === 'blocked') return 2
+  if (agent.state === 'waiting') return 3
+  if (agent.state === 'working') return 4
+  return 5
+}
+
+function selectActiveWorkspaceAssessment(
+  agents: readonly LiveAgentSession[],
+  dispatches: readonly LiveDispatchRecord[],
+  locale: UiLocale
+): LiveStageAssessment {
+  const workingAgents = agents.filter((a) => a.state === 'working')
+  const waitingAgents = agents.filter((a) => a.state === 'blocked' || a.state === 'waiting')
+  const liveDispatches = dispatches.filter((d) => isLiveWorker(d.state, d.liveness))
+
+  const exactLiveDispatch = liveDispatches.find(
+    (d) => d.stageAssessment.stage !== null && d.stageAssessment.confidence === 'exact'
+  )
+  const bestWorkingAgent =
+    workingAgents.find((a) => a.stageAssessment.confidence === 'exact') ??
+    workingAgents.find((a) => a.stageAssessment.stage !== null) ??
+    workingAgents[0] ??
+    null
+
+  if (
+    exactLiveDispatch &&
+    (!bestWorkingAgent || bestWorkingAgent.stageAssessment.confidence !== 'exact')
+  ) {
+    return exactLiveDispatch.stageAssessment
+  }
+  if (bestWorkingAgent) {
+    return bestWorkingAgent.stageAssessment
+  }
+
+  const bestWaitingAgent =
+    waitingAgents.find((a) => a.stageAssessment.stage !== null) ?? waitingAgents[0] ?? null
+  if (bestWaitingAgent) {
+    return bestWaitingAgent.stageAssessment
+  }
+
+  const anyLiveDispatch = liveDispatches[0] ?? null
+  if (anyLiveDispatch) {
+    return anyLiveDispatch.stageAssessment
+  }
+
+  return {
+    stage: null,
+    confidence: 'unknown',
+    reason: pickText(locale, 'No active tasks in this project (idle)', '当前项目暂无活跃运行任务（空闲）')
+  }
+}
+
+function rawAgentEntryHasActiveSession(raw: unknown): boolean {
+  if (!isRecord(raw)) return false
+  const state = normalizeAgentState(raw.state)
+  if (state === 'working' || state === 'blocked' || state === 'waiting') {
+    return true
+  }
+  if (Array.isArray(raw.children)) {
+    return raw.children.some(rawAgentEntryHasActiveSession)
+  }
+  return false
+}
+
+function resolveFocusedWorktreeIndex(
+  worktrees: readonly RawWorktreeEntry[],
+  focusedWorkspaceId?: string | null,
+  focusedDisplayName?: string | null
+): number {
+  const activeIdx = worktrees.findIndex((wt) => wt.isActive)
+  if (activeIdx >= 0) return activeIdx
+
+  const targetId = focusedWorkspaceId?.trim() || null
+  if (targetId) {
+    const exactIdx = worktrees.findIndex((wt) => wt.worktreeId === targetId)
+    if (exactIdx >= 0) return exactIdx
+
+    const suffixIdx = worktrees.findIndex(
+      (wt) => wt.path === targetId || wt.worktreeId.endsWith(`::${targetId}`)
+    )
+    if (suffixIdx >= 0) return suffixIdx
+  }
+
+  const targetName = focusedDisplayName?.trim() || null
+  if (targetName) {
+    const matchingIndices: number[] = []
+    for (let i = 0; i < worktrees.length; i += 1) {
+      if (worktrees[i]!.displayName === targetName) {
+        matchingIndices.push(i)
+      }
+    }
+    if (matchingIndices.length === 1) {
+      return matchingIndices[0]!
+    }
+    if (matchingIndices.length > 1) {
+      const activeMatch = matchingIndices.find((idx) =>
+        worktrees[idx]!.rawAgents.some(rawAgentEntryHasActiveSession)
+      )
+      if (activeMatch !== undefined) {
+        return activeMatch
+      }
+      return -1
+    }
+  }
+
+  return -1
+}
+
+function measureSnapshotBytes(snapshot: LiveMonitorSnapshot): number {
+  return Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+}
+
+export function enforceSnapshotByteBudget(
+  snapshot: LiveMonitorSnapshot,
+  maxBytes = MAX_LIVE_SNAPSHOT_BYTES
+): LiveMonitorSnapshot {
+  if (measureSnapshotBytes(snapshot) <= maxBytes) {
+    return snapshot
+  }
+
+  const next: LiveMonitorSnapshot = {
+    ...snapshot,
+    workspaces: snapshot.workspaces.map((ws) => ({
+      ...ws,
+      agents: ws.agents.map((a) => ({ ...a })),
+      dispatches: ws.dispatches.map((d) => ({ ...d }))
+    })),
+    hermesProcesses: snapshot.hermesProcesses.map((p) => ({ ...p }))
+  }
+
+  // Pass 1: strip verbose snippets on non-focused workspaces
+  for (const ws of next.workspaces) {
+    if (ws.isFocused) continue
+    for (const agent of ws.agents) {
+      agent.lastMessageSnippet = null
+      agent.toolInputSnippet = null
+      agent.promptSnippet = null
+    }
+    for (const dispatch of ws.dispatches) {
+      dispatch.subjectSnippet = null
+      delete dispatch.progressSnippet
+    }
+  }
+  if (measureSnapshotBytes(next) <= maxBytes) {
+    return next
+  }
+
+  // Pass 2: trim non-focused workspaces' dispatches & agents
+  for (const ws of next.workspaces) {
+    if (ws.isFocused) continue
+    if (ws.dispatches.length > 2) ws.dispatches = ws.dispatches.slice(0, 2)
+    if (ws.agents.length > 2) ws.agents = ws.agents.slice(0, 2)
+  }
+  if (measureSnapshotBytes(next) <= maxBytes) {
+    return next
+  }
+
+  for (const ws of next.workspaces) {
+    if (ws.isFocused) continue
+    ws.dispatches = []
+    ws.agents = []
+  }
+  if (measureSnapshotBytes(next) <= maxBytes) {
+    return next
+  }
+
+  // Pass 3: drop non-focused workspaces from tail (never drop focused)
+  while (measureSnapshotBytes(next) > maxBytes) {
+    let dropIdx = -1
+    for (let i = next.workspaces.length - 1; i >= 0; i -= 1) {
+      if (!next.workspaces[i]!.isFocused) {
+        dropIdx = i
+        break
+      }
+    }
+    if (dropIdx < 0) break
+    next.workspaces.splice(dropIdx, 1)
+  }
+  if (measureSnapshotBytes(next) <= maxBytes) {
+    return next
+  }
+
+  // Pass 4: trim Hermes processes and focused verbose snippets
+  while (next.hermesProcesses.length > 0 && measureSnapshotBytes(next) > maxBytes) {
+    next.hermesProcesses.pop()
+  }
+  if (measureSnapshotBytes(next) <= maxBytes) {
+    return next
+  }
+
+  const focused = next.workspaces.find((ws) => ws.isFocused)
+  if (focused) {
+    for (const agent of focused.agents) {
+      agent.lastMessageSnippet = null
+      agent.toolInputSnippet = null
+      agent.promptSnippet = null
+    }
+    for (const dispatch of focused.dispatches) {
+      dispatch.subjectSnippet = null
+      delete dispatch.progressSnippet
+    }
+    while (focused.dispatches.length > 0 && measureSnapshotBytes(next) > maxBytes) {
+      focused.dispatches.pop()
+    }
+    while (focused.agents.length > 1 && measureSnapshotBytes(next) > maxBytes) {
+      focused.agents.pop()
+    }
+
+    if (measureSnapshotBytes(next) > maxBytes && focused.agents.length === 1) {
+      const primary = focused.agents[0]!
+      primary.conversationName = primary.conversationName
+        ? primary.conversationName.slice(0, 48)
+        : null
+      primary.toolName = primary.toolName ? primary.toolName.slice(0, 48) : null
+      primary.paneKey = primary.paneKey.slice(0, 64)
+      primary.stageAssessment = {
+        ...primary.stageAssessment,
+        reason: primary.stageAssessment.reason.slice(0, 64),
+        ...(primary.stageAssessment.matchedModel
+          ? { matchedModel: primary.stageAssessment.matchedModel.slice(0, 64) }
+          : {})
+      }
+    }
+    if (measureSnapshotBytes(next) > maxBytes && focused.agents.length > 0) {
+      focused.agents = []
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      focused.path = focused.path.slice(0, 80)
+      focused.branch = focused.branch.slice(0, 64)
+      focused.repo = focused.repo.slice(0, 64)
+      focused.displayName = focused.displayName.slice(0, 64)
+      focused.activeStageAssessment = {
+        ...focused.activeStageAssessment,
+        reason: focused.activeStageAssessment.reason.slice(0, 80)
+      }
+      next.focusedDisplayName = next.focusedDisplayName
+        ? next.focusedDisplayName.slice(0, 64)
+        : null
+      next.statusBarTooltip = next.statusBarTooltip.slice(0, 120)
+      next.statusBarText = next.statusBarText.slice(0, 64)
+      next.unavailableReason = next.unavailableReason ? next.unavailableReason.slice(0, 120) : null
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      focused.path = ''
+      focused.branch = ''
+      focused.repo = focused.repo.slice(0, 32)
+      focused.displayName = focused.displayName.slice(0, 32)
+      focused.activeStageAssessment = {
+        stage: focused.activeStageAssessment.stage,
+        confidence: focused.activeStageAssessment.confidence,
+        reason: 'Snapshot trimmed'
+      }
+      next.focusedDisplayName = focused.displayName
+      next.statusBarTooltip = 'Live Monitor (trimmed)'
+      next.statusBarText = next.statusBarText.slice(0, 32)
+      next.unavailableReason = next.unavailableReason ? 'Live data trimmed' : null
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      focused.worktreeId = focused.worktreeId.slice(0, 128)
+      focused.status = focused.status.slice(0, 32)
+      focused.workspaceKind = focused.workspaceKind.slice(0, 32)
+      next.focusedWorkspaceId = focused.worktreeId
+    }
+  } else if (measureSnapshotBytes(next) > maxBytes) {
+    next.focusedWorkspaceId = next.focusedWorkspaceId ? next.focusedWorkspaceId.slice(0, 128) : null
+    next.focusedDisplayName = next.focusedDisplayName ? next.focusedDisplayName.slice(0, 64) : null
+    next.statusBarText = next.statusBarText.slice(0, 64)
+    next.statusBarTooltip = next.statusBarTooltip.slice(0, 120)
+    next.unavailableReason = next.unavailableReason ? next.unavailableReason.slice(0, 120) : null
+  }
+
+  return next
+}
+
+export interface CollectLiveSnapshotOptions {
+  focusedWorkspaceId?: string | null
+  focusedDisplayName?: string | null
+  stages?: Record<StageId, StageConfig> | null
+  locale?: UiLocale
+  runner?: LiveCommandRunner
+  orcaBin?: string
+  nowMs?: number
+  shouldCommit?: () => boolean
+  /** Explicit Hermes home (test isolation). Omit to resolve `<home>/.hermes`; isolated check/test hosts skip it. */
+  hermesHomeDir?: string | null
+  /** Explicit stage-dispatch runs dir (test isolation). */
+  stageRunsDir?: string | null
+}
+
+async function resolveHermesSessionModelsForCollection(
+  options: CollectLiveSnapshotOptions
+): Promise<HermesSessionModelMap | null> {
+  if (options.hermesHomeDir !== undefined && options.hermesHomeDir !== null) {
+    return loadHermesSessionModels({ homeDir: options.hermesHomeDir })
+  }
+  if (isIsolatedCheckOrTestHost()) {
+    return null
+  }
+  return loadHermesSessionModels()
+}
+
+export async function collectLiveMonitorSnapshot(
+  options: CollectLiveSnapshotOptions = {}
+): Promise<LiveMonitorSnapshot> {
+  const runner = options.runner ?? defaultLiveCommandRunner
+  const orcaBin = options.orcaBin ?? findOrcaCliBinary()
+  const nowMs = options.nowMs ?? Date.now()
+  const stages = options.stages ?? null
+  const locale: UiLocale = options.locale ?? DEFAULT_LOCALE
+  const startCacheEpoch = collectorCacheEpoch
+
+  const [worktreeRes, workerListRes, inboxRes, psRes] = await Promise.allSettled([
+    runner.exec(orcaBin, ['worktree', 'ps', '--json'], {
+      timeout: ORCA_CMD_TIMEOUT_MS,
+      maxBuffer: MAX_CMD_BUFFER_BYTES
+    }),
+    runner.exec(orcaBin, ['orchestration', 'worker-list', '--json'], {
+      timeout: ORCA_CMD_TIMEOUT_MS,
+      maxBuffer: MAX_CMD_BUFFER_BYTES
+    }),
+    runner.exec(orcaBin, ['orchestration', 'inbox', '--json'], {
+      timeout: ORCA_CMD_TIMEOUT_MS,
+      maxBuffer: MAX_CMD_BUFFER_BYTES
+    }),
+    runner.exec('ps', ['-axo', 'pid,etime,command'], {
+      timeout: PS_CMD_TIMEOUT_MS,
+      maxBuffer: MAX_CMD_BUFFER_BYTES
+    })
+  ])
+
+  const worktrees =
+    worktreeRes.status === 'fulfilled' ? parseWorktreePs(worktreeRes.value.stdout) : null
+  const workers =
+    workerListRes.status === 'fulfilled' ? parseWorkerList(workerListRes.value.stdout) : null
+  const inboxEntries =
+    inboxRes.status === 'fulfilled' ? parseInbox(inboxRes.value.stdout) : null
+  const hermesProcesses: LiveHermesProcess[] =
+    psRes.status === 'fulfilled' ? parseHermesPsOutput(psRes.value.stdout, stages, locale) : []
+
+  const anyOrcaSucceeded = worktrees !== null || workers !== null || inboxEntries !== null
+  if (!anyOrcaSucceeded || worktrees === null) {
+    const unavailableReason = !anyOrcaSucceeded
+      ? pickText(
+          locale,
+          'Could not connect to Orca CLI (service not ready or timed out); click Refresh to retry.',
+          '未能连接到 Orca CLI（服务未就绪或命令超时），请稍后点击刷新重试'
+        )
+      : pickText(
+          locale,
+          'Workspace live scan failed (orca worktree ps timed out or returned invalid JSON); click Refresh to retry.',
+          '工作区实时状态采集失败（orca worktree ps 超时或返回异常），暂无法判断项目是否空闲，请稍后点击刷新重试'
+        )
+    const unavailableSnapshot: LiveMonitorSnapshot = {
+      generatedAt: nowMs,
+      focusedWorkspaceId: options.focusedWorkspaceId ?? null,
+      focusedDisplayName: options.focusedDisplayName ?? null,
+      cliAvailable: false,
+      unavailableReason,
+      workspaces: [],
+      hermesProcesses,
+      statusBarText: pickText(locale, 'Live: Unavailable', '实时: 不可用'),
+      statusBarTone: 'warning',
+      statusBarTooltip: unavailableReason
+    }
+    const bar = formatLiveStatusBar(unavailableSnapshot, locale)
+    return enforceSnapshotByteBudget({
+      ...unavailableSnapshot,
+      statusBarText: bar.text,
+      statusBarTone: bar.tone,
+      statusBarTooltip: bar.tooltip
+    })
+  }
+
+  const inboxByDispatchId = new Map<string, RawInboxEntry>()
+  const inboxByTaskId = new Map<string, RawInboxEntry>()
+  for (const msg of inboxEntries ?? []) {
+    if (msg.dispatchId && !inboxByDispatchId.has(msg.dispatchId)) {
+      inboxByDispatchId.set(msg.dispatchId, msg)
+    }
+    if (msg.taskId && !inboxByTaskId.has(msg.taskId)) {
+      inboxByTaskId.set(msg.taskId, msg)
+    }
+  }
+
+  const workerList = workers ?? []
+  const perWorkspaceCount = new Map<string, number>()
+  const eligibleWorkers: RawWorkerListItem[] = []
+  const seenDispatchIds = new Set<string>()
+
+  for (const w of workerList) {
+    if (seenDispatchIds.has(w.dispatchId)) continue
+    const settled = isSettledWorker(w.state, w.liveness)
+    const wsKey = w.workspace ?? '__global__'
+    const currentCount = perWorkspaceCount.get(wsKey) ?? 0
+    if (!settled || currentCount < MAX_WORKERS_PER_WORKSPACE) {
+      seenDispatchIds.add(w.dispatchId)
+      eligibleWorkers.push(w)
+      perWorkspaceCount.set(wsKey, currentCount + 1)
+    }
+  }
+
+  const toFetch: RawWorkerListItem[] = []
+  for (const w of eligibleWorkers) {
+    const settled = isSettledWorker(w.state, w.liveness)
+    if (settled && settledWorkerShowCache.has(w.dispatchId)) {
+      continue
+    }
+    if (toFetch.length < MAX_UNCACHED_WORKER_SHOW_PER_CYCLE) {
+      toFetch.push(w)
+    }
+  }
+
+  const fetchedShows = await runWithConcurrency(toFetch, WORKER_SHOW_CONCURRENCY, async (item) => {
+    try {
+      const res = await runner.exec(
+        orcaBin,
+        ['orchestration', 'worker-show', '--dispatch', item.dispatchId, '--json'],
+        { timeout: ORCA_CMD_TIMEOUT_MS, maxBuffer: MAX_CMD_BUFFER_BYTES }
+      )
+      const parsed = parseWorkerShow(res.stdout, item.dispatchId)
+      if (
+        parsed &&
+        isSettledWorker(parsed.state ?? item.state, parsed.liveness ?? item.liveness, parsed.stage) &&
+        collectorCacheEpoch === startCacheEpoch &&
+        (options.shouldCommit?.() ?? true)
+      ) {
+        setSettledCache(item.dispatchId, parsed)
+      }
+      return parsed
+    } catch {
+      return null
+    }
+  })
+
+  const showMap = new Map<string, RawWorkerShowData>()
+  for (const data of fetchedShows) {
+    if (data) {
+      showMap.set(data.dispatchId, data)
+    }
+  }
+
+  const worktreeRepoById = new Map<string, string>()
+  for (const wt of worktrees ?? []) {
+    worktreeRepoById.set(wt.worktreeId, wt.repo)
+  }
+
+  const allDispatches: LiveDispatchRecord[] = []
+  const dispatchByHandle = new Map<string, LiveDispatchRecord>()
+  const dispatchHandlesById = new Map<string, Set<string>>()
+
+  for (const w of eligibleWorkers) {
+    const show = showMap.get(w.dispatchId) ?? settledWorkerShowCache.get(w.dispatchId) ?? null
+    const inbox =
+      inboxByDispatchId.get(w.dispatchId) ??
+      (w.taskId ? inboxByTaskId.get(w.taskId) : undefined) ??
+      null
+
+    const workspace = show?.workspace ?? w.workspace
+    const { agentType, fullModel } = combineAgentAndModel(w.agent, show?.model ?? null)
+    const modelSource = show?.modelSource ?? (w.agent?.includes('/') ? 'worker-list' : null)
+    const state = show?.state ?? w.state
+    const liveness = show?.liveness ?? w.liveness
+    const rawVerdict = inbox?.verdict ?? null
+    const subjectSnippet = inbox?.subjectSnippet ?? null
+    const progressSnippet = show?.progressSnippet ?? null
+
+    const combinedText = [subjectSnippet, progressSnippet]
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join(' ')
+    const verdictCheckText = [inbox?.subject, progressSnippet]
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join(' ')
+    const verdict: LiveReviewVerdict | null =
+      rawVerdict === 'PASS' &&
+      !isQualifiedReviewVerdict({
+        verdict: rawVerdict,
+        agentType,
+        model: fullModel,
+        text: verdictCheckText,
+        stages
+      })
+        ? null
+        : rawVerdict
+
+    const stageAssessment = classifyStageFromModelAndText({
+      agentType,
+      model: fullModel,
+      effort: show?.effort ?? null,
+      text: combinedText,
+      verdict,
+      stages,
+      locale
+    })
+
+    const record: LiveDispatchRecord = {
+      dispatchId: w.dispatchId,
+      taskId: show?.taskId ?? w.taskId ?? inbox?.taskId ?? null,
+      runId: show?.runId ?? null,
+      workspace,
+      workspaceRepo:
+        (workspace ? worktreeRepoById.get(workspace) : undefined) ??
+        inferRepoFromWorkspaceKey(workspace),
+      state,
+      stage: show?.stage ?? null,
+      liveness,
+      waitingOnHuman: show?.waitingOnHuman ?? null,
+      model: fullModel,
+      effort: show?.effort ?? null,
+      modelSource,
+      verdict,
+      subjectSnippet,
+      ...(progressSnippet ? { progressSnippet } : {}),
+      from: inbox?.from ?? show?.terminal ?? w.terminal,
+      followUpOf: show?.followUpOf ?? null,
+      stageAssessment
+    }
+    allDispatches.push(record)
+
+    const handleSet = new Set<string>()
+    for (const candidate of [
+      show?.terminal,
+      w.terminal,
+      show?.sessionId,
+      w.sessionId,
+      show?.paneKey,
+      inbox?.from
+    ]) {
+      for (const alias of normalizeHandleAliases(candidate)) {
+        handleSet.add(alias)
+        if (!dispatchByHandle.has(alias)) {
+          dispatchByHandle.set(alias, record)
+        }
+      }
+    }
+    dispatchHandlesById.set(record.dispatchId, handleSet)
+  }
+
+  const rawWorktrees = worktrees
+  const focusedIndex = resolveFocusedWorktreeIndex(
+    rawWorktrees,
+    options.focusedWorkspaceId,
+    options.focusedDisplayName
+  )
+  const existingWorktreeIds = new Set(rawWorktrees.map((wt) => wt.worktreeId))
+  const stageDispatchRuns =
+    options.stageRunsDir !== undefined && options.stageRunsDir !== null
+      ? loadStageDispatchRuns(nowMs, options.stageRunsDir)
+      : isIsolatedCheckOrTestHost()
+        ? []
+        : loadStageDispatchRuns(nowMs)
+  const hermesSessionModels = await resolveHermesSessionModelsForCollection(options)
+
+  const workspaceViews: LiveWorkspaceView[] = rawWorktrees.map((wt, index) => {
+    const isFocused = index === focusedIndex
+    const matchedDispatches: LiveDispatchRecord[] = []
+    const matchedDispatchIds = new Set<string>()
+    const addDispatch = (d: LiveDispatchRecord): void => {
+      if (!matchedDispatchIds.has(d.dispatchId)) {
+        matchedDispatchIds.add(d.dispatchId)
+        matchedDispatches.push(d)
+      }
+    }
+
+    for (const d of allDispatches) {
+      if (!d.workspace) continue
+      if (d.workspace === wt.worktreeId) {
+        addDispatch(d)
+        continue
+      }
+      if (wt.childWorktreeIds.includes(d.workspace)) {
+        addDispatch(d)
+        continue
+      }
+      if (
+        wt.repoId &&
+        !wt.repoId.startsWith('folder-workspace:') &&
+        d.workspace.startsWith(`${wt.repoId}::`) &&
+        (wt.isMainWorktree || !existingWorktreeIds.has(d.workspace))
+      ) {
+        addDispatch(d)
+      }
+    }
+
+    const workspaceDispatchByTaskId = new Map<string, LiveDispatchRecord>()
+    for (const d of matchedDispatches) {
+      if (!d.taskId) continue
+      const existing = workspaceDispatchByTaskId.get(d.taskId)
+      if (
+        !existing ||
+        (!isLiveWorker(existing.state, existing.liveness) && isLiveWorker(d.state, d.liveness))
+      ) {
+        workspaceDispatchByTaskId.set(d.taskId, d)
+      }
+    }
+
+    const agents: LiveAgentSession[] = []
+    const workspaceAgentHandles = new Set<string>()
+    const representedDispatchIds = new Set<string>()
+    for (let agentIdx = 0; agentIdx < wt.rawAgents.length; agentIdx += 1) {
+      agents.push(
+        ...parseAgentEntry(
+          wt.rawAgents[agentIdx],
+          false,
+          nowMs,
+          stages,
+          locale,
+          wt.displayName,
+          dispatchByHandle,
+          workspaceDispatchByTaskId,
+          `${wt.worktreeId}#${agentIdx}`,
+          workspaceAgentHandles,
+          representedDispatchIds,
+          hermesSessionModels
+        )
+      )
+    }
+    agents.sort((a, b) => {
+      const rankDiff = agentSortRank(a) - agentSortRank(b)
+      if (rankDiff !== 0) return rankDiff
+      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+    })
+
+    const workingAgentCount = agents.filter((a) => a.state === 'working').length
+    const isDispatchRepresentedByAgent = (d: LiveDispatchRecord): boolean => {
+      if (representedDispatchIds.has(d.dispatchId)) {
+        return true
+      }
+      const handles = dispatchHandlesById.get(d.dispatchId)
+      if (handles) {
+        for (const h of handles) {
+          if (workspaceAgentHandles.has(h)) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+    const unrepresentedLiveDispatches = matchedDispatches.filter(
+      (d) => isLiveWorker(d.state, d.liveness) && !isDispatchRepresentedByAgent(d)
+    ).length
+    const activeAgentCount = workingAgentCount + unrepresentedLiveDispatches
+    const stalledCount = agents.filter((a) => a.stallLevel !== 'none').length
+    const waitingCount = agents.filter(
+      (a) => a.state === 'waiting' || a.state === 'blocked'
+    ).length
+    const latestVerdict = matchedDispatches.find((d) => d.verdict !== null)?.verdict ?? null
+    let activeStageAssessment = selectActiveWorkspaceAssessment(agents, matchedDispatches, locale)
+    const stageRun = pickActiveStageDispatchRun(
+      stageDispatchRuns,
+      {
+        repo: wt.repo,
+        displayName: wt.displayName,
+        path: wt.path,
+        dispatchIds: matchedDispatches
+          .filter((d) => d.workspace === wt.worktreeId)
+          .map((d) => d.dispatchId)
+      },
+      nowMs
+    )
+    if (stageRun) {
+      const runModel = stageRun.current?.model || stageRun.usedModel || ''
+      activeStageAssessment = {
+        stage: stageRun.stage,
+        confidence: 'exact',
+        stageDispatch: true,
+        reason: runModel
+          ? pickText(
+              locale,
+              `stage-dispatch active stage (${runModel})`,
+              `stage-dispatch 实际派发阶段（${runModel}）`
+            )
+          : pickText(locale, 'stage-dispatch active stage', 'stage-dispatch 实际派发阶段'),
+        ...(runModel ? { matchedModel: runModel.slice(0, 64) } : {})
+      }
+      const runDispatchId = stageRun.current?.dispatchId
+      if (runDispatchId) {
+        for (const a of agents) {
+          if (a.linkedDispatchId === runDispatchId) {
+            a.stageAssessment = { ...activeStageAssessment }
+          }
+        }
+      }
+    }
+
+    return {
+      worktreeId: wt.worktreeId,
+      repo: wt.repo,
+      displayName: wt.displayName,
+      path: wt.path,
+      branch: wt.branch,
+      status: wt.status,
+      isFocused,
+      workspaceKind: wt.workspaceKind,
+      agents: agents.slice(0, MAX_AGENTS_PER_WORKSPACE),
+      dispatches: matchedDispatches.slice(0, MAX_DISPATCHES_PER_WORKSPACE),
+      activeStageAssessment,
+      activeAgentCount,
+      stalledCount,
+      waitingCount,
+      latestVerdict
+    }
+  })
+
+  workspaceViews.sort((a, b) => {
+    if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1
+    if (a.stalledCount !== b.stalledCount) return b.stalledCount - a.stalledCount
+    if (a.waitingCount !== b.waitingCount) return b.waitingCount - a.waitingCount
+    if (a.activeAgentCount !== b.activeAgentCount) return b.activeAgentCount - a.activeAgentCount
+    if (a.dispatches.length !== b.dispatches.length) return b.dispatches.length - a.dispatches.length
+    return a.displayName.localeCompare(b.displayName, locale === 'zh' ? 'zh-Hans' : 'en')
+  })
+
+  const boundedWorkspaces = workspaceViews.slice(0, MAX_WORKSPACES_IN_SNAPSHOT)
+  const focusedView = boundedWorkspaces.find((w) => w.isFocused) ?? null
+  const draftSnapshot: LiveMonitorSnapshot = {
+    generatedAt: nowMs,
+    focusedWorkspaceId: focusedView?.worktreeId ?? null,
+    focusedDisplayName: focusedView?.displayName ?? null,
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: boundedWorkspaces,
+    hermesProcesses: hermesProcesses.slice(0, MAX_HERMES_PROCESSES),
+    statusBarText: pickText(locale, 'Live: Idle', '实时: 待机'),
+    statusBarTone: 'neutral',
+    statusBarTooltip: pickText(
+      locale,
+      'Multi-Model Dynamic Router — click to open Live Monitor',
+      '多模型动态路由 — 点击打开实时监控'
+    )
+  }
+
+  const bar = formatLiveStatusBar(draftSnapshot, locale)
+  return enforceSnapshotByteBudget({
+    ...draftSnapshot,
+    statusBarText: bar.text,
+    statusBarTone: bar.tone,
+    statusBarTooltip: bar.tooltip
+  })
+}

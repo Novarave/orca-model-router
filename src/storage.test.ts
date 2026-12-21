@@ -18,6 +18,7 @@ import {
   hasStrictSignedBlock,
   inspectMarkers,
   normalizeRoutingInput,
+  parseOrcaAccountListOutput,
   parseOrcaAgentModelsOutput,
   readFromDisk,
   removeManagedBlockFromText,
@@ -98,11 +99,13 @@ test('bilingual managed rule blocks are <= 20 lines, include fast failover, and 
   assert.ok(enBlock.includes(MANAGED_BLOCK_SIGNATURE))
   assert.ok(enBlock.includes(MANAGED_BLOCK_KNOWN_HEADER_EN))
   assert.ok(enBlock.includes('**0s**') && enBlock.includes('90-120s'))
+  assert.ok(enBlock.includes('stage-dispatch.py'))
   assert.ok(enBlock.includes('Unassigned'))
 
   assert.ok(zhBlock.includes(MANAGED_BLOCK_SIGNATURE))
   assert.ok(zhBlock.includes(MANAGED_BLOCK_KNOWN_HEADER_ZH))
   assert.ok(zhBlock.includes('0 秒等待') && zhBlock.includes('90–120 秒'))
+  assert.ok(zhBlock.includes('stage-dispatch.py'))
   assert.ok(zhBlock.includes('未分配'))
 
   assert.equal(hasStrictSignedBlock(enBlock), true)
@@ -121,7 +124,55 @@ test('bilingual managed rule blocks are <= 20 lines, include fast failover, and 
   const enMd = renderRoutingMarkdown(enCfg)
   const zhMd = renderRoutingMarkdown(zhCfg)
   assert.ok(enMd.includes('## 2.5 Deterministic Dispatch Decision Table'))
+  assert.ok(enMd.includes('Primary: agy/gemini-2.5-pro (high)'))
   assert.ok(zhMd.includes('## 2.5 确定性派发决策表'))
+  assert.ok(zhMd.includes('主用：agy/gemini-2.5-pro（high）'))
+})
+
+test('parseOrcaAccountListOutput discovers active providers dynamically and strips PII/secrets', () => {
+  const fakeTok = ['sk', 'syntheticsecret99999'].join('-')
+  const fakeEmail = ['hidden', 'example.test'].join('@')
+  const raw = JSON.stringify({
+    ok: true,
+    result: {
+      rateLimits: {
+        codex: {
+          status: 'ok',
+          planType: 'plus',
+          email: fakeEmail,
+          session: { usedPercent: 25, windowMinutes: 300, resetsAt: 1766130000000 },
+          weekly: { usedPercent: 100, windowMinutes: 10080 }
+        },
+        antigravity: {
+          status: 'ok',
+          buckets: [
+            {
+              group: 'Gemini Models',
+              usedPercent: 40,
+              windowMinutes: 300,
+              resetDescription: `token=${fakeTok}`
+            }
+          ]
+        },
+        customVendor: {
+          status: 'unconfigured'
+        }
+      }
+    }
+  })
+
+  const parsed = parseOrcaAccountListOutput(raw, { now: 1766121600000, locale: 'en' })
+  assert.equal(parsed.fetchState, 'ok')
+  assert.equal(parsed.providers.length, 2)
+  assert.equal(parsed.hiddenUnconfiguredCount, 1)
+  assert.equal(parsed.providers[0]!.providerKey, 'codex')
+  assert.equal(parsed.providers[0]!.status, 'rate_limited')
+  assert.equal(parsed.providers[0]!.planType, 'Plus')
+  assert.equal(parsed.providers[1]!.providerKey, 'antigravity')
+  assert.equal(parsed.providers[1]!.buckets[0]!.resetDescription, null)
+  const serialized = JSON.stringify(parsed)
+  assert.equal(serialized.includes(fakeEmail), false)
+  assert.equal(serialized.includes(fakeTok), false)
 })
 
 test('syncToDisk enforces 0o600 on canonical files, preserves user rule permissions, and enforces dual optimistic lock', async () => {
@@ -418,17 +469,23 @@ test('P2-1 & P2-3: config-only models marked fromConfigFallback and removeManage
   })
 })
 
-test('dependency DAG boundary scan: domain/i18n/panel have zero node:* or storage imports and zero custom JSX tags', () => {
+test('dependency DAG boundary scan: domain/i18n/live-pure/panel have zero node:* or storage imports and zero custom JSX tags', () => {
   const srcRoot = path.resolve(process.cwd(), 'src')
   const pureFiles = [
     path.join(srcRoot, 'i18n.ts'),
     path.join(srcRoot, 'types.ts'),
     path.join(srcRoot, 'domain', 'schema-catalog.ts'),
+    path.join(srcRoot, 'domain', 'stage-note.ts'),
+    path.join(srcRoot, 'domain', 'quota.ts'),
     path.join(srcRoot, 'domain', 'presets-rules.ts'),
     path.join(srcRoot, 'domain', 'routing.ts'),
+    path.join(srcRoot, 'live', 'types.ts'),
+    path.join(srcRoot, 'live', 'classifier.ts'),
+    path.join(srcRoot, 'live', 'status-bar.ts'),
     path.join(srcRoot, 'panel.tsx'),
     path.join(srcRoot, 'panel', 'state.ts'),
     path.join(srcRoot, 'panel', 'actions-helpers.ts'),
+    path.join(srcRoot, 'panel', 'view-live.tsx'),
     path.join(srcRoot, 'panel', 'view-stages.tsx'),
     path.join(srcRoot, 'panel', 'view-secondary.tsx')
   ]
@@ -452,6 +509,7 @@ test('dependency DAG boundary scan: domain/i18n/panel have zero node:* or storag
     'Card',
     'CodeView',
     'Collapsible',
+    'EmptyState',
     'Heading',
     'Input',
     'KeyValue',
@@ -468,6 +526,7 @@ test('dependency DAG boundary scan: domain/i18n/panel have zero node:* or storag
   ])
   const panelTsxFiles = [
     path.join(srcRoot, 'panel.tsx'),
+    path.join(srcRoot, 'panel', 'view-live.tsx'),
     path.join(srcRoot, 'panel', 'view-stages.tsx'),
     path.join(srcRoot, 'panel', 'view-secondary.tsx')
   ]

@@ -1,8 +1,14 @@
-// `orca plugin check` scenarios for novarave.model-router (v1.0.0):
+// `orca plugin check` scenarios for novarave.model-router (v2.3.3):
 // Covers blank_en, blank_zh, configured_en, and configured_zh.
 import type { JsonValue } from 'orca'
 import { defineCheck } from 'orca/testing'
-import { buildDispatchMap, createEmptyConfig, STAGE_ORDER, type RoutingConfig } from './types'
+import {
+  STAGE_ORDER,
+  buildDispatchMap,
+  createEmptyConfig,
+  withAutoStageNotes,
+  type RoutingConfig
+} from './types'
 
 const CHECK_TIMESTAMP = 1766121600000
 
@@ -50,37 +56,36 @@ function toStorageJson(config: RoutingConfig): JsonValue {
 const blankEn = createEmptyConfig('en', CHECK_TIMESTAMP)
 const blankZh = createEmptyConfig('zh', CHECK_TIMESTAMP)
 
-const configuredStagesEn: RoutingConfig['stages'] = {
-  plan: {
-    strategy: 'primary_fallback',
-    models: [
-      { model: 'claude/claude-sonnet-4', effort: 'high' },
-      { model: 'claude/claude-opus-4', effort: 'high' }
-    ],
-    note: 'Clarify scope and freeze interfaces before coding.'
+const configuredStagesEn = withAutoStageNotes(
+  {
+    plan: {
+      strategy: 'primary_fallback',
+      models: [
+        { model: 'claude/claude-sonnet-4', effort: 'high' },
+        { model: 'claude/claude-opus-4', effort: 'high' }
+      ]
+    },
+    build: {
+      strategy: 'parallel_split',
+      models: [
+        { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' },
+        { model: 'claude/claude-sonnet-4', effort: 'medium' }
+      ]
+    },
+    review: {
+      strategy: 'risk_tiered',
+      models: [
+        { model: 'codex/gpt-5', effort: 'high' },
+        { model: 'claude/claude-opus-4', effort: 'high' }
+      ]
+    },
+    ops: {
+      strategy: 'primary_fallback',
+      models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }]
+    }
   },
-  build: {
-    strategy: 'parallel_split',
-    models: [
-      { model: 'antigravity/gemini-2.5-pro', effort: 'high' },
-      { model: 'claude/claude-sonnet-4', effort: 'medium' }
-    ],
-    note: 'Split independent modules across worktrees.'
-  },
-  review: {
-    strategy: 'risk_tiered',
-    models: [
-      { model: 'codex/gpt-5', effort: 'high' },
-      { model: 'claude/claude-opus-4', effort: 'high' }
-    ],
-    note: 'Cross-family single audit for L1/L2, dual audit for L3.'
-  },
-  ops: {
-    strategy: 'primary_fallback',
-    models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }],
-    note: 'Deploy, summarize long logs, and write zero-token health scripts.'
-  }
-}
+  'en'
+)
 
 const configuredEn: RoutingConfig = {
   schemaVersion: 3,
@@ -91,37 +96,36 @@ const configuredEn: RoutingConfig = {
   dispatch: buildDispatchMap(configuredStagesEn)
 }
 
-const configuredStagesZh: RoutingConfig['stages'] = {
-  plan: {
-    strategy: 'primary_fallback',
-    models: [
-      { model: 'claude/claude-sonnet-4', effort: 'high' },
-      { model: 'claude/claude-opus-4', effort: 'high' }
-    ],
-    note: '需求澄清、风险分级与架构拍板。'
+const configuredStagesZh = withAutoStageNotes(
+  {
+    plan: {
+      strategy: 'primary_fallback',
+      models: [
+        { model: 'claude/claude-sonnet-4', effort: 'high' },
+        { model: 'claude/claude-opus-4', effort: 'high' }
+      ]
+    },
+    build: {
+      strategy: 'parallel_split',
+      models: [
+        { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' },
+        { model: 'claude/claude-sonnet-4', effort: 'medium' }
+      ]
+    },
+    review: {
+      strategy: 'risk_tiered',
+      models: [
+        { model: 'codex/gpt-5', effort: 'high' },
+        { model: 'claude/claude-opus-4', effort: 'high' }
+      ]
+    },
+    ops: {
+      strategy: 'primary_fallback',
+      models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }]
+    }
   },
-  build: {
-    strategy: 'parallel_split',
-    models: [
-      { model: 'antigravity/gemini-2.5-pro', effort: 'high' },
-      { model: 'claude/claude-sonnet-4', effort: 'medium' }
-    ],
-    note: '多模块按独立 worktree 并行分流开发。'
-  },
-  review: {
-    strategy: 'risk_tiered',
-    models: [
-      { model: 'codex/gpt-5', effort: 'high' },
-      { model: 'claude/claude-opus-4', effort: 'high' }
-    ],
-    note: '常规单审省额度，L3 核心/发版跨家族双审。'
-  },
-  ops: {
-    strategy: 'primary_fallback',
-    models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }],
-    note: '部署、长日志压缩与 0-Token 巡检脚本。'
-  }
-}
+  'zh'
+)
 
 const configuredZh: RoutingConfig = {
   schemaVersion: 3,

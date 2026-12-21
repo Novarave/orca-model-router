@@ -20,12 +20,22 @@ import {
 import {
   STAGE_ORDER,
   anyStageUsesHermes,
+  computeSyncSectionSummary,
   formatFamilyLabel,
+  formatQuotaPercent,
+  formatQuotaResetText,
+  formatQuotaWindowLabel,
+  formatRelativeCountdown,
   getEffortLabel,
+  getProviderQuotaStatusLabel,
   getStageTitle,
   pickText,
+  providerQuotaStatusTone,
+  quotaRemainingTone,
   resolveStageRoute,
   type ModelOption,
+  type ProviderQuotaInfo,
+  type ProviderQuotaWindow,
   type ResolvedTarget,
   type RiskLevel,
   type RouteResolution,
@@ -135,6 +145,160 @@ function summarizeDetectedModels(
   }))
 }
 
+function renderQuotaWindowRow(
+  key: string,
+  kind: 'session' | 'weekly' | 'monthly',
+  win: ProviderQuotaWindow,
+  nowMs: number,
+  locale: UiLocale
+): OrcaNode {
+  const windowLabel = formatQuotaWindowLabel(kind, win.windowMinutes, locale)
+  const resetText = formatQuotaResetText(win.resetsAt, win.resetDescription, nowMs, locale)
+  return (
+    <Stack key={key} gap="none">
+      <Row justify="between" align="center" gap="xs" wrap={true}>
+        <Text size="xs" muted={true}>
+          {windowLabel}
+        </Text>
+        <Badge tone={quotaRemainingTone(win.remainingPercent)}>
+          {pickText(
+            locale,
+            `${formatQuotaPercent(win.remainingPercent)} left · ${formatQuotaPercent(win.usedPercent)} used`,
+            `余 ${formatQuotaPercent(win.remainingPercent)} · 已用 ${formatQuotaPercent(win.usedPercent)}`
+          )}
+        </Badge>
+      </Row>
+      {resetText ? (
+        <Text size="xs" muted={true}>
+          {resetText}
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderOrcaProviderQuotaCard(
+  provider: ProviderQuotaInfo,
+  nowMs: number,
+  locale: UiLocale
+): OrcaNode {
+  const windows: Array<{ kind: 'session' | 'weekly' | 'monthly'; win: ProviderQuotaWindow }> = []
+  if (provider.session) windows.push({ kind: 'session', win: provider.session })
+  if (provider.weekly) windows.push({ kind: 'weekly', win: provider.weekly })
+  if (provider.monthly) windows.push({ kind: 'monthly', win: provider.monthly })
+
+  const statusText = getProviderQuotaStatusLabel(provider.status, locale)
+  const creditExpiry =
+    provider.resetCreditsNextExpiresAt !== null
+      ? formatRelativeCountdown(provider.resetCreditsNextExpiresAt, nowMs, locale, 'expire')
+      : null
+
+  return (
+    <Box
+      key={`provider-${provider.providerKey}`}
+      border={true}
+      radius="md"
+      padding="xs"
+      gap="xs"
+    >
+      <Row justify="between" align="center" gap="xs" wrap={true}>
+        <Text size="sm" weight="semibold">
+          {provider.displayName}
+        </Text>
+        <Row gap="xs" align="center" wrap={true}>
+          {provider.planType ? <Badge tone="accent">{provider.planType}</Badge> : null}
+          <Badge tone={providerQuotaStatusTone(provider.status)}>{statusText}</Badge>
+        </Row>
+      </Row>
+
+      {windows.length > 0 ? (
+        <Stack gap="xs">
+          {windows.map(({ kind, win }) =>
+            renderQuotaWindowRow(`${provider.providerKey}-${kind}`, kind, win, nowMs, locale)
+          )}
+        </Stack>
+      ) : null}
+
+      {provider.resetCreditsAvailable !== null && provider.resetCreditsAvailable > 0 ? (
+        <Text size="xs" muted={true}>
+          {creditExpiry
+            ? pickText(
+                locale,
+                `Reset credits: ${provider.resetCreditsAvailable} available (${creditExpiry})`,
+                `重置券：${provider.resetCreditsAvailable} 张可用（${creditExpiry}）`
+              )
+            : pickText(
+                locale,
+                `Reset credits: ${provider.resetCreditsAvailable} available`,
+                `重置券：${provider.resetCreditsAvailable} 张可用`
+              )}
+        </Text>
+      ) : null}
+
+      {provider.prepaidBalance ? (
+        <Text size="xs" muted={true}>
+          {pickText(
+            locale,
+            `Prepaid balance: ${provider.prepaidBalance}`,
+            `预付余额：${provider.prepaidBalance}`
+          )}
+        </Text>
+      ) : null}
+
+      {provider.buckets.length > 0 ? (
+        <Stack gap="xs">
+          <Separator />
+          <Text size="xs" weight="medium" muted={true}>
+            {pickText(locale, 'Model Pool Quotas', '分模型池额度')}
+          </Text>
+          {provider.buckets.map((bucket, idx) => {
+            const bucketReset = formatQuotaResetText(
+              bucket.resetsAt,
+              bucket.resetDescription,
+              nowMs,
+              locale
+            )
+            return (
+              <Stack key={`${provider.providerKey}-bucket-${idx}`} gap="none">
+                <Row justify="between" align="center" gap="xs" wrap={true}>
+                  <Text size="xs">{bucket.label}</Text>
+                  <Badge tone={quotaRemainingTone(bucket.remainingPercent)}>
+                    {pickText(
+                      locale,
+                      `${formatQuotaPercent(bucket.remainingPercent)} left`,
+                      `余 ${formatQuotaPercent(bucket.remainingPercent)}`
+                    )}
+                  </Badge>
+                </Row>
+                {bucketReset ? (
+                  <Text size="xs" muted={true}>
+                    {bucketReset}
+                  </Text>
+                ) : null}
+              </Stack>
+            )
+          })}
+        </Stack>
+      ) : null}
+
+      {windows.length === 0 &&
+      provider.buckets.length === 0 &&
+      !provider.prepaidBalance &&
+      provider.resetCreditsAvailable === null ? (
+        <Text size="xs" muted={true}>
+          {provider.status === 'ok'
+            ? pickText(
+                locale,
+                'Signed in; no per-window usage breakdown available.',
+                '已登录，暂无细粒度窗口数据'
+              )
+            : pickText(locale, `Status: ${statusText}`, `当前状态：${statusText}`)}
+        </Text>
+      ) : null}
+    </Box>
+  )
+}
+
 export function renderStatusTab(params: {
   snapshot: RouterSnapshot
   draft: RoutingConfig
@@ -160,6 +324,10 @@ export function renderStatusTab(params: {
     feedbackNotice
   } = params
   const diagnostics = snapshot.diagnostics
+  const accountQuotas = diagnostics.accountQuotas
+  const showQuotaCard =
+    accountQuotas?.fetchState === 'unavailable' ||
+    (accountQuotas?.providers.length ?? 0) > 0
   const showHermesCard =
     diagnostics.hermesDetected ||
     diagnostics.hermesAccounts.length > 0 ||
@@ -168,6 +336,8 @@ export function renderStatusTab(params: {
     (item) => item.fromConfigFallback !== true
   )
   const detectedItems = summarizeDetectedModels(trulyDetectedModels, locale)
+  const syncSection = computeSyncSectionSummary(diagnostics, locale)
+  const nowMs = diagnostics.checkedAt
 
   return (
     <Stack gap="sm">
@@ -195,6 +365,53 @@ export function renderStatusTab(params: {
       ) : null}
 
       {renderFeedbackCallouts({ locale, errorMessage, isConflictError, feedbackNotice, saving })}
+
+      {showQuotaCard ? (
+        <Card
+          title={pickText(locale, 'Provider Quotas Overview', '全渠道额度总览')}
+          description={pickText(
+            locale,
+            'Read-only sanitized quota percentages from local Orca accounts (zero emails, keys, or tokens)',
+            '读取本地 Orca 渠道只读额度状态，仅展示脱敏百分比，绝不输出任何邮箱、密钥或令牌'
+          )}
+        >
+          <Stack gap="xs">
+            {accountQuotas?.fetchState === 'unavailable' ? (
+              <Box border={true} radius="md" padding="xs" gap="none">
+                <Row justify="between" align="center" gap="xs" wrap={true}>
+                  <Text size="sm" weight="medium">
+                    {pickText(locale, 'Orca Provider Quotas', 'Orca 渠道额度')}
+                  </Text>
+                  <Badge tone="neutral">{pickText(locale, 'Unavailable', '未获取到')}</Badge>
+                </Row>
+                <Text size="xs" muted={true}>
+                  {pickText(
+                    locale,
+                    'CLI unavailable or returned no quota data; click "Refresh Status" below to retry.',
+                    'CLI 不可用或未返回有效额度数据，可点击下方「刷新环境状态」重试'
+                  )}
+                </Text>
+              </Box>
+            ) : accountQuotas && accountQuotas.providers.length > 0 ? (
+              <Stack gap="xs">
+                {accountQuotas.providers.map((provider) =>
+                  renderOrcaProviderQuotaCard(provider, nowMs, locale)
+                )}
+              </Stack>
+            ) : null}
+
+            {accountQuotas && accountQuotas.hiddenUnconfiguredCount > 0 ? (
+              <Text size="xs" muted={true}>
+                {pickText(
+                  locale,
+                  `Automatically hid ${accountQuotas.hiddenUnconfiguredCount} signed-out or unconfigured provider(s)`,
+                  `已自动隐藏 ${accountQuotas.hiddenUnconfiguredCount} 个未登录或未配置渠道`
+                )}
+              </Text>
+            ) : null}
+          </Stack>
+        </Card>
+      ) : null}
 
       <Card
         title={pickText(locale, 'Detected Local Models', '本机已发现模型')}
@@ -258,6 +475,16 @@ export function renderStatusTab(params: {
                   {diagnostics.hermesPoolSummary}
                 </Badge>
               </Row>
+            ) : null}
+
+            {diagnostics.hermesQuotaSummary ? (
+              <Text size="xs" muted={true}>
+                {pickText(
+                  locale,
+                  `Allowance: ${diagnostics.hermesQuotaSummary}`,
+                  `当前余量：${diagnostics.hermesQuotaSummary}`
+                )}
+              </Text>
             ) : null}
 
             {diagnostics.hermesAccounts.length === 0 ? (
@@ -329,13 +556,10 @@ export function renderStatusTab(params: {
         </Card>
       ) : null}
 
-      <Card
-        title={pickText(locale, 'Global Sync Files', '全局同步文件状态')}
-        description={pickText(
-          locale,
-          'Canonical routing files and managed rule blocks across agent tools',
-          '查看全局路由真源文件及各工具规则区块同步结果'
-        )}
+      <Collapsible
+        key={syncSection.hasIssue ? 'sync-status-alert' : 'sync-status-ok'}
+        title={syncSection.title}
+        defaultOpen={syncSection.defaultOpen}
       >
         <Stack gap="xs">
           <Row gap="xs" align="center" wrap={true}>
@@ -396,7 +620,7 @@ export function renderStatusTab(params: {
             </Stack>
           )}
         </Stack>
-      </Card>
+      </Collapsible>
 
       <Stack gap="xs">
         <Row gap="xs" wrap={true}>
@@ -697,8 +921,8 @@ export function renderMemoryTab(params: {
           <Text size="xs" muted={true}>
             {pickText(
               locale,
-              '3. Review & Gate: Strictly cross-family read-only diff audits; single for L1/L2, parallel dual for L3; reject only on P0/P1 (2-round fuse).',
-              '③ 审核与终审：强制跨家族只读查漏洞（含 L3 编码前架构盲审），按风险单审或双审；仅 P0/P1 打回且最多 2 轮熔断。'
+              '3. Review & Gate: Strictly cross-family read-only diff audits; single for L1/L2, parallel dual for L3; reject only on real P0/P1 (downgrade fuzz to P2/known limitations; stop on pass, <=10-round cap, brake after 2 non-converging rounds).',
+              '③ 审核与终审：强制跨家族只读查漏洞（含 L3 编码前架构盲审），按风险单审或双审；仅真实可触发 P0/P1 打回（fuzz 降级不阻断；放行即停、按需 ≤10 轮上限、连续 2 轮无收敛硬刹车）。'
             )}
           </Text>
           <Text size="xs" muted={true}>

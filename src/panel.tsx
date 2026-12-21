@@ -1,10 +1,32 @@
-// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v1.0.0).
+// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v2.3.3).
 // Pure Orca declarative components only — zero custom JSX tags, zero node:* or storage imports.
 import { plugin, Stack, Tab, Tabs, type PanelContext } from 'orca'
-import { buildSortedModelCatalog, getKnownModelOptions, handleTabChange, loadSnapshot } from './panel/actions-helpers'
-import { applySnapshot, getActiveSignal, isCurrentMount, readPanelState, resetPanelState, setActiveSignal } from './panel/state'
+import {
+  buildSortedModelCatalog,
+  consumePendingOpenLiveIntent,
+  getKnownModelOptions,
+  handleOpenLiveTabEvent,
+  handleTabChange,
+  loadLiveSnapshot,
+  loadSnapshot
+} from './panel/actions-helpers'
+import {
+  applyLiveSnapshot,
+  applySnapshot,
+  getActiveSignal,
+  isCurrentMount,
+  readPanelState,
+  resetPanelState,
+  setActiveSignal
+} from './panel/state'
+import { renderLiveTab } from './panel/view-live'
 import { renderMemoryTab, renderStatusTab } from './panel/view-secondary'
-import { renderCorruptRecoveryCallout, renderLoadingFallback, renderPanelHeader, renderStagesTab } from './panel/view-stages'
+import {
+  renderCorruptRecoveryCallout,
+  renderLoadingFallback,
+  renderPanelHeader,
+  renderStagesTab
+} from './panel/view-stages'
 import { pickText } from './types'
 
 export function setup(ctx: PanelContext): void {
@@ -20,6 +42,14 @@ export function setup(ctx: PanelContext): void {
         }
       })
     }),
+    plugin.on('live.updated', (incoming) => {
+      if (!isCurrentMount(ctx.signal)) return
+      applyLiveSnapshot(incoming)
+    }),
+    plugin.on('live.openTab', () => {
+      if (!isCurrentMount(ctx.signal)) return
+      handleOpenLiveTabEvent()
+    }),
     {
       dispose() {
         if (getActiveSignal() === ctx.signal) setActiveSignal(null)
@@ -27,6 +57,8 @@ export function setup(ctx: PanelContext): void {
     }
   )
   void loadSnapshot({ silent: true, forceSyncDraft: false })
+  void loadLiveSnapshot({ forceRefresh: false, silentUnknown: true })
+  void consumePendingOpenLiveIntent()
 }
 
 export default function Panel() {
@@ -58,7 +90,11 @@ export default function Panel() {
     <Stack gap="sm">
       {renderPanelHeader(s.snapshot, locale, s.saving, s.dirty)}
       {renderCorruptRecoveryCallout(s.snapshot, locale, s.saving, s.confirmCorruptTarget)}
-      <Tabs label={pickText(locale, 'Navigation', '导航标签')} value={s.activeTab} onChange={handleTabChange}>
+      <Tabs
+        label={pickText(locale, 'Navigation', '导航标签')}
+        value={s.activeTab}
+        onChange={handleTabChange}
+      >
         <Tab value="stages" label={pickText(locale, 'Stages', '阶段分配')} icon="layers">
           {renderStagesTab({
             ...shared,
@@ -68,6 +104,18 @@ export default function Panel() {
             customInputMap: s.customInputMap,
             customAddMap: s.customAddMap,
             externalChangeNotice: s.externalChangeNotice
+          })}
+        </Tab>
+        <Tab value="live" label={pickText(locale, 'Live', '实时监控')} icon="gauge">
+          {renderLiveTab({
+            snapshot: s.liveSnapshot,
+            locale,
+            scope: s.liveScope,
+            selectedPaneKey: s.liveSelectedPaneKey,
+            chatPinned: s.liveChatPinned,
+            selectedWorkspaceId: s.liveSelectedWorkspaceId,
+            loading: s.liveLoading,
+            error: s.liveError
           })}
         </Tab>
         <Tab value="status" label={pickText(locale, 'Status', '状态与检测')} icon="activity">

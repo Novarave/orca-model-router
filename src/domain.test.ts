@@ -14,18 +14,25 @@ import {
   buildDispatchMap,
   buildDispatchTarget,
   coerceEffortForModel,
+  computeHeaderQuotaSummary,
   computeRouteAlerts,
+  computeSyncSectionSummary,
   configsEqual,
   createEmptyConfig,
   evaluateCrossFamilyWarnings,
+  formatQuotaWindowLabel,
+  formatRelativeCountdown,
+  generateStageNote,
   getSupportedEffortsForModel,
   inferHermesNativeEfforts,
   inferModelFamily,
   isConfigAllEmpty,
   isSameModelFamily,
+  resolveAntigravityOrcaLaunch,
   resolveL3PlanModel,
   resolveStageRoute,
   validateModelId,
+  withAutoStageNotes,
   type ModelOption,
   type RoutingConfig
 } from './types'
@@ -210,6 +217,125 @@ test('buildDispatchTarget maps orca agents, hermes providers, and custom models 
   assert.equal(customTarget.cli, 'custom')
   assert.equal(customTarget.executable, false)
   assert.equal(customTarget.commandTemplate, null)
+
+  // Antigravity official effort mapping (v2.3.x): xhigh/none/minimal/max -> composite model ID without --effort
+  assert.deepEqual(resolveAntigravityOrcaLaunch('gemini-2.5-pro', 'xhigh'), {
+    model: 'gemini-2.5-pro-xhigh',
+    effortFlag: null
+  })
+  assert.deepEqual(resolveAntigravityOrcaLaunch('gemini-2.5-pro', 'max'), {
+    model: 'gemini-2.5-pro-max',
+    effortFlag: null
+  })
+  assert.deepEqual(resolveAntigravityOrcaLaunch('gemini-2.5-pro', 'high'), {
+    model: 'gemini-2.5-pro',
+    effortFlag: '--effort high'
+  })
+  assert.deepEqual(resolveAntigravityOrcaLaunch('gemini-2.5-pro-xhigh', 'high'), {
+    model: 'gemini-2.5-pro',
+    effortFlag: '--effort high'
+  })
+  assert.deepEqual(resolveAntigravityOrcaLaunch('gemini-2.5-pro', 'default'), {
+    model: 'gemini-2.5-pro',
+    effortFlag: null
+  })
+
+  const agyXhigh = buildDispatchTarget({ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' })
+  assert.equal(agyXhigh.cli, 'orca')
+  assert.equal(agyXhigh.model, 'gemini-2.5-pro-xhigh')
+  assert.equal(agyXhigh.effortFlag, null)
+  assert.ok(agyXhigh.commandTemplate?.includes('--agent antigravity --model gemini-2.5-pro-xhigh '))
+  assert.equal(agyXhigh.commandTemplate?.includes('--effort'), false)
+})
+
+test('auto-generated stage notes and bilingual quota summary helpers behave deterministically', () => {
+  assert.equal(generateStageNote([], 'en'), '')
+  assert.equal(
+    generateStageNote([{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }], 'en'),
+    'Primary: agy/gemini-2.5-pro (xhigh)'
+  )
+  assert.equal(
+    generateStageNote(
+      [
+        { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' },
+        { model: 'codex/gpt-5', effort: 'high' }
+      ],
+      'zh'
+    ),
+    '主用：agy/gemini-2.5-pro（xhigh）｜兜底：codex/gpt-5（high）'
+  )
+
+  // Overflow protection strictly respects MAX_NOTE_LENGTH (200)
+  const longPool = [1, 2, 3, 4].map((n) => ({
+    model: `provider-${n}/${'m'.repeat(85)}`,
+    effort: 'high' as const
+  }))
+  assert.ok(generateStageNote(longPool, 'en').length <= 200)
+  assert.ok(generateStageNote(longPool, 'zh').length <= 200)
+
+  const autoStages = withAutoStageNotes(
+    autoFillDraftFromDiscoveredModels(SAMPLE_DISCOVERED),
+    'en'
+  )
+  assert.ok(autoStages.build.note.startsWith('Primary: '))
+
+  // Quota header summary & sync section summary
+  const summaryEn = computeHeaderQuotaSummary(
+    {
+      accountQuotas: {
+        fetchState: 'ok',
+        hiddenUnconfiguredCount: 0,
+        checkedAt: 1700000000000,
+        providers: [
+          {
+            providerKey: 'codex',
+            displayName: 'Codex',
+            status: 'ok',
+            statusLabel: 'OK',
+            planType: 'Plus',
+            session: { usedPercent: 20, remainingPercent: 80, windowMinutes: 300, resetsAt: null, resetDescription: null },
+            weekly: null,
+            monthly: null,
+            prepaidBalance: null,
+            resetCreditsAvailable: null,
+            resetCreditsNextExpiresAt: null,
+            buckets: [],
+            updatedAt: null
+          }
+        ]
+      },
+      hermesAccounts: [],
+      hermesPoolSummary: null,
+      hermesQuotaSummary: null
+    },
+    'en'
+  )
+  assert.ok(summaryEn && summaryEn.tone === 'success' && summaryEn.label.includes('1 Quotas OK'))
+  assert.equal(formatQuotaWindowLabel('session', 300, 'en'), '5h window')
+  assert.equal(formatRelativeCountdown(1_700_003_600_000, 1_700_000_000_000, 'en'), 'Resets in 1h')
+
+  const syncCollapsed = computeSyncSectionSummary(
+    {
+      syncState: 'synced_global',
+      configBlockedReason: null,
+      syncTargets: [
+        { label: 'JSON', path: 'a', synced: true, exists: true, required: true, detail: 'ok' }
+      ]
+    },
+    'en'
+  )
+  assert.equal(syncCollapsed.defaultOpen, false)
+  const syncExpanded = computeSyncSectionSummary(
+    {
+      syncState: 'stale_rules',
+      configBlockedReason: null,
+      syncTargets: [
+        { label: 'JSON', path: 'a', synced: false, exists: true, required: true, stale: true, detail: 'stale' }
+      ]
+    },
+    'en'
+  )
+  assert.equal(syncExpanded.defaultOpen, true)
 })
 
 test('resolveStageRoute handles blank stages, L0 skip, L2 parallel split, and L3 arch review gate', () => {
@@ -277,7 +403,17 @@ const HYGIENE_CHECKS: ReadonlyArray<{ name: string; re: RegExp }> = [
   },
   {
     name: 'secret key prefix',
-    re: /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{8,})\b/
+    re: new RegExp(
+      '\\b(?:' +
+        ['sk', '[A-Za-z0-9_-]{8,}'].join('-') +
+        '|' +
+        ['ghp', '[A-Za-z0-9]{8,}'].join('_') +
+        '|AIza[A-Za-z0-9_-]{8,})\\b'
+    )
+  },
+  {
+    name: 'local plugin reference',
+    re: new RegExp('local' + '\\.model-router')
   }
 ]
 
@@ -326,7 +462,7 @@ test('public repository hygiene scan: zero hardcoded home paths, LAN IPs, emails
         walk(fullPath)
         continue
       }
-      if (/\.(ts|tsx|md|json)$/i.test(entry.name)) {
+      if (/\.(ts|tsx|md|json|py)$/i.test(entry.name)) {
         textFiles.push(fullPath)
       } else if (!/\.(png|svg|jpg|jpeg|webp)$/i.test(entry.name) && entry.name !== 'LICENSE' && entry.name !== '.gitignore') {
         const stat = fs.statSync(fullPath)

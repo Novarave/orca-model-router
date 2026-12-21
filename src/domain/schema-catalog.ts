@@ -66,7 +66,7 @@ export interface StageConfig {
   strategy: StageStrategy
   /** Ordered pool of 0..MAX_MODELS_PER_STAGE distinct models (empty = unassigned; index 0 = primary). */
   models: StageModelEntry[]
-  /** Optional custom note for this stage. */
+  /** Auto-generated read-only summary derived from `models` (Primary / Fallback + effort). */
   note: string
 }
 
@@ -240,6 +240,71 @@ export interface SyncTargetStatus {
   detail: string
 }
 
+export type ProviderQuotaStatus = 'ok' | 'rate_limited' | 'error' | 'unavailable' | 'unconfigured'
+
+export interface ProviderQuotaWindow {
+  /** Normalized 0..100 used percentage (at most 1 decimal). */
+  usedPercent: number
+  /** Remaining percentage (100 - usedPercent), clamped 0..100. */
+  remainingPercent: number
+  /** Window duration in minutes if provided (e.g. 300 for 5h, 10080 for 7d). */
+  windowMinutes: number | null
+  /** Reset epoch milliseconds if provided and finite positive. */
+  resetsAt: number | null
+  /** Sanitized short reset description (zero emails/tokens/paths), or null. */
+  resetDescription: string | null
+}
+
+export interface ProviderQuotaBucket {
+  /** Sanitized display label for the model/pool bucket. */
+  label: string
+  /** Optional sanitized group label. */
+  group: string | null
+  /** Optional sanitized window label. */
+  windowName: string | null
+  usedPercent: number
+  remainingPercent: number
+  windowMinutes: number | null
+  resetsAt: number | null
+  resetDescription: string | null
+}
+
+export interface ProviderQuotaInfo {
+  /** Provider key inside `result.rateLimits` (e.g. "codex", "antigravity", or future keys). */
+  providerKey: string
+  /** Sanitized human-readable display name. */
+  displayName: string
+  status: ProviderQuotaStatus
+  /** Localized status label. */
+  statusLabel: string
+  /** Sanitized plan label (e.g. "Plus", "Pro", "Max", "Ultra") or null. */
+  planType: string | null
+  session: ProviderQuotaWindow | null
+  weekly: ProviderQuotaWindow | null
+  monthly: ProviderQuotaWindow | null
+  /** Optional sanitized numeric/currency prepaid balance string. */
+  prepaidBalance: string | null
+  /** Available rate-limit reset credits count (> 0), or null. */
+  resetCreditsAvailable: number | null
+  /** Next expiry epoch ms for reset credits, or null. */
+  resetCreditsNextExpiresAt: number | null
+  /** Sanitized per-model/pool buckets. */
+  buckets: ProviderQuotaBucket[]
+  /** Last updated epoch ms reported by Orca, or null. */
+  updatedAt: number | null
+}
+
+export type OrcaAccountQuotaFetchState = 'ok' | 'unavailable' | 'skipped'
+
+export interface OrcaAccountQuotaSnapshot {
+  fetchState: OrcaAccountQuotaFetchState
+  /** Auto-discovered active or configured providers (strictly sanitized, zero PII). */
+  providers: ProviderQuotaInfo[]
+  /** Count of hidden unconfigured/signed-out providers kept out of UI clutter. */
+  hiddenUnconfiguredCount: number
+  checkedAt: number | null
+}
+
 export interface EnvironmentDiagnostics {
   checkedAt: number
   routingJsonPath: string
@@ -259,6 +324,8 @@ export interface EnvironmentDiagnostics {
   hermesPoolSummary: string | null
   /** Concise sanitized quota summary if available, else null. */
   hermesQuotaSummary: string | null
+  /** Sanitized multi-provider quota overview fetched from `orca account list --json`. */
+  accountQuotas?: OrcaAccountQuotaSnapshot
   syncTargets: SyncTargetStatus[]
   discoveredModels: ModelOption[]
   warnings: string[]
@@ -657,6 +724,46 @@ export function coerceEffortForModel(
 }
 
 const ORCA_DIRECT_AGENTS = new Set(['antigravity', 'codex', 'claude'])
+const ANTIGRAVITY_LEVEL_SUFFIX_RE = /^(.+)[-:](none|minimal|low|medium|high|xhigh|max)$/i
+const ANTIGRAVITY_STATIC_EFFORTS: ReadonlySet<string> = new Set(['low', 'medium', 'high'])
+const ANTIGRAVITY_COMPOSITE_EFFORTS: ReadonlySet<string> = new Set([
+  'none',
+  'minimal',
+  'xhigh',
+  'max'
+])
+
+/**
+ * Map Antigravity model + effort to Orca worker-start arguments matching official `agy` model IDs.
+ * Orca's static preflight allows `--effort` in {low, medium, high}, while composite model IDs
+ * (e.g. `<model>-xhigh` without `--effort`) handle {none, minimal, xhigh, max} natively.
+ */
+export function resolveAntigravityOrcaLaunch(
+  modelId: string,
+  effort: EffortLevel
+): { model: string; effortFlag: string | null } {
+  const normalizedEffort = effort.trim().toLowerCase()
+  if (!normalizedEffort || normalizedEffort === 'default') {
+    return { model: modelId, effortFlag: null }
+  }
+  const suffixMatch = ANTIGRAVITY_LEVEL_SUFFIX_RE.exec(modelId)
+  const family = suffixMatch ? suffixMatch[1]! : modelId
+  const existingLevel = suffixMatch ? suffixMatch[2]!.toLowerCase() : null
+
+  if (ANTIGRAVITY_COMPOSITE_EFFORTS.has(normalizedEffort)) {
+    if (existingLevel === normalizedEffort) {
+      return { model: modelId, effortFlag: null }
+    }
+    return { model: `${family}-${normalizedEffort}`, effortFlag: null }
+  }
+  if (ANTIGRAVITY_STATIC_EFFORTS.has(normalizedEffort)) {
+    if (existingLevel === normalizedEffort) {
+      return { model: modelId, effortFlag: null }
+    }
+    return { model: family, effortFlag: `--effort ${normalizedEffort}` }
+  }
+  return { model: modelId, effortFlag: `--effort ${effort}` }
+}
 
 export function buildDispatchTarget(entry: StageModelEntry): DispatchTarget {
   const rawModel = entry.model.trim()
@@ -681,17 +788,23 @@ export function buildDispatchTarget(entry: StageModelEntry): DispatchTarget {
 
   if (parts[0] && ORCA_DIRECT_AGENTS.has(parts[0]) && parts.length >= 2) {
     const agent = parts[0]
-    const modelId = parts.slice(1).join('/')
-    const effortFlag = effort !== 'default' ? `--effort ${effort}` : null
-    const effortPart = effortFlag ? ` ${effortFlag}` : ''
+    const rawModelId = parts.slice(1).join('/')
+    const resolved =
+      agent === 'antigravity'
+        ? resolveAntigravityOrcaLaunch(rawModelId, effort)
+        : {
+            model: rawModelId,
+            effortFlag: effort !== 'default' ? `--effort ${effort}` : null
+          }
+    const effortPart = resolved.effortFlag ? ` ${resolved.effortFlag}` : ''
     return {
       cli: 'orca',
       executable: true,
       agent,
-      model: modelId,
-      effortFlag,
+      model: resolved.model,
+      effortFlag: resolved.effortFlag,
       supervised: true,
-      commandTemplate: `orca orchestration worker-start --environment local --agent ${agent} --model ${modelId}${effortPart} --worktree new-child --repo '<repo>' --spec-file '/path/to/spec.md'`
+      commandTemplate: `orca orchestration worker-start --environment local --agent ${agent} --model ${resolved.model}${effortPart} --worktree new-child --repo '<repo>' --spec-file '/path/to/spec.md'`
     }
   }
 

@@ -100,7 +100,7 @@ export function stagesEqual(
   b: Record<StageId, StageConfig>,
   options?: { compareNotes?: boolean }
 ): boolean {
-  const compareNotes = options?.compareNotes !== false
+  const compareNotes = options?.compareNotes === true
   for (const stageId of STAGE_ORDER) {
     const stageA = a[stageId]
     const stageB = b[stageId]

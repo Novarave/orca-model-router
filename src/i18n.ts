@@ -57,7 +57,7 @@ export const STAGE_TEXT: Record<UiLocale, Record<'plan' | 'build' | 'review' | '
       badge: 'Cross-Family Blind Review',
       scope: 'Read-Only Diff Audit / Security & Concurrency / Release Gate',
       description:
-        'Independently audit diffs using a different model family from the author. Reject only on P0/P1 defects (max 2 rework rounds).'
+        'Independently audit diffs using a different model family from the author. Reject only on real-world triggerable P0/P1 defects (downgrade synthetic fuzz to P2/known limitations), brake after 2 non-converging rounds, hard cap <= 10 rounds (stop immediately on pass).'
     },
     ops: {
       title: '4. Ops & Deploy',
@@ -91,7 +91,7 @@ export const STAGE_TEXT: Record<UiLocale, Record<'plan' | 'build' | 'review' | '
       badge: '跨家族盲审',
       scope: '只读 Diff 盲审 / 安全并发排查 / 发版终审 / 争议仲裁',
       description:
-        '强制避开开发同家族模型只读查漏洞与边界，只因 P0/P1 打回（最多 2 轮熔断），高风险支持并行双审。'
+        '强制避开开发同家族模型只读查漏洞与边界，仅真实可触发 P0/P1 打回（对抗性 fuzz 降级为 P2/已知限制禁阻断），连续 2 轮无收敛硬刹车，按需最多 10 轮硬上限（放行即停），高风险支持并行双审。'
     },
     ops: {
       title: '④ 杂活与部署',

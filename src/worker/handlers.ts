@@ -12,9 +12,11 @@ import {
   isIsolatedCheckOrTestHost,
   mergeKnownModelsWithCli,
   normalizeRoutingInput,
+  peekAccountQuotasCache,
   peekCliModelsCache,
   peekProbeFreshness,
   readFromDisk,
+  refreshAccountQuotas,
   refreshHermesHealth,
   removeManagedBlocksFromDisk,
   resolvePaths,
@@ -60,6 +62,7 @@ import {
   showNotification,
   type LoadedState
 } from './runtime'
+import type { LiveMonitorController } from './live-service'
 import { isAutomatedTestOrCheckRuntime } from './watcher'
 
 const execFileAsync = promisify(execFile)
@@ -192,10 +195,9 @@ export function formatRemoveManagedBlocksMessage(
 }
 
 /**
- * On-demand background Hermes CLI SWR refresh:
- * ONLY runs when local Hermes config/auth is detected or a hermes/* model is configured.
+ * On-demand background SWR refresh for optional Hermes health and Orca account quotas.
  */
-function scheduleHermesSwrRefresh(
+function scheduleBackgroundSwrRefresh(
   orca: OrcaWorkerApi,
   epoch: number,
   config: RoutingConfig
@@ -203,14 +205,15 @@ function scheduleHermesSwrRefresh(
   if (!isEpochActive(epoch) || getSwrInFlightEpoch() === epoch) {
     return
   }
-  if (!hasHermesEnvironment(resolvePaths(), config)) {
-    return
-  }
+  const hasHermes = hasHermesEnvironment(resolvePaths(), config)
   setSwrInFlightEpoch(epoch)
   void (async () => {
     try {
-      const changed = await refreshHermesHealth({ config })
-      if (!isEpochActive(epoch) || !changed) {
+      const [hermesChanged, accountQuotasChanged] = await Promise.all([
+        hasHermes ? refreshHermesHealth({ config }) : Promise.resolve(false),
+        refreshAccountQuotas()
+      ])
+      if (!isEpochActive(epoch) || (!hermesChanged && !accountQuotasChanged)) {
         return
       }
       await enqueueWrite(epoch, async () => {
@@ -385,9 +388,13 @@ function assertRemoveDisableSyncNotConflicted(
   }
 }
 
-export function registerWorkerHandlers(orca: OrcaWorkerApi, epoch: number): Disposable[] {
+export function registerWorkerHandlers(
+  orca: OrcaWorkerApi,
+  epoch: number,
+  liveController?: LiveMonitorController
+): Disposable[] {
   return [
-    // 1. Read-only load: fast CLI model discovery + on-demand Hermes SWR (ZERO disk writes)
+    // 1. Read-only load: fast CLI model discovery + background SWR (ZERO disk writes)
     orca.panels.handle('routing.get', async () => {
       const revision = nextRevision()
       const state = await loadAndVerifyState(orca)
@@ -396,6 +403,7 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, epoch: number): Disp
         !isolated &&
         !peekProbeFreshness().hermesFresh &&
         hasHermesEnvironment(resolvePaths(), state.config)
+      const needsQuotaSwr = !isolated && peekAccountQuotasCache()?.fresh !== true
       const snapshot = await buildSnapshot(state.config, {
         epoch,
         revision,
@@ -409,8 +417,8 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, epoch: number): Disp
       })
       await pushStatusBar(orca, snapshot, epoch)
       await maybeNotifyDangerAlerts(orca, snapshot, epoch)
-      if (needsHermesSwr) {
-        scheduleHermesSwrRefresh(orca, epoch, state.config)
+      if (needsHermesSwr || needsQuotaSwr) {
+        scheduleBackgroundSwrRefresh(orca, epoch, state.config)
       }
       return snapshot
     }),
@@ -743,9 +751,34 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, epoch: number): Disp
       })
     }),
 
+    // 7. Live route monitor snapshot & one-shot open-tab intent (strictly read-only)
+    ...(liveController
+      ? [
+          orca.panels.handle('live.get', async (input) => {
+            return liveController.handleLiveGet(input)
+          }),
+          orca.panels.handle('live.consumeOpenIntent', async () => {
+            return { openLive: liveController.consumeOpenLiveIntent() }
+          })
+        ]
+      : []),
+
     // Command 1: Open sidebar panel
     orca.commands.register('model-router.openPanel', async () => {
       return openRouterPanel(orca)
+    }),
+
+    // Command 1b: Open sidebar panel and switch directly to live monitor tab
+    orca.commands.register('model-router.openLive', async () => {
+      liveController?.markOpenLiveIntent()
+      const result = await openRouterPanel(orca)
+      try {
+        orca.panels.post('live.openTab', { requestedAt: Date.now() })
+      } catch {
+        // Ignore if no panel is open yet
+      }
+      liveController?.triggerRefresh(true)
+      return result
     }),
 
     // Command 2: Sync global routing files now

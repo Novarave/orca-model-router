@@ -15,13 +15,15 @@ import {
   coerceEffortForModel,
   createEmptyStages,
   formatFamilyLabel,
-  getAllDefaultNotesForStage,
+  formatModelOptionLabel,
+  generateStageNote,
   getEffortLabel,
-  getStageStrategyCopy,
   getStageTitle,
   inferModelFamily,
   pickText,
   validateModelId,
+  withAutoStageNote,
+  withAutoStageNotes,
   type EffortLevel,
   type ModelOption,
   type RiskLevel,
@@ -35,9 +37,11 @@ import {
 import {
   activeTabAtom,
   applyError,
+  applyLiveSnapshot,
   applySnapshot,
   beginRpcRequest,
   buildMutationFeedback,
+  bumpTabChangeSeq,
   clearCustomInputsForStage,
   clearTransientNotices,
   cloneConfig,
@@ -56,11 +60,22 @@ import {
   feedbackNoticeAtom,
   getActiveLocale,
   getActiveSignal,
+  getErrorCode,
+  getTabChangeSeq,
   isCurrentMount,
+  liveChatPinnedAtom,
+  liveErrorAtom,
+  liveLoadingAtom,
+  liveScopeAtom,
+  liveSelectedPaneKeyAtom,
+  liveSelectedWorkspaceIdAtom,
+  liveSnapshotAtom,
   loadingAtom,
   loadingErrorAtom,
   localizeErrorMessage,
+  pickMostRecentActiveAgent,
   resolveDraftBaseKind,
+  resolveVisibleWorkspaceAgents,
   sanitizeUserMessage,
   savingAtom,
   simulatorAuthorAtom,
@@ -68,8 +83,11 @@ import {
   simulatorRiskAtom,
   simulatorStageAtom,
   snapshotAtom,
-  type FeedbackNotice
+  type FeedbackNotice,
+  type LiveScope
 } from './state'
+
+export { formatModelOptionLabel }
 
 export function isEffortLevel(value: string): value is EffortLevel {
   return VALID_EFFORT_SET.has(value)
@@ -97,22 +115,6 @@ function getModelSortGroup(value: string): number {
   if (lower.startsWith('claude/')) return 2
   if (lower.startsWith('hermes/')) return 3
   return 4
-}
-
-/** Shortens common prefixes cleanly for compact sidebar Select menus. */
-export function formatModelOptionLabel(option: Pick<ModelOption, 'value' | 'label'>): string {
-  const value = option.value
-  const lower = value.toLowerCase()
-  if (lower.startsWith('antigravity/')) {
-    return `agy/${value.slice('antigravity/'.length)}`
-  }
-  if (lower.startsWith('codex/')) {
-    return `codex/${value.slice('codex/'.length)}`
-  }
-  if (lower.startsWith('claude/')) {
-    return `claude/${value.slice('claude/'.length)}`
-  }
-  return value
 }
 
 export function buildSortedModelCatalog(snapshot: RouterSnapshot): {
@@ -306,7 +308,7 @@ function mutateDraftStage(
     if (!prev) return prev
     const nextStages: Record<StageId, StageConfig> = {
       ...prev.stages,
-      [stageId]: updater(prev.stages[stageId])
+      [stageId]: withAutoStageNote(updater(prev.stages[stageId]), prev.locale)
     }
     return {
       ...prev,
@@ -321,9 +323,11 @@ export function handleToggleLocale(): void {
   if (read(savingAtom)) return
   update(draftAtom, (prev) => {
     if (!prev) return prev
+    const nextLocale: UiLocale = prev.locale === 'zh' ? 'en' : 'zh'
     return {
       ...prev,
-      locale: prev.locale === 'zh' ? 'en' : 'zh'
+      locale: nextLocale,
+      stages: withAutoStageNotes(prev.stages, nextLocale)
     }
   })
   clearTransientNotices()
@@ -340,7 +344,10 @@ export function handleAutoFillFromDiscovered(): void {
   )
   if (detectedOnly.length === 0) return
 
-  const filledStages = autoFillDraftFromDiscoveredModels(detectedOnly)
+  const filledStages = withAutoStageNotes(
+    autoFillDraftFromDiscoveredModels(detectedOnly),
+    draft.locale
+  )
   set(draftAtom, {
     ...draft,
     stages: filledStages
@@ -391,20 +398,10 @@ export function handleClearAll(): void {
 export function handleStrategyChange(stageId: StageId, nextValue: string): void {
   if (!isStageStrategy(nextValue)) return
   if (!ALLOWED_STRATEGIES_BY_STAGE[stageId].includes(nextValue)) return
-  const locale = getActiveLocale()
-  const defaultNotes = getAllDefaultNotesForStage(stageId)
-  const strategyDefaultNote = getStageStrategyCopy(stageId, nextValue, locale)?.defaultNote
-
-  mutateDraftStage(stageId, (stage) => {
-    const trimmed = stage.note.trim()
-    const shouldReplaceNote =
-      Boolean(strategyDefaultNote) && trimmed.length > 0 && defaultNotes.has(trimmed)
-    return {
-      ...stage,
-      strategy: nextValue,
-      note: shouldReplaceNote && strategyDefaultNote ? strategyDefaultNote : stage.note
-    }
-  })
+  mutateDraftStage(stageId, (stage) => ({
+    ...stage,
+    strategy: nextValue
+  }))
 }
 
 export function handleAddModel(stageId: StageId): void {
@@ -658,26 +655,148 @@ export function handleEffortChange(stageId: StageId, index: number, value: strin
   })
 }
 
-export function handleNoteChange(stageId: StageId, note: string): void {
-  mutateDraftStage(stageId, (current) => ({
-    ...current,
-    note
-  }))
-}
-
 export function handleSyncToggle(checked: boolean): void {
   update(draftAtom, (prev) => (prev ? { ...prev, syncGlobalRules: checked } : prev))
   clearTransientNotices()
 }
 
+export async function loadLiveSnapshot(options?: {
+  forceRefresh?: boolean
+  silentUnknown?: boolean
+}): Promise<void> {
+  const signal = getActiveSignal()
+  if (read(liveLoadingAtom)) return
+  const startTabSeq = getTabChangeSeq()
+  set(liveLoadingAtom, true)
+  set(liveErrorAtom, null)
+  try {
+    const input = {
+      includeAll: read(liveScopeAtom) === 'all',
+      forceRefresh: options?.forceRefresh === true
+    }
+    const next = signal
+      ? await plugin.request('live.get', input, { signal })
+      : await plugin.request('live.get', input)
+    if (!isCurrentMount(signal)) return
+    applyLiveSnapshot(next)
+    if (
+      next.pendingOpenLiveTab === true &&
+      getTabChangeSeq() === startTabSeq &&
+      read(activeTabAtom) !== 'live'
+    ) {
+      bumpTabChangeSeq()
+      set(activeTabAtom, 'live')
+      set(confirmRemoveBlocksAtom, null)
+      clearTransientNotices()
+    }
+  } catch (err) {
+    if (!isCurrentMount(signal)) return
+    if (options?.silentUnknown && getErrorCode(err) === 'unknown_method') {
+      return
+    }
+    const locale = getActiveLocale()
+    set(
+      liveErrorAtom,
+      localizeErrorMessage(
+        err,
+        pickText(
+          locale,
+          'Could not fetch live monitor data. Please retry.',
+          '未能获取实时监控数据，请稍后重试'
+        ),
+        locale
+      )
+    )
+  } finally {
+    if (isCurrentMount(signal)) {
+      set(liveLoadingAtom, false)
+    }
+  }
+}
+
+export async function consumePendingOpenLiveIntent(options?: {
+  switchTab?: boolean
+}): Promise<void> {
+  const signal = getActiveSignal()
+  const switchTab = options?.switchTab !== false
+  const startTabSeq = getTabChangeSeq()
+  try {
+    const result = signal
+      ? await plugin.request('live.consumeOpenIntent', undefined, { signal })
+      : await plugin.request('live.consumeOpenIntent')
+    if (!isCurrentMount(signal)) return
+    if (switchTab && result?.openLive === true && getTabChangeSeq() === startTabSeq) {
+      handleTabChange('live')
+    }
+  } catch {
+    // Gracefully ignore when host/test mock does not implement live.consumeOpenIntent
+  }
+}
+
+export function handleOpenLiveTabEvent(): void {
+  if (read(activeTabAtom) !== 'live') {
+    handleTabChange('live')
+  } else {
+    void consumePendingOpenLiveIntent({ switchTab: false })
+  }
+}
+
+export function handleLiveScopeChange(nextScope: LiveScope): void {
+  if (read(liveScopeAtom) === nextScope) return
+  set(liveScopeAtom, nextScope)
+  set(liveChatPinnedAtom, false)
+  set(liveSelectedPaneKeyAtom, null)
+  if (nextScope === 'current') {
+    set(liveSelectedWorkspaceIdAtom, read(liveSnapshotAtom)?.focusedWorkspaceId ?? null)
+  }
+}
+
+export function handleLiveSelectWorkspace(worktreeId: string): void {
+  set(liveSelectedWorkspaceIdAtom, worktreeId)
+  set(liveChatPinnedAtom, false)
+  set(liveSelectedPaneKeyAtom, null)
+}
+
+export function handleLiveSelectPane(paneKey: string): void {
+  set(liveSelectedPaneKeyAtom, paneKey)
+  set(liveChatPinnedAtom, true)
+}
+
+export function handleLiveUnpinChat(): void {
+  set(liveChatPinnedAtom, false)
+  const snap = read(liveSnapshotAtom)
+  if (!snap) {
+    set(liveSelectedPaneKeyAtom, null)
+    return
+  }
+  const scope = read(liveScopeAtom)
+  const selectedWsId =
+    scope === 'all'
+      ? (read(liveSelectedWorkspaceIdAtom) ?? snap.focusedWorkspaceId)
+      : snap.focusedWorkspaceId
+  const targetWs =
+    scope === 'all'
+      ? (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ??
+        snap.workspaces.find((w) => w.isFocused) ??
+        snap.workspaces[0] ??
+        null)
+      : (snap.workspaces.find((w) => w.isFocused) ?? null)
+  const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs))
+  set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
+}
+
 export function handleTabChange(nextTab: string): void {
-  if (nextTab !== 'stages' && nextTab !== 'status' && nextTab !== 'memory') {
+  if (nextTab !== 'stages' && nextTab !== 'live' && nextTab !== 'status' && nextTab !== 'memory') {
     return
   }
   if (read(activeTabAtom) !== nextTab) {
+    bumpTabChangeSeq()
     set(activeTabAtom, nextTab)
     set(confirmRemoveBlocksAtom, null)
     clearTransientNotices()
+    if (nextTab === 'live') {
+      void loadLiveSnapshot({ forceRefresh: false })
+    }
   }
 }
 
@@ -828,7 +947,7 @@ export async function handleSave(options?: { forceOverwrite?: boolean }): Promis
     normalizedStages[stageId] = {
       strategy,
       models: normalizedModels,
-      note: stage.note.trim()
+      note: generateStageNote(normalizedModels, locale)
     }
   }
 

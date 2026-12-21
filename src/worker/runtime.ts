@@ -94,6 +94,7 @@ export interface MutationPlan {
 
 let activeDisposables: Disposable[] = []
 let activeWatcher: ExternalFileWatcher | null = null
+let activeLiveController: Disposable | null = null
 let activationEpoch = 0
 let workerInstanceId = ''
 let snapshotRevision = 0
@@ -160,6 +161,15 @@ function cleanupRuntimeSync(): void {
     activeWatcher = null
   }
 
+  if (activeLiveController !== null) {
+    try {
+      activeLiveController.dispose()
+    } catch {
+      // ignore live monitor teardown errors
+    }
+    activeLiveController = null
+  }
+
   for (const disposable of activeDisposables) {
     try {
       disposable.dispose()
@@ -201,6 +211,10 @@ export function setActiveDisposables(disposables: Disposable[]): void {
 
 export function setActiveWatcher(watcher: ExternalFileWatcher | null): void {
   activeWatcher = watcher
+}
+
+export function setActiveLiveController(controller: Disposable | null): void {
+  activeLiveController = controller
 }
 
 export function markWatcherKnownWrite(realPath: string, sha256: string): void {
@@ -509,6 +523,16 @@ export function computeSnapshotSemanticDigest(snapshot: RouterSnapshot): string 
       hermesAccounts: snapshot.diagnostics.hermesAccounts,
       hermesPoolSummary: snapshot.diagnostics.hermesPoolSummary,
       hermesQuotaSummary: snapshot.diagnostics.hermesQuotaSummary,
+      accountQuotas: snapshot.diagnostics.accountQuotas
+        ? {
+            fetchState: snapshot.diagnostics.accountQuotas.fetchState,
+            hiddenUnconfiguredCount: snapshot.diagnostics.accountQuotas.hiddenUnconfiguredCount,
+            providers: snapshot.diagnostics.accountQuotas.providers.map((provider) => ({
+              ...provider,
+              updatedAt: null
+            }))
+          }
+        : undefined,
       discoveredModels: snapshot.diagnostics.discoveredModels.map((m) => ({
         value: m.value,
         efforts: m.supportedEfforts,

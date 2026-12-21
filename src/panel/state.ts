@@ -1,11 +1,13 @@
-// Panel reactive atoms, instance-guarded monotonic snapshot state, and bilingual helpers.
-// Strictly imports only 'orca' and '../types' (zero node:* or storage-sync imports).
+// Panel reactive atoms, instance-guarded monotonic snapshot state, live monitor state, and bilingual helpers.
+// Strictly imports only 'orca', '../types', and pure '../live/types' (zero node:* or storage-sync imports).
 import { atom, derived, read, set, update, type IconName, type Tone } from 'orca'
+import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from '../live/types'
 import {
   DEFAULT_LOCALE,
   cloneStages,
   configsEqual,
   pickText,
+  withAutoStageNotes,
   type GlobalSyncState,
   type HermesAccountHealth,
   type RiskLevel,
@@ -16,7 +18,8 @@ import {
   type UiLocale
 } from '../types'
 
-export type TabValue = 'stages' | 'status' | 'memory'
+export type TabValue = 'stages' | 'live' | 'status' | 'memory'
+export type LiveScope = 'current' | 'all'
 
 export type FeedbackNotice = {
   tone: Tone
@@ -35,6 +38,16 @@ const retiredInstanceIds = new Set<string>()
 let rpcRequestSeq = 0
 let lastAppliedRpcSeq = 0
 let instanceEpochRpcFloor = 0
+let tabChangeSeq = 0
+
+export function getTabChangeSeq(): number {
+  return tabChangeSeq
+}
+
+export function bumpTabChangeSeq(): number {
+  tabChangeSeq += 1
+  return tabChangeSeq
+}
 
 export const snapshotAtom = atom<RouterSnapshot | null>(null)
 export const draftAtom = atom<RoutingConfig | null>(null)
@@ -65,6 +78,14 @@ export const simulatorStageAtom = atom<StageId>('review')
 export const simulatorRiskAtom = atom<RiskLevel>('L2')
 export const simulatorAuthorAtom = atom<string>('')
 export const simulatorParallelTasksAtom = atom<number>(2)
+
+export const liveSnapshotAtom = atom<LiveMonitorSnapshot | null>(null)
+export const liveScopeAtom = atom<LiveScope>('current')
+export const liveSelectedPaneKeyAtom = atom<string | null>(null)
+export const liveChatPinnedAtom = atom<boolean>(false)
+export const liveSelectedWorkspaceIdAtom = atom<string | null>(null)
+export const liveLoadingAtom = atom<boolean>(false)
+export const liveErrorAtom = atom<string | null>(null)
 
 export function getActiveLocale(): UiLocale {
   return read(draftAtom)?.locale ?? read(snapshotAtom)?.config.locale ?? DEFAULT_LOCALE
@@ -142,12 +163,13 @@ export function isCurrentMount(signal: AbortSignal | null): boolean {
 }
 
 export function cloneConfig(config: RoutingConfig): RoutingConfig {
+  const locale: UiLocale = config.locale === 'zh' ? 'zh' : 'en'
   return {
     schemaVersion: config.schemaVersion,
-    locale: config.locale === 'zh' ? 'zh' : 'en',
+    locale,
     syncGlobalRules: config.syncGlobalRules,
     updatedAt: config.updatedAt,
-    stages: cloneStages(config.stages)
+    stages: withAutoStageNotes(cloneStages(config.stages), locale)
   }
 }
 
@@ -171,7 +193,14 @@ export function readPanelState() {
     simulatorStage: read(simulatorStageAtom),
     simulatorRisk: read(simulatorRiskAtom),
     simulatorAuthor: read(simulatorAuthorAtom),
-    simulatorParallelTasks: read(simulatorParallelTasksAtom)
+    simulatorParallelTasks: read(simulatorParallelTasksAtom),
+    liveSnapshot: read(liveSnapshotAtom),
+    liveScope: read(liveScopeAtom),
+    liveSelectedPaneKey: read(liveSelectedPaneKeyAtom),
+    liveChatPinned: read(liveChatPinnedAtom),
+    liveSelectedWorkspaceId: read(liveSelectedWorkspaceIdAtom),
+    liveLoading: read(liveLoadingAtom),
+    liveError: read(liveErrorAtom)
   }
 }
 
@@ -181,6 +210,7 @@ export function resetPanelState(signal: AbortSignal): void {
   rpcRequestSeq = 0
   lastAppliedRpcSeq = 0
   instanceEpochRpcFloor = 0
+  tabChangeSeq = 0
   set(snapshotAtom, null)
   set(draftAtom, null)
   set(draftBaseUpdatedAtAtom, null)
@@ -204,6 +234,104 @@ export function resetPanelState(signal: AbortSignal): void {
   set(simulatorRiskAtom, 'L2')
   set(simulatorAuthorAtom, '')
   set(simulatorParallelTasksAtom, 2)
+  set(liveSnapshotAtom, null)
+  set(liveScopeAtom, 'current')
+  set(liveSelectedPaneKeyAtom, null)
+  set(liveChatPinnedAtom, false)
+  set(liveSelectedWorkspaceIdAtom, null)
+  set(liveLoadingAtom, false)
+  set(liveErrorAtom, null)
+}
+
+export function resolveVisibleWorkspaceAgents(
+  workspace: LiveWorkspaceView | null
+): LiveAgentSession[] {
+  if (!workspace || workspace.agents.length === 0) return []
+  const nonChild = workspace.agents.filter((a) => !a.isChild)
+  return nonChild.length > 0 ? nonChild : workspace.agents
+}
+
+export function pickMostRecentActiveAgent(
+  agents: readonly LiveAgentSession[]
+): LiveAgentSession | null {
+  if (agents.length === 0) return null
+  const active = agents.filter(
+    (a) => a.state === 'working' || a.state === 'blocked' || a.state === 'waiting'
+  )
+  if (active.length > 0) {
+    let best = active[0]!
+    let bestStarted = best.stateStartedAt ?? 0
+    let bestUpdated = best.updatedAt ?? 0
+    for (let i = 1; i < active.length; i += 1) {
+      const candidate = active[i]!
+      const started = candidate.stateStartedAt ?? 0
+      const updated = candidate.updatedAt ?? 0
+      if (started > bestStarted || (started === bestStarted && updated > bestUpdated)) {
+        best = candidate
+        bestStarted = started
+        bestUpdated = updated
+      }
+    }
+    return best
+  }
+
+  let latest = agents[0]!
+  let latestUpdated = latest.updatedAt ?? 0
+  let latestStarted = latest.stateStartedAt ?? 0
+  for (let i = 1; i < agents.length; i += 1) {
+    const candidate = agents[i]!
+    const updated = candidate.updatedAt ?? 0
+    const started = candidate.stateStartedAt ?? 0
+    if (updated > latestUpdated || (updated === latestUpdated && started > latestStarted)) {
+      latest = candidate
+      latestUpdated = updated
+      latestStarted = started
+    }
+  }
+  return latest
+}
+
+export function applyLiveSnapshot(incoming: LiveMonitorSnapshot): void {
+  const prevFocusedId = read(liveSnapshotAtom)?.focusedWorkspaceId ?? null
+  const scope = read(liveScopeAtom)
+  set(liveSnapshotAtom, incoming)
+  set(liveErrorAtom, null)
+
+  if (incoming.focusedWorkspaceId !== prevFocusedId) {
+    set(liveScopeAtom, 'current')
+    set(liveSelectedWorkspaceIdAtom, incoming.focusedWorkspaceId)
+    set(liveChatPinnedAtom, false)
+    const focusedWs = incoming.workspaces.find((w) => w.isFocused) ?? null
+    const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(focusedWs))
+    set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
+    return
+  }
+
+  const selectedWsId =
+    scope === 'all'
+      ? (read(liveSelectedWorkspaceIdAtom) ?? incoming.focusedWorkspaceId)
+      : incoming.focusedWorkspaceId
+  const targetWs =
+    scope === 'all'
+      ? (incoming.workspaces.find((w) => w.worktreeId === selectedWsId) ??
+        incoming.workspaces.find((w) => w.isFocused) ??
+        incoming.workspaces[0] ??
+        null)
+      : (incoming.workspaces.find((w) => w.isFocused) ?? null)
+
+  const visible = resolveVisibleWorkspaceAgents(targetWs)
+  const pinned = read(liveChatPinnedAtom)
+  const currentPaneKey = read(liveSelectedPaneKeyAtom)
+
+  if (pinned && currentPaneKey && visible.some((a) => a.paneKey === currentPaneKey)) {
+    return
+  }
+
+  if (pinned) {
+    set(liveChatPinnedAtom, false)
+  }
+  const autoPicked = pickMostRecentActiveAgent(visible)
+  set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
 }
 
 export function clearCustomInputsForStage(stageId: StageId): void {

@@ -1,5 +1,5 @@
 // Bilingual (EN / ZH) Markdown handbook, managed rule block (<= 20 lines),
-// JSON serialization, and snapshot byte-budget enforcement for novarave.model-router (v1.0.0).
+// JSON serialization, and snapshot byte-budget enforcement for novarave.model-router (v2.3.3).
 import {
   BUILTIN_MODEL_OPTIONS,
   STAGE_ORDER,
@@ -7,12 +7,12 @@ import {
   buildDispatchTarget,
   buildStrategyCopy,
   evaluateCrossFamilyWarnings,
+  generateStageNote,
   getStageShortTitle,
   getStageTitle,
   getStrategyMeta,
   pickText,
   resolveL3PlanModel,
-  resolveStageNoteForRender,
   resolveStageRoute,
   reviewStrategyCopy,
   type ModelOption,
@@ -139,7 +139,7 @@ export function renderRoutingMarkdown(
             .map((entry, idx) => `#${idx + 1} \`${escapeMarkdownCell(entry.model)}\` (${entry.effort})`)
             .join('<br>')
         : pickText(locale, '_Unassigned_', '_未分配_')
-    const effectiveNote = resolveStageNoteForRender(stageId, stage, locale)
+    const effectiveNote = generateStageNote(stage.models, locale) || '-'
     return `| \`${stageId}\` | ${escapeMarkdownCell(title)} | ${escapeMarkdownCell(strategyMeta.label)} | ${poolText} | ${escapeMarkdownCell(effectiveNote)} |`
   })
 
@@ -230,8 +230,10 @@ export function renderRoutingMarkdown(
       '',
       '## 2. 机器可执行派发命令速查表',
       '',
+      '- **统一自动兜底派发器（`stage-dispatch.py`，单路与并行拆分均推荐优先使用）**：`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'`（每次实时读取最新 `model-routing.json` 与档位映射，按池顺序失败自动顺延，绝不使用池外模型）。**并行多路开发**请分别加 `--slot <1|2|…> --name <worktree名> [--base-branch <分支>] [--task-title <标题>]` 启动（可用 `--dry-run` 预检）。',
       '- **Hermes 渠道**：必须走 `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'`（严禁使用 `orca orchestration worker-start --agent hermes` 跑非默认模型）；用于 ② 代码修改时须在独立 worktree 执行，避免与并行 Worker 污染同一工作区。',
       '- **Orca Agent（Antigravity / Codex / Claude）渠道**：必须走 `orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo \'<repo>\' --spec-file \'/path/to/spec.md\'`。',
+      '- **Antigravity 官方档位映射**：Orca 静态预校验仅放行 `--effort low|medium|high`；遇 `xhigh` / `none` / `minimal` / `max` 时自动改传官方复合 ID（如 `--model <model>-xhigh`）并**省略 `--effort`**。',
       '- **自定义模型**：`dispatch` 中标注 `executable: false`、`commandTemplate: null`，不可直接自动派发，须按对应外部工具手动映射执行命令。',
       '- **严禁绕过与自派发**：禁止使用内置子代理绕过派发路由；若当前会话已处于目标模型，直接执行，勿自己派发自己。',
       '- **生效范围**：修改后新会话立即生效；运行中的旧会话请先重读 `~/.orca/model-routing.json`。',
@@ -252,14 +254,14 @@ export function renderRoutingMarkdown(
       `| **L2** | 多文件常规功能迭代、常规 Bug 修复、常规依赖升级 | ① #1 澄清边界与契约 | ${buildCopy.l2BuildCell} | ${reviewCopy.l2ReviewCell} | 部署与日志压缩 |`,
       `| **L3** | 核心架构、认证安全、数据库/Schema 迁移、大版本升级、正式发版 | ① 升级高阶模型定案，**编码前先送 ③ 跨家族架构盲审** | ${buildCopy.l3BuildCell} | ${reviewCopy.l3ReviewCell} | 部署验证（不改核心代码） |`,
       '',
-      '## 4. 全流程闭环、疑难根因与 2 轮熔断规范',
+      '## 4. 全流程闭环、防空转与自适应熔断规范',
       '',
       '- **L3 编码前架构交叉盲审**：核心架构、安全设计或大版本改造在 ① 产出方案后、进入 ② 写代码前，先送 ③ 中与 ① 不同家族的模型做 1 轮只读架构盲审，前置消除高成本返工。',
-      '- **并行分流零冲突纪律**：② 启用多模型并行分流前，须由 ① 先冻结共享接口/数据结构并划分**互不重叠的文件边界**，每个并行任务均在独立 worktree 执行，合入本地集成分支跑通全测后再送 ③ 审。',
+      '- **并行分流零冲突纪律**：② 启用多模型并行分流前，须由 ① 先冻结共享接口/数据结构并划分**互不重叠的文件边界**，每个并行任务（含 Hermes 编码）均在独立 worktree 执行，合入本地集成分支跑通全测后再送 ③ 审。',
       '- **疑难与反复 Bug 根因前置**：常规 Bug 由 ② 修复并补回归测试；若 1 轮修复未果或根因不明，**禁止 ② 盲猜试错**，先由 ④ 压缩日志再交 ③ 只读定位根因（给出文件行号与最小修法），随后由 ② 定向修复。',
-      '- **仅因 P0/P1 打回**：③ 审核仅在发现阻塞性 P0/P1 缺陷时打回 ② 返工；P2 建议或 Nit 风格意见记录留档，不触发返工循环。',
+      '- **仅因真实 P0/P1 打回（防 fuzz 空转）**：③ 审核**仅在发现真实使用可触发的阻塞性 P0/P1 缺陷时**打回 ② 返工；刻意构造的畸形输入与对抗性 fuzz 样例一律降级为 P2 / 已知限制（Known Limitations），**严禁阻断交付**。',
       reviewCopy.mergeRuleBullet,
-      '- **2 轮熔断机制**：同一问题「② 修复 → ③ 复审」最多循环 **2 轮**；超过 2 轮仍未收敛或存在方案争议时强制熔断，汇总分歧交由用户拍板。',
+      '- **按需最多 10 轮硬上限与连续 2 轮无收敛刹车**：同一问题「② 修复 → ③ 复审」放行即停、绝不强制跑满（默认交付线：本机工具 2–3 轮 / 普通业务 3–5 轮 / 高危生产 ≤10 轮）；若连续 **2 轮**仍在修极端边角或反复引入新回归，立即停止自动打补丁，切换方案或带「已知限制」交用户拍板。',
       '- **快速故障切换（0 秒限流秒切 + 90–120 秒假死顺延）**：遇明确限流（`usageLimitReached` / 429）、余额不足或认证错误时 **0 秒等待**（绝不干等冷却重置），立即终止当前任务并顺延同阶段下一顺位模型；遇无报错沉默假死（连续 **90–120 秒** 无新工具调用、流式事件或文件落盘）时，先核查工作区无半成品冲突并确认旧任务已终止后，再切换同阶段下一顺位模型，杜绝长时间空档。',
       '- **升级重上线与运维红线**：任何代码修复、依赖/Schema 升级与 Bug 重上线均须走完「② 修改补测 → ③ 跨家族审核 → ④ 部署探活」闭环；涉及需求边界变更退回 ①，④ 暴露代码缺陷仅提复现日志退回 ②，**④ 绝不越权直接修改核心业务代码**。',
       '',
@@ -300,8 +302,10 @@ export function renderRoutingMarkdown(
     '',
     '## 2. Executable Dispatch Command Reference',
     '',
+    '- **Unified Failover Runner (`stage-dispatch.py`, recommended for single & parallel dispatch)**: `python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'` (reads live `model-routing.json` and effort mapping, fails over strictly within the stage pool, never invokes out-of-pool models). For **parallel worktrees**, add `--slot <1|2|...> --name <worktree> [--base-branch <branch>] [--task-title <title>]` (preview with `--dry-run`).',
     '- **Hermes Channel**: Always run `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'` (never use `orca orchestration worker-start --agent hermes` for non-default models). Execute code edits in an isolated worktree to avoid conflicting with parallel workers.',
     '- **Orca Agents (Antigravity / Codex / Claude)**: Always run `orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo \'<repo>\' --spec-file \'/path/to/spec.md\'`.',
+    '- **Antigravity Official Effort Mapping**: Orca static preflight accepts `--effort low|medium|high`; for `xhigh` / `none` / `minimal` / `max`, pass the composite model ID (e.g. `--model <model>-xhigh`) and omit `--effort`.',
     '- **Custom Models**: Marked `executable: false`, `commandTemplate: null` in `dispatch`; map the external command manually.',
     '- **No Bypass or Self-Dispatch**: Never bypass routing with generic subagents; if the current session already runs on the target model, execute directly instead of self-dispatching.',
     '- **Scope**: New sessions pick up changes immediately; existing sessions should re-read `~/.orca/model-routing.json`.',
@@ -322,14 +326,14 @@ export function renderRoutingMarkdown(
     `| **L2** | Multi-file feature work, regular bugs, routine upgrades | Plan #1 scope & contract | ${buildCopy.l2BuildCell} | ${reviewCopy.l2ReviewCell} | Deploy & log summary |`,
     `| **L3** | Core architecture, auth/security, DB migrations, major releases | Highest-tier Plan lead + **pre-code cross-family arch review in Stage 3** | ${buildCopy.l3BuildCell} | ${reviewCopy.l3ReviewCell} | Deploy & verify (no core code edits) |`,
     '',
-    '## 4. Quality Loop, Root-Cause Discipline & 2-Round Fuse',
+    '## 4. Quality Loop, Anti-Fuzz Discipline & Adaptive Rework Fuse',
     '',
     '- **L3 Pre-Code Cross-Family Architecture Blind Review**: Before entering Build on L3 architecture/security/major changes, send the plan to a cross-family reviewer in Stage 3 for a read-only audit.',
-    '- **Zero-Conflict Parallel Split**: Before splitting Build across models, freeze shared contracts and partition non-overlapping file boundaries. Run each worker in an isolated worktree and merge + test locally before Stage 3 review.',
+    '- **Zero-Conflict Parallel Split**: Before splitting Build across models, freeze shared contracts and partition non-overlapping file boundaries. Run each worker (including Hermes edits) in an isolated worktree and merge + test locally before Stage 3 review.',
     '- **Root-Cause Before Retry**: If a bug is not fixed in 1 pass or root cause is unclear, stop Build guesswork — summarize logs in Ops and have Review perform read-only root-cause diagnosis first.',
-    '- **Reject on P0/P1 Only**: Stage 3 only triggers rework for blocking P0/P1 defects; log P2/nit feedback without forcing extra loops.',
+    '- **Reject on Real P0/P1 Only (Anti-Fuzz Gate)**: Stage 3 only triggers rework for real-world triggerable P0/P1 defects; downgrade synthetic adversarial fuzz or contrived edge cases to P2 / Known Limitations without blocking delivery.',
     reviewCopy.mergeRuleBullet,
-    '- **2-Round Rework Fuse**: Cap Build -> Review loops at **2 rounds** per issue; escalate unresolved disagreements to the user.',
+    '- **Adaptive Rework Cap & 2-Round Non-Convergence Brake**: Stop immediately once review passes (default targets: 2-3 rounds for local tools, 3-5 for standard apps, <= 10 hard cap for critical production). If 2 consecutive rounds fail to converge or introduce new regressions, brake immediately and switch approach or escalate with Known Limitations.',
     '- **Fast Failover (0s Quota/Auth Switch + 90-120s Stall Switch)**: On explicit rate limit (`usageLimitReached` / 429), depleted balance, or auth errors, wait **0 seconds** — terminate immediately and fail over to the next model in the same stage. On silent stalls (**90-120 seconds** with no tool calls, stream events, or disk writes), verify the workspace has no partial-edit conflicts and confirm the old task has stopped before switching to the next model.',
     '- **Upgrade & Ops Boundary**: All code fixes, dependency/schema upgrades, and re-deploys follow Build -> Review -> Ops. Ops never edits core business code directly; report defects back to Build.',
     '',
@@ -395,11 +399,11 @@ export function renderManagedRuleBlock(
       MANAGED_BLOCK_SIGNATURE,
       getManagedBlockHeader('zh'),
       '- 唯一真源：`~/.orca/model-routing.json`（完整手册：`~/.orca/model-routing.md`），跨项目全局生效。',
-      `- 派发规则（以 \`dispatch\` 为准）：Hermes 走 \`hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file '/path/to/spec.md'\`；Orca Agent 走 \`orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo '<repo>' --spec-file '/path/to/spec.md'\`；禁绕过且勿自派发。`,
+      `- 派发规则（以 \`dispatch\` 为准）：优先走 \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\`（并行加 \`--slot <1|2|…> --name <name>\`）；手动派发 Hermes 走 \`hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file '/path/to/spec.md'\`，Orca Agent 走 \`orca orchestration worker-start\`（Antigravity \`xhigh/none/minimal/max\` 写 \`--model <model>-<effort>\` 并省略 \`--effort\`）；禁绕过且勿自派发。`,
       '- 4 阶段多模型池（#1 主用，后续按策略分流/兜底/双审）：',
       ...stageLines,
       `- 派发决策：L3 定案 ${l3LeadText}；开发→审核配对与并行分配见 \`~/.orca/model-routing.md\` §2.5。`,
-      `- 省额与质量闭环：${reviewCopy.blockSummary}；${buildCopy.blockSummary}；L3 方案编码前先经 ③ 跨家族架构盲审；疑难 Bug 禁止 ② 盲猜，先由 ③ 只读定因再修；③ 仅因 P0/P1 打回（最多 2 轮熔断交用户拍板），④ 不改核心代码。`,
+      `- 省额与质量闭环：${reviewCopy.blockSummary}；${buildCopy.blockSummary}；L3 方案编码前先经 ③ 跨家族架构盲审；疑难 Bug 先由 ③ 只读定因再修；③ 仅因真实可触发 P0/P1 打回（对抗性 fuzz 降级为 P2/已知限制禁阻断；按需 ≤10 轮硬上限且放行即停；连续 2 轮无收敛立即刹车交用户拍板）；④ 不改核心代码。`,
       '- 识图、巡检与门禁：截图/原型图只在入口单次识别转文字清单；长日志由 ④ 压缩后送 ②/③；巡检优先 0-Token 脚本真告警再唤醒 AI；新会话立即生效；「需求定界」「推送与上线」「真机终验」须用户确认。',
       '- 快速切换熔断：遇明确限流/余额不足/认证错误 **0 秒等待**，立即终止当前任务并顺延同阶段下一顺位模型；沉默无新进展连续 **90–120 秒**判定假死，核查工作区无半成品冲突并确认旧任务终止后再切换下一顺位模型。',
       MANAGED_BLOCK_END
@@ -412,11 +416,11 @@ export function renderManagedRuleBlock(
     MANAGED_BLOCK_SIGNATURE,
     getManagedBlockHeader('en'),
     '- Single source of truth: `~/.orca/model-routing.json` (full handbook: `~/.orca/model-routing.md`), active globally across projects.',
-    `- Dispatch (follow \`dispatch\`): Hermes via \`hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file '/path/to/spec.md'\`; Orca agents via \`orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo '<repo>' --spec-file '/path/to/spec.md'\`; never bypass or self-dispatch.`,
+    `- Dispatch (follow \`dispatch\`): Prefer \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\` (add \`--slot <1|2|...> --name <name>\` for parallel splits); fallback manually to \`hermes chat -Q --oneshot\` or \`orca orchestration worker-start\` (Antigravity \`xhigh/none/minimal/max\` uses \`--model <model>-<effort>\` without \`--effort\`); never bypass or self-dispatch.`,
     '- 4-Stage Model Pools (#1 primary; subsequent entries follow stage strategy):',
     ...stageLines,
     `- Dispatch Decisions: L3 Plan lead ${l3LeadText}; see \`~/.orca/model-routing.md\` §2.5 for full Build->Review pairings.`,
-    `- Quality & Quota Loop: ${reviewCopy.blockSummary}; ${buildCopy.blockSummary}; L3 plans require pre-code cross-family review; no Build guesswork on hard bugs (Review diagnoses read-only first); reject only on P0/P1 (2-round fuse); Ops never edits core code.`,
+    `- Quality & Quota Loop: ${reviewCopy.blockSummary}; ${buildCopy.blockSummary}; L3 plans require pre-code cross-family review; Review diagnoses hard bugs read-only first; reject only on real P0/P1 (downgrade fuzz to P2/known limitations; stop on pass, <=10-round cap, brake after 2 non-converging rounds); Ops never edits core code.`,
     '- Vision, Monitoring & Gates: Extract screenshots once into text; compress long logs in Ops; prefer zero-token monitoring scripts; applies immediately to new sessions; require user sign-off on Scope, Push/Release, and Real-Env Verification.',
     '- Fast Failover: On explicit rate-limit/quota/auth errors wait **0s**, abort and switch to the next model in stage; on **90-120s** silent stall, verify clean workspace & terminated old task before failing over.',
     MANAGED_BLOCK_END
@@ -542,6 +546,42 @@ export function enforceSnapshotByteBudget(
   }
   if (byteSize(next) <= maxBytes) {
     return next
+  }
+
+  if (next.diagnostics.accountQuotas && next.diagnostics.accountQuotas.providers.length > 0) {
+    next = {
+      ...next,
+      diagnostics: {
+        ...next.diagnostics,
+        accountQuotas: {
+          ...next.diagnostics.accountQuotas,
+          providers: next.diagnostics.accountQuotas.providers.map((provider) => ({
+            ...provider,
+            buckets: []
+          }))
+        }
+      }
+    }
+    if (byteSize(next) <= maxBytes) {
+      return next
+    }
+    let providers = next.diagnostics.accountQuotas.providers
+    while (providers.length > 0 && byteSize(next) > maxBytes) {
+      providers = providers.slice(0, Math.floor(providers.length / 2))
+      next = {
+        ...next,
+        diagnostics: {
+          ...next.diagnostics,
+          accountQuotas: {
+            ...next.diagnostics.accountQuotas,
+            providers
+          }
+        }
+      }
+    }
+    if (byteSize(next) <= maxBytes) {
+      return next
+    }
   }
 
   let warnings = next.diagnostics.warnings.map((w) => (w.length > 160 ? `${w.slice(0, 159)}…` : w))

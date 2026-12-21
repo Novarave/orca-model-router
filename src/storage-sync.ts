@@ -1,6 +1,7 @@
-// Unified storage barrel for novarave.model-router (v1.0.0).
+// Unified storage barrel for novarave.model-router (v2.3.3).
 import type { RoutingSaveInput } from './protocol'
 import type { ModelOption, RoutingConfig } from './types'
+import { clearAccountQuotaCache } from './storage/probes-accounts'
 import {
   clearCliModelsOnlyCache,
   getKnownModelsSnapshot,
@@ -27,6 +28,7 @@ export {
 export * from './storage/fs-safe'
 export * from './storage/render'
 export * from './storage/probes-cli'
+export * from './storage/probes-accounts'
 export * from './storage/probes-hermes'
 export * from './storage/disk-sync'
 
@@ -61,6 +63,7 @@ export {
 export function clearCliModelsCache(): void {
   clearCliModelsOnlyCache()
   clearHermesHealthCache()
+  clearAccountQuotaCache()
 }
 
 export function normalizeRoutingInput(
