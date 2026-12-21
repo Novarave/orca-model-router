@@ -697,6 +697,82 @@ assert out_of["ok"] is False
 assert out_of["kind"] == "quota"
 assert out_of["terminated"] is True
 assert secret_prose not in json.dumps(out_of)
+
+# 6. Ambiguous worker-start timeout/unparseable response aborts failover (terminated=False, abortFailover=True, candidate #2 NOT invoked)
+start_timeout_models = []
+def fake_run_start_timeout(cmd, *, timeout, cwd=None):
+    if "account" in cmd:
+        return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "result": {"rateLimits": {}}}), stderr="")
+    if "worker-start" in cmd:
+        start_timeout_models.append(cmd[cmd.index("--model") + 1])
+        raise mod.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+    return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+with tempfile.TemporaryDirectory() as td:
+    cfg_path = os.path.join(td, "routing.json")
+    spec_file = os.path.join(td, "spec.md")
+    log_path = os.path.join(td, "dispatch.log")
+    runs_dir = os.path.join(td, "runs")
+    with open(spec_file, "w", encoding="utf-8") as fh:
+        fh.write("demo spec")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "build": {
+                    "models": [
+                        {"model": "codex/gpt-5", "effort": "high"},
+                        {"model": "claude/claude-opus-4", "effort": "high"},
+                    ]
+                }
+            },
+            "dispatch": {}
+        }, fh)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(mod, "ROUTING_PATH", mod.Path(cfg_path)),
+        mock.patch.object(mod, "LOG_PATH", mod.Path(log_path)),
+        mock.patch.object(mod, "RUNS_DIR", mod.Path(runs_dir)),
+        mock.patch.object(mod, "_run", side_effect=fake_run_start_timeout),
+        mock.patch.object(sys, "argv", ["stage-dispatch.py", "--stage", "build", "--spec-file", spec_file, "--worktree", "current", "--json"]),
+        contextlib.redirect_stdout(stdout_buf),
+        contextlib.redirect_stderr(stderr_buf),
+    ):
+        rc = mod.main()
+    assert rc == 1
+    assert start_timeout_models == ["gpt-5"], f"expected abort before second candidate, got {start_timeout_models}"
+    res_json = json.loads(stdout_buf.getvalue())
+    assert res_json["ok"] is False
+    assert res_json.get("failoverAborted") is True
+    assert len(res_json["attempts"]) == 1
+    assert res_json["attempts"][0]["kind"] == "start_timeout"
+    assert res_json["attempts"][0]["terminated"] is False
+    assert res_json["attempts"][0]["abortFailover"] is True
+
+# 7. Unparseable worker-start response also aborts failover; explicit ok=false rejection without dispatchId allows failover
+with mock.patch.object(mod, "_run", return_value=mock.Mock(returncode=1, stdout="partial garbage", stderr="")):
+    out_unp = mod._run_orca_target(
+        {"model": "codex/gpt-5", "agent": "codex", "targetModel": "gpt-5", "effort": "high"},
+        "/tmp/spec.md", "demo", "current", poll=0.02, timeout=5.0, stop_timeout=0.5
+    )
+assert out_unp["ok"] is False
+assert out_unp["kind"] == "start_ambiguous"
+assert out_unp["terminated"] is False
+assert out_unp["abortFailover"] is True
+
+with mock.patch.object(
+    mod,
+    "_orca_json",
+    return_value={"ok": False, "error": {"code": "RATE_LIMITED", "message": "429 quota exceeded"}},
+):
+    out_rej = mod._run_orca_target(
+        {"model": "codex/gpt-5", "agent": "codex", "targetModel": "gpt-5", "effort": "high"},
+        "/tmp/spec.md", "demo", "current", poll=0.02, timeout=5.0, stop_timeout=0.5
+    )
+assert out_rej["ok"] is False
+assert out_rej["kind"] == "quota"
+assert out_rej["terminated"] is True
+assert out_rej["abortFailover"] is False
 print("PY_STAGE_DISPATCH_OK")
 `
   const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {

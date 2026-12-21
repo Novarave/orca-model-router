@@ -111,29 +111,48 @@ def _prune_runs() -> None:
         pass
 
 
+_LAST_ORCA_JSON_FAILURE = ""
+
+
 def _run(cmd: list[str], *, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
 
 def _orca_json(args: list[str], *, timeout: float = 120) -> dict | None:
+    global _LAST_ORCA_JSON_FAILURE
+    _LAST_ORCA_JSON_FAILURE = ""
     try:
         p = _run([ORCA, *args, "--json"], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _LAST_ORCA_JSON_FAILURE = "timeout"
+        return None
+    except (FileNotFoundError, PermissionError):
+        _LAST_ORCA_JSON_FAILURE = "exec_failed"
+        return None
     except Exception:
+        _LAST_ORCA_JSON_FAILURE = "error"
         return None
     for text in (p.stdout, p.stderr):
         text = (text or "").strip()
         if not text:
             continue
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                _LAST_ORCA_JSON_FAILURE = "ok"
+                return parsed
         except Exception:
             # tolerate a leading [orca] log line before the JSON body
             m = re.search(r"\{.*\}", text, re.S)
             if m:
                 try:
-                    return json.loads(m.group(0))
+                    parsed = json.loads(m.group(0))
+                    if isinstance(parsed, dict):
+                        _LAST_ORCA_JSON_FAILURE = "ok"
+                        return parsed
                 except Exception:
                     pass
+    _LAST_ORCA_JSON_FAILURE = f"unparseable_exit_{p.returncode}"
     return None
 
 
@@ -625,7 +644,9 @@ def _run_orca_target(
     base_branch: str = "",
     task_title: str = "",
     stop_timeout: float = 15.0,
+    start_timeout: float = 120.0,
 ) -> dict:
+    global _LAST_ORCA_JSON_FAILURE
     cmd = _build_orca_command(
         target,
         spec,
@@ -636,30 +657,82 @@ def _run_orca_target(
         task_title=task_title,
     )
     started = time.time()
-    data = _orca_json(cmd[1:], timeout=120)  # _orca_json appends --json
+    _LAST_ORCA_JSON_FAILURE = ""
+    data = _orca_json(cmd[1:], timeout=start_timeout)  # _orca_json appends --json
+    launch_failure = _LAST_ORCA_JSON_FAILURE
     res = (data or {}).get("result") if isinstance(data, dict) else None
-    dispatch_id = (res or {}).get("dispatchId") if isinstance(res, dict) else None
-    if not (isinstance(data, dict) and data.get("ok") and dispatch_id):
-        raw_err_text = json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else ""
-        kind = "quota" if (raw_err_text and QUOTA_RE.search(raw_err_text)) else "start_failed"
-        err_code = ""
-        if isinstance(data, dict):
+    dispatch_id = str((res or {}).get("dispatchId") or "").strip() if isinstance(res, dict) else ""
+    if not (isinstance(data, dict) and data.get("ok") is True and dispatch_id):
+        if isinstance(data, dict) and data.get("ok") is False:
+            raw_err_text = json.dumps(data, ensure_ascii=False)
+            kind = "quota" if (raw_err_text and QUOTA_RE.search(raw_err_text)) else "start_failed"
+            err_code = ""
             cand = data.get("code")
             if not cand and isinstance(data.get("error"), dict):
                 cand = data["error"].get("code")
             if isinstance(cand, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", cand.strip()):
                 err_code = cand.strip()
-        detail = (
-            f"worker-start failed (reason={kind}, code={err_code})"
-            if err_code
-            else (f"worker-start failed (reason={kind})" if data else "worker-start returned no JSON")
-        )
+            if dispatch_id:
+                stopped, stop_note = _stop_and_confirm_orca_worker(
+                    dispatch_id,
+                    confirm_timeout=stop_timeout,
+                    poll=poll,
+                )
+                if not stopped:
+                    return {
+                        "ok": False,
+                        "kind": "start_unconfirmed_stop",
+                        "dispatchId": dispatch_id,
+                        "terminated": False,
+                        "abortFailover": True,
+                        "detail": (
+                            f"worker-start returned ok=false with dispatchId {dispatch_id}; "
+                            f"{stop_note}; aborting failover"
+                        ),
+                        "elapsed": round(time.time() - started, 1),
+                    }
+                return {
+                    "ok": False,
+                    "kind": kind,
+                    "dispatchId": dispatch_id,
+                    "terminated": True,
+                    "abortFailover": False,
+                    "detail": f"worker-start rejected (reason={kind}); {stop_note}",
+                    "elapsed": round(time.time() - started, 1),
+                }
+            detail = (
+                f"worker-start rejected (reason={kind}, code={err_code})"
+                if err_code
+                else f"worker-start rejected (reason={kind})"
+            )
+            return {
+                "ok": False,
+                "kind": kind,
+                "terminated": True,
+                "abortFailover": False,
+                "detail": detail,
+                "elapsed": round(time.time() - started, 1),
+            }
+        if data is None and launch_failure == "exec_failed":
+            return {
+                "ok": False,
+                "kind": "start_failed",
+                "terminated": True,
+                "abortFailover": False,
+                "detail": "worker-start failed to spawn orca executable",
+                "elapsed": round(time.time() - started, 1),
+            }
+        reason = launch_failure or ("missing_dispatch_id" if isinstance(data, dict) else "no_json")
+        kind = "start_timeout" if reason == "timeout" else "start_ambiguous"
         return {
             "ok": False,
             "kind": kind,
-            "terminated": True,
-            "abortFailover": False,
-            "detail": detail,
+            "terminated": False,
+            "abortFailover": True,
+            "detail": (
+                f"worker-start launch outcome ambiguous ({reason}); "
+                "aborting failover to avoid duplicate dispatch"
+            ),
             "elapsed": round(time.time() - started, 1),
         }
     if on_dispatch is not None:
@@ -1032,7 +1105,7 @@ def main() -> int:
             failover_aborted = True
             print(
                 f"[stage-dispatch] aborting failover after #{target['index']} {model}: "
-                "previous worker termination could not be confirmed",
+                f"{outcome.get('kind') or 'ambiguous_state'} (previous worker may still be active)",
                 file=sys.stderr,
             )
             break
