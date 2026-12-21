@@ -42,6 +42,8 @@ QUOTA_RE = re.compile(
     re.IGNORECASE,
 )
 SUCCESS_STATES = {"succeeded", "completed", "done"}
+STOPPED_STATES = {"stopped", "cancelled", "canceled"}
+EXITED_STATES = SUCCESS_STATES | STOPPED_STATES | {"failed", "error", "errored"}
 FAILURE_TERMINAL = {
     "failed",
     "stopped",
@@ -303,35 +305,138 @@ def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) 
     return cmd
 
 
-def _run_hermes_target(target: dict, spec: str, timeout: float, workdir: str | None) -> dict:
+def _terminate_process(proc: subprocess.Popen, *, grace: float = 5.0) -> bool:
+    """Terminate a subprocess cleanly (SIGTERM -> wait -> SIGKILL -> wait). Returns True only when exited."""
+    if proc.poll() is not None:
+        return True
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    return proc.poll() is not None
+
+
+def _run_hermes_process(
+    cmd: list[str],
+    *,
+    timeout: float,
+    cwd: str | None = None,
+    terminate_grace: float = 5.0,
+) -> tuple[int | None, str, str, bool, bool]:
+    """Run Hermes subprocess with guaranteed terminate/kill + wait on timeout.
+
+    Returns (returncode, stdout, stderr, timed_out, terminated).
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or "", False, True
+    except subprocess.TimeoutExpired:
+        terminated = _terminate_process(proc, grace=terminate_grace)
+        return None, "", "", True, terminated
+    except BaseException:
+        _terminate_process(proc, grace=terminate_grace)
+        raise
+
+
+def _run_hermes_target(
+    target: dict,
+    spec: str,
+    timeout: float,
+    workdir: str | None,
+    *,
+    terminate_grace: float = 5.0,
+) -> dict:
     _, model = _split_hermes_model(target["model"])
     if not model:
         model = target.get("targetModel", "")
     cmd = _build_hermes_command(target, spec, redact_key=False)
     started = time.time()
     try:
-        p = _run(cmd, timeout=timeout, cwd=workdir)
-    except subprocess.TimeoutExpired:
+        returncode, stdout, stderr, timed_out, terminated = _run_hermes_process(
+            cmd,
+            timeout=timeout,
+            cwd=workdir,
+            terminate_grace=terminate_grace,
+        )
+    except OSError as exc:
         return {
             "ok": False,
-            "kind": "timeout",
-            "detail": f"timed out after {int(timeout)}s",
+            "exitCode": None,
+            "kind": "start_failed",
+            "terminated": True,
+            "abortFailover": False,
+            "detail": f"hermes failed to start ({exc.__class__.__name__})",
             "elapsed": round(time.time() - started, 1),
         }
-    out = (p.stdout or "") + ("\n" + p.stderr if p.stderr else "")
+    if timed_out:
+        if not terminated:
+            return {
+                "ok": False,
+                "exitCode": None,
+                "kind": "timeout_unconfirmed_stop",
+                "terminated": False,
+                "abortFailover": True,
+                "detail": (
+                    f"hermes timed out after {int(timeout)}s and subprocess termination "
+                    "could not be confirmed; aborting failover"
+                ),
+                "elapsed": round(time.time() - started, 1),
+            }
+        return {
+            "ok": False,
+            "exitCode": None,
+            "kind": "timeout",
+            "terminated": True,
+            "abortFailover": False,
+            "detail": f"hermes timed out after {int(timeout)}s (subprocess terminated)",
+            "elapsed": round(time.time() - started, 1),
+        }
+    out = stdout + ("\n" + stderr if stderr else "")
     sid_m = re.search(r"session_id:\s*(local-[0-9a-f]+)", out)
-    actual = _hermes_last_model(sid_m.group(1) if sid_m else None)
-    tail = " / ".join(line.strip() for line in out.strip().splitlines()[-4:] if line.strip())[-700:]
+    sid = sid_m.group(1) if sid_m else None
+    actual = _hermes_last_model(sid)
+    kind = "ok" if returncode == 0 else ("quota" if QUOTA_RE.search(out) else "error")
+    # Never emit verbatim stdout/stderr tail or model/prompt content; report safe classified summary only.
+    if returncode == 0:
+        detail = f"hermes exited 0 (session={sid})" if sid else "hermes exited 0"
+    else:
+        detail = f"hermes exited {returncode} (reason={kind})"
     result = {
-        "ok": p.returncode == 0,
-        "exitCode": p.returncode,
-        "kind": "ok" if p.returncode == 0 else ("quota" if QUOTA_RE.search(out) else "error"),
-        "detail": tail,
-        "sessionId": sid_m.group(1) if sid_m else None,
+        "ok": returncode == 0,
+        "exitCode": returncode,
+        "kind": kind,
+        "terminated": True,
+        "abortFailover": False,
+        "detail": detail,
+        "sessionId": sid,
         "actualModel": actual,
         "elapsed": round(time.time() - started, 1),
     }
-    if p.returncode == 0 and actual and actual != model:
+    if returncode == 0 and actual and actual != model:
         result["internalFallback"] = actual
     return result
 
@@ -451,6 +556,61 @@ def _build_orca_command(
     return cmd
 
 
+def _is_orca_worker_confirmed_stopped(show_payload: dict | None) -> tuple[bool, str, str]:
+    """Return (confirmed_stopped, state, liveness) from an `orca orchestration worker-show` payload."""
+    if not isinstance(show_payload, dict) or not show_payload.get("ok"):
+        return False, "", ""
+    r = show_payload.get("result")
+    if not isinstance(r, dict):
+        return False, "", ""
+    state = str(r.get("state") or "").strip().lower()
+    liveness = str(r.get("liveness") or "").strip().lower()
+    if liveness == "live":
+        return False, state, liveness
+    if liveness == "exited":
+        return True, state, liveness
+    if state in STOPPED_STATES:
+        return True, state, liveness
+    if liveness != "live" and state in EXITED_STATES:
+        return True, state, liveness
+    return False, state, liveness
+
+
+def _stop_and_confirm_orca_worker(
+    dispatch_id: str,
+    *,
+    confirm_timeout: float = 15.0,
+    poll: float = 1.0,
+) -> tuple[bool, str]:
+    """Stop an Orca worker and poll worker-show until termination is confirmed."""
+    stop_resp = _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=60)
+    deadline = time.time() + max(0.0, confirm_timeout)
+    poll_interval = max(0.05, min(poll, 1.0))
+    last_state = ""
+    last_liveness = ""
+    while True:
+        show = _orca_json(["orchestration", "worker-show", "--dispatch", dispatch_id], timeout=60)
+        confirmed, state, liveness = _is_orca_worker_confirmed_stopped(show)
+        if state:
+            last_state = state
+        if liveness:
+            last_liveness = liveness
+        if confirmed:
+            return (
+                True,
+                f"confirmed stopped (state={last_state or 'unknown'}, liveness={last_liveness or 'unknown'})",
+            )
+        if time.time() >= deadline:
+            break
+        time.sleep(poll_interval)
+    stop_ok = isinstance(stop_resp, dict) and bool(stop_resp.get("ok"))
+    return (
+        False,
+        f"termination unconfirmed after {int(confirm_timeout)}s "
+        f"(worker-stop ok={stop_ok}, last_state={last_state or 'unknown'}, liveness={last_liveness or 'unknown'})",
+    )
+
+
 def _run_orca_target(
     target: dict,
     spec: str,
@@ -464,6 +624,7 @@ def _run_orca_target(
     name: str = "",
     base_branch: str = "",
     task_title: str = "",
+    stop_timeout: float = 15.0,
 ) -> dict:
     cmd = _build_orca_command(
         target,
@@ -479,10 +640,25 @@ def _run_orca_target(
     res = (data or {}).get("result") if isinstance(data, dict) else None
     dispatch_id = (res or {}).get("dispatchId") if isinstance(res, dict) else None
     if not (isinstance(data, dict) and data.get("ok") and dispatch_id):
-        detail = json.dumps(data, ensure_ascii=False)[:500] if data else "worker-start returned no JSON"
+        raw_err_text = json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else ""
+        kind = "quota" if (raw_err_text and QUOTA_RE.search(raw_err_text)) else "start_failed"
+        err_code = ""
+        if isinstance(data, dict):
+            cand = data.get("code")
+            if not cand and isinstance(data.get("error"), dict):
+                cand = data["error"].get("code")
+            if isinstance(cand, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", cand.strip()):
+                err_code = cand.strip()
+        detail = (
+            f"worker-start failed (reason={kind}, code={err_code})"
+            if err_code
+            else (f"worker-start failed (reason={kind})" if data else "worker-start returned no JSON")
+        )
         return {
             "ok": False,
-            "kind": "start_failed",
+            "kind": kind,
+            "terminated": True,
+            "abortFailover": False,
             "detail": detail,
             "elapsed": round(time.time() - started, 1),
         }
@@ -494,6 +670,7 @@ def _run_orca_target(
 
     deadline = time.time() + timeout
     last_state = "ready"
+    last_liveness = ""
     last_task_id = ""
     idle_complete = False
     while time.time() < deadline:
@@ -505,6 +682,8 @@ def _run_orca_target(
             last_task_id = str(r.get("taskId"))
         if state:
             last_state = state
+        if liveness:
+            last_liveness = liveness
         if liveness == "exited" or state in SUCCESS_STATES or state in FAILURE_TERMINAL:
             break
         # An interactive worker may finish its final answer without calling worker_done.
@@ -520,46 +699,113 @@ def _run_orca_target(
             break
         time.sleep(poll)
     else:
+        stopped, stop_note = _stop_and_confirm_orca_worker(
+            dispatch_id,
+            confirm_timeout=stop_timeout,
+            poll=poll,
+        )
+        if not stopped:
+            return {
+                "ok": False,
+                "kind": "timeout_unconfirmed_stop",
+                "dispatchId": dispatch_id,
+                "state": last_state,
+                "terminated": False,
+                "abortFailover": True,
+                "detail": (
+                    f"worker {dispatch_id} timed out after {int(timeout)}s (state={last_state}); "
+                    f"{stop_note}; aborting failover"
+                ),
+                "elapsed": round(time.time() - started, 1),
+            }
         return {
             "ok": False,
             "kind": "timeout",
             "dispatchId": dispatch_id,
             "state": last_state,
-            "detail": f"worker {dispatch_id} did not finish within {int(timeout)}s (state={last_state})",
+            "terminated": True,
+            "abortFailover": False,
+            "detail": (
+                f"worker {dispatch_id} timed out after {int(timeout)}s (state={last_state}); {stop_note}"
+            ),
             "elapsed": round(time.time() - started, 1),
         }
 
     ok = last_state in SUCCESS_STATES or idle_complete
-    snippet = "" if ok else _worker_snippet(dispatch_id)
-    if idle_complete:
-        snippet = f"assistant replied and remained idle >= {int(idle_done)}s without worker_done; treated as completed"
-        try:
-            _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=60)
-        except Exception:
-            pass
-        if last_task_id:
+    if ok:
+        if idle_complete:
             try:
-                _orca_json(
-                    [
-                        "orchestration",
-                        "task-update",
-                        "--id",
-                        last_task_id,
-                        "--status",
-                        "completed",
-                        "--result",
-                        "stage-dispatch idle_complete: assistant replied without calling worker_done",
-                    ],
-                    timeout=60,
-                )
+                _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=60)
             except Exception:
                 pass
+            if last_task_id:
+                try:
+                    _orca_json(
+                        [
+                            "orchestration",
+                            "task-update",
+                            "--id",
+                            last_task_id,
+                            "--status",
+                            "completed",
+                            "--result",
+                            "stage-dispatch idle_complete: assistant replied without calling worker_done",
+                        ],
+                        timeout=60,
+                    )
+                except Exception:
+                    pass
+            detail = f"assistant replied and remained idle >= {int(idle_done)}s without worker_done; treated as completed"
+        else:
+            detail = f"worker {dispatch_id} completed (state={last_state})"
+        return {
+            "ok": True,
+            "dispatchId": dispatch_id,
+            "state": "idle_complete" if idle_complete else last_state,
+            "kind": "ok",
+            "terminated": True,
+            "abortFailover": False,
+            "detail": detail,
+            "elapsed": round(time.time() - started, 1),
+        }
+
+    # Inspect snippet internally only for quota/error classification; never emit raw transcript text.
+    snippet = _worker_snippet(dispatch_id)
+    kind = "quota" if QUOTA_RE.search(snippet) else "error"
+    already_stopped = last_liveness.lower() == "exited" or (
+        last_liveness.lower() != "live" and last_state.lower() in EXITED_STATES
+    )
+    if not already_stopped:
+        stopped, stop_note = _stop_and_confirm_orca_worker(
+            dispatch_id,
+            confirm_timeout=stop_timeout,
+            poll=poll,
+        )
+        if not stopped:
+            return {
+                "ok": False,
+                "dispatchId": dispatch_id,
+                "state": last_state,
+                "kind": "unconfirmed_stop",
+                "terminated": False,
+                "abortFailover": True,
+                "detail": (
+                    f"worker {dispatch_id} ended with state={last_state} (reason={kind}); "
+                    f"{stop_note}; aborting failover"
+                ),
+                "elapsed": round(time.time() - started, 1),
+            }
+        detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind}); {stop_note}"
+    else:
+        detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind})"
     return {
-        "ok": ok,
+        "ok": False,
         "dispatchId": dispatch_id,
-        "state": "idle_complete" if idle_complete else last_state,
-        "kind": "ok" if ok else ("quota" if QUOTA_RE.search(snippet) else "error"),
-        "detail": snippet[:700],
+        "state": last_state,
+        "kind": kind,
+        "terminated": True,
+        "abortFailover": False,
+        "detail": detail,
         "elapsed": round(time.time() - started, 1),
     }
 
@@ -701,6 +947,7 @@ def main() -> int:
 
     attempts: list[dict] = []
     chosen: dict | None = None
+    failover_aborted = False
     for target in pool:
         model = target["model"]
         provider_key = ""
@@ -781,6 +1028,14 @@ def main() -> int:
         if outcome.get("ok"):
             chosen = entry
             break
+        if outcome.get("abortFailover"):
+            failover_aborted = True
+            print(
+                f"[stage-dispatch] aborting failover after #{target['index']} {model}: "
+                "previous worker termination could not be confirmed",
+                file=sys.stderr,
+            )
+            break
 
     result = {
         "stage": args.stage,
@@ -788,6 +1043,7 @@ def main() -> int:
         "usedModel": (chosen or {}).get("model"),
         "dispatchId": (chosen or {}).get("dispatchId"),
         "attempts": attempts,
+        **({"failoverAborted": True} if failover_aborted else {}),
     }
     run_state["status"] = "ok" if chosen is not None else "failed"
     run_state["usedModel"] = (chosen or {}).get("model")

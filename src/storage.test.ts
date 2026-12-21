@@ -1,4 +1,5 @@
 // Storage, bilingual rendering, security fences, optimistic locking, and DAG boundary tests.
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -539,4 +540,168 @@ test('dependency DAG boundary scan: domain/i18n/live-pure/panel have zero node:*
       assert.ok(allowedOrcaTags.has(tag), `Disallowed custom JSX tag <${tag}> in ${file}`)
     }
   }
+})
+
+test('stage-dispatch.py: terminates before failover, aborts on unconfirmed stop, and suppresses verbatim output', () => {
+  const scriptPath = path.resolve(process.cwd(), 'bin', 'stage-dispatch.py')
+  const pyCheck = `
+import importlib.util, io, json, os, sys, tempfile, contextlib
+from unittest import mock
+
+script_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("stage_dispatch", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Orca timeout where worker-stop + worker-show confirms termination -> terminated=True, abortFailover=False
+calls = []
+def fake_orca_confirmed(args, timeout=120):
+    calls.append(args[:2])
+    if args[:2] == ["orchestration", "worker-start"]:
+        return {"ok": True, "result": {"dispatchId": "disp_timeout_1"}}
+    if args[:2] == ["orchestration", "worker-stop"]:
+        return {"ok": True, "result": {"state": "stopped"}}
+    if args[:2] == ["orchestration", "worker-show"]:
+        if ["orchestration", "worker-stop"] in calls:
+            return {"ok": True, "result": {"state": "stopped", "liveness": "exited"}}
+        return {"ok": True, "result": {"state": "ready", "liveness": "live"}}
+    return {"ok": True, "result": {}}
+
+with mock.patch.object(mod, "_orca_json", side_effect=fake_orca_confirmed):
+    out1 = mod._run_orca_target(
+        {"model": "codex/gpt-5", "agent": "codex", "targetModel": "gpt-5", "effort": "high"},
+        "/tmp/spec.md", "demo", "current", poll=0.02, timeout=0.01, stop_timeout=0.5
+    )
+assert out1["ok"] is False
+assert out1["kind"] == "timeout"
+assert out1["terminated"] is True
+assert out1["abortFailover"] is False
+assert ["orchestration", "worker-stop"] in calls
+
+# 2. Orca timeout where termination CANNOT be confirmed -> abortFailover=True and main() does NOT launch model #2
+started_models = []
+def fake_orca_stuck(args, timeout=120):
+    if args[:2] == ["account", "list"]:
+        return {"ok": True, "result": {"rateLimits": {}}}
+    if args[:2] == ["orchestration", "worker-start"]:
+        started_models.append(args[args.index("--model") + 1])
+        return {"ok": True, "result": {"dispatchId": "disp_stuck_1"}}
+    if args[:2] == ["orchestration", "worker-stop"]:
+        return {"ok": False, "error": "stop failed"}
+    if args[:2] == ["orchestration", "worker-show"]:
+        return {"ok": True, "result": {"state": "ready", "liveness": "live"}}
+    return {"ok": False}
+
+with tempfile.TemporaryDirectory() as td:
+    cfg_path = os.path.join(td, "routing.json")
+    spec_file = os.path.join(td, "spec.md")
+    log_path = os.path.join(td, "dispatch.log")
+    runs_dir = os.path.join(td, "runs")
+    with open(spec_file, "w", encoding="utf-8") as fh:
+        fh.write("demo spec")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "build": {
+                    "models": [
+                        {"model": "codex/gpt-5", "effort": "high"},
+                        {"model": "claude/claude-opus-4", "effort": "high"},
+                    ]
+                }
+            },
+            "dispatch": {}
+        }, fh)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(mod, "ROUTING_PATH", mod.Path(cfg_path)),
+        mock.patch.object(mod, "LOG_PATH", mod.Path(log_path)),
+        mock.patch.object(mod, "RUNS_DIR", mod.Path(runs_dir)),
+        mock.patch.object(mod, "_orca_json", side_effect=fake_orca_stuck),
+        mock.patch.object(mod, "_stop_and_confirm_orca_worker", return_value=(False, "still live")),
+        mock.patch.object(sys, "argv", ["stage-dispatch.py", "--stage", "build", "--spec-file", spec_file, "--worktree", "current", "--timeout", "0.01", "--poll", "0.02", "--json"]),
+        contextlib.redirect_stdout(stdout_buf),
+        contextlib.redirect_stderr(stderr_buf),
+    ):
+        rc = mod.main()
+    assert rc == 1
+    assert started_models == ["gpt-5"], f"expected abort before second candidate, got {started_models}"
+    res_json = json.loads(stdout_buf.getvalue())
+    assert res_json["ok"] is False
+    assert res_json.get("failoverAborted") is True
+    assert len(res_json["attempts"]) == 1
+    assert res_json["attempts"][0]["kind"] == "timeout_unconfirmed_stop"
+
+# 3. Hermes subprocess timeout terminates/kills + reaps actual child process (including SIGTERM-ignoring child) before returning
+with mock.patch.object(
+    mod,
+    "_build_hermes_command",
+    return_value=[sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+):
+    out_ht = mod._run_hermes_target(
+        {"model": "hermes/provider-a/model-x", "effort": "high"},
+        "/tmp/spec.md", timeout=0.1, workdir=None, terminate_grace=0.1
+    )
+assert out_ht["ok"] is False
+assert out_ht["kind"] == "timeout"
+assert out_ht["terminated"] is True
+assert out_ht["abortFailover"] is False
+
+# 4. Hermes stdout/stderr verbatim output suppression (both ok=True and quota failure)
+secret_prose = "VERBATIM_MODEL_OUTPUT_DO_NOT_ECHO"
+with mock.patch.object(
+    mod,
+    "_build_hermes_command",
+    return_value=[sys.executable, "-c", f"import sys; print('{secret_prose}'); print('429 rate limit {secret_prose}', file=sys.stderr); sys.exit(1)"],
+):
+    out_hf = mod._run_hermes_target(
+        {"model": "hermes/provider-a/model-x", "effort": "high"},
+        "/tmp/spec.md", timeout=5.0, workdir=None
+    )
+assert out_hf["ok"] is False
+assert out_hf["exitCode"] == 1
+assert out_hf["kind"] == "quota"
+assert secret_prose not in json.dumps(out_hf)
+
+with mock.patch.object(
+    mod,
+    "_build_hermes_command",
+    return_value=[sys.executable, "-c", f"print('{secret_prose}'); print('session_id: local-abcdef12')"],
+):
+    with mock.patch.object(mod, "_hermes_last_model", return_value="model-x"):
+        out_hok = mod._run_hermes_target(
+            {"model": "hermes/provider-a/model-x", "effort": "high"},
+            "/tmp/spec.md", timeout=5.0, workdir=None
+        )
+assert out_hok["ok"] is True
+assert out_hok["exitCode"] == 0
+assert out_hok["sessionId"] == "local-abcdef12"
+assert secret_prose not in json.dumps(out_hok)
+
+# 5. Orca failure transcript snippet is classified internally without leaking raw transcript text into detail
+def fake_orca_quota_fail(args, timeout=120):
+    if args[:2] == ["orchestration", "worker-start"]:
+        return {"ok": True, "result": {"dispatchId": "disp_fail_1"}}
+    if args[:2] == ["orchestration", "worker-show"]:
+        return {"ok": True, "result": {"state": "failed", "liveness": "exited"}}
+    if args[:2] == ["orchestration", "worker-read"]:
+        return {"ok": True, "result": {"messages": [{"text": f"rate limit hit {secret_prose}"}]}}
+    return {"ok": True, "result": {}}
+
+with mock.patch.object(mod, "_orca_json", side_effect=fake_orca_quota_fail):
+    out_of = mod._run_orca_target(
+        {"model": "codex/gpt-5", "agent": "codex", "targetModel": "gpt-5", "effort": "high"},
+        "/tmp/spec.md", "demo", "current", poll=0.02, timeout=5.0, stop_timeout=0.5
+    )
+assert out_of["ok"] is False
+assert out_of["kind"] == "quota"
+assert out_of["terminated"] is True
+assert secret_prose not in json.dumps(out_of)
+print("PY_STAGE_DISPATCH_OK")
+`
+  const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+  assert.ok(out.includes('PY_STAGE_DISPATCH_OK'))
 })

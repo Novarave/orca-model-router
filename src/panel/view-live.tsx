@@ -16,10 +16,12 @@ import {
   type Tone
 } from 'orca'
 import {
+  buildSafePromptSummary,
   plainAgentTypeLabel,
   plainDispatchState,
   plainDispatchVerdict,
   plainToolActivity,
+  redactSensitiveText,
   stripMarkdownForSnippet
 } from '../live/classifier'
 import type {
@@ -217,17 +219,15 @@ function formatChatTabLabel(
 ): string {
   const wsNameLower = workspace.displayName.trim().toLowerCase()
   let title = ''
-  const conv = agent.conversationName?.trim() ?? ''
+  const conv = redactSensitiveText(agent.conversationName, 48) ?? ''
   if (conv && conv.toLowerCase() !== wsNameLower) {
     title = truncateTabTitle(conv, 12)
   }
-  if (!title && agent.promptSnippet) {
-    title = truncateTabTitle(agent.promptSnippet, 12)
-  }
   if (!title && agent.linkedDispatchId) {
     const linked = workspace.dispatches.find((d) => d.dispatchId === agent.linkedDispatchId)
-    if (linked?.subjectSnippet) {
-      title = truncateTabTitle(linked.subjectSnippet, 12)
+    const safeSubject = redactSensitiveText(linked?.subjectSnippet, 48)
+    if (safeSubject) {
+      title = truncateTabTitle(safeSubject, 12)
     }
   }
   if (!title) {
@@ -286,10 +286,10 @@ function renderCurrentChatCard(
 
   const agentStatus = formatAgentPlainStatus(selected, locale)
   const baseActivity = plainToolActivity(selected.toolName, locale)
-  const paramSummary =
-    selected.toolName && selected.toolInputSnippet
-      ? truncatePlainText(selected.toolInputSnippet, 80)
-      : ''
+  const safeToolInput = selected.toolName
+    ? redactSensitiveText(selected.toolInputSnippet, 80)
+    : null
+  const paramSummary = safeToolInput ? truncatePlainText(safeToolInput, 80) : ''
   const activityLine =
     selected.state === 'done'
       ? pickText(locale, 'Idle — waiting for your next message', '没有在运行，等你说下一句')
@@ -299,9 +299,13 @@ function renderCurrentChatCard(
           : `${baseActivity}: ${paramSummary}`
         : baseActivity
 
-  const cleanedPrompt = selected.promptSnippet ? stripMarkdownForSnippet(selected.promptSnippet) : ''
-  const cleanedLastMessage = selected.lastMessageSnippet
-    ? stripMarkdownForSnippet(selected.lastMessageSnippet)
+  const safePromptSummary = buildSafePromptSummary({
+    rawPrompt: selected.promptSnippet,
+    locale
+  })
+  const redactedLastMessage = redactSensitiveText(selected.lastMessageSnippet, 160)
+  const cleanedLastMessage = redactedLastMessage
+    ? stripMarkdownForSnippet(redactedLastMessage)
     : ''
 
   return (
@@ -390,11 +394,11 @@ function renderCurrentChatCard(
           </Row>
         ) : null}
 
-        {cleanedPrompt ? (
+        {safePromptSummary ? (
           <Stack gap="none">
             <Separator />
             <Text size="xs" muted={true}>
-              {pickText(locale, `Task: ${cleanedPrompt}`, `任务：${cleanedPrompt}`)}
+              {pickText(locale, `Task: ${safePromptSummary}`, `任务：${safePromptSummary}`)}
             </Text>
           </Stack>
         ) : null}
@@ -485,7 +489,10 @@ function formatChildTaskLabel(
       return base
     }
   }
-  return item.subjectSnippet?.trim() || pickText(locale, 'Unnamed Subtask', '未命名子任务')
+  return (
+    redactSensitiveText(item.subjectSnippet, 120) ||
+    pickText(locale, 'Unnamed Subtask', '未命名子任务')
+  )
 }
 
 function formatShortModelName(model: string): string {
@@ -641,7 +648,8 @@ function renderDispatchesCard(
               plainDispatchState(item.state, item.liveness, item.waitingOnHuman, locale)
             const statusTone = formatDispatchStatusTone(statusText)
             const titleText =
-              item.subjectSnippet?.trim() || pickText(locale, 'Unnamed Task', '未命名任务')
+              redactSensitiveText(item.subjectSnippet, 120) ||
+              pickText(locale, 'Unnamed Task', '未命名任务')
             const modelText = item.model?.trim()
               ? pickText(
                   locale,

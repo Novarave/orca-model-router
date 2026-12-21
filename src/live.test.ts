@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
 import {
+  buildSafePromptSummary,
   classifyStageFromModelAndText,
   computeStallLevel,
   extractReviewVerdict,
@@ -768,5 +769,216 @@ test('live worker + panel integration: live.get, openLive command, tab switch, c
     await mountedWorker.deactivate()
     workerMain.setLiveCommandRunnerForTest(null)
     workerMain.setOpenPanelRunner(null)
+  }
+})
+
+test('live privacy regression: redacts raw email addresses and hides short prompts verbatim across classifier, collector, and panel UI', async () => {
+  clearLiveCollectorCache()
+  const now = 1_766_121_600_000
+  const syntheticEmail = ['alice.smith', 'corp.example'].join('@')
+  const syntheticEmail2 = ['bob+ops', 'mail.example.org'].join('@')
+  const shortPromptPhrase = 'PRIVATE_SHORT_PROMPT_Q4_NUMBERS'
+  const shortPrompt = `Fix auth bug for ${syntheticEmail} ${shortPromptPhrase}`
+
+  // 1. Classifier email redaction preserves package@semver while redacting emails
+  const redacted = redactSensitiveText(
+    `Notify ${syntheticEmail} and <${syntheticEmail2}> about react@18.2.0`,
+    200
+  )
+  assert.ok(redacted)
+  assert.equal(redacted.includes(syntheticEmail), false)
+  assert.equal(redacted.includes(syntheticEmail2), false)
+  assert.ok(redacted.includes('react@18.2.0'))
+  assert.match(redacted, /\[REDACTED\]/)
+
+  // 2. Safe prompt summary never echoes raw prompt prose or emails, and re-localizes EN <-> ZH
+  const summaryEn = buildSafePromptSummary({ rawPrompt: shortPrompt, locale: 'en' })
+  assert.ok(summaryEn)
+  assert.equal(summaryEn.includes(shortPromptPhrase), false)
+  assert.equal(summaryEn.includes(syntheticEmail), false)
+  assert.match(summaryEn, /^Prompt active \(\d+ chars · content hidden\)$/)
+
+  const summaryZh = buildSafePromptSummary({ rawPrompt: summaryEn, locale: 'zh' })
+  assert.ok(summaryZh)
+  assert.match(summaryZh, /^已发送提示词（\d+ 字符 · 正文已隐藏）$/)
+
+  const dispatchedEn = buildSafePromptSummary({ taskId: 'task_abc12345', locale: 'en' })
+  assert.equal(dispatchedEn, 'Dispatched task task_abc12345')
+  assert.equal(
+    buildSafePromptSummary({ rawPrompt: dispatchedEn, locale: 'zh' }),
+    '派发任务 task_abc12345'
+  )
+
+  // 3. Collector hides raw short prompts & redacts emails while still classifying stage via local prompt keywords
+  const mockRunner: LiveCommandRunner = {
+    async exec(bin, args) {
+      if (bin === 'ps') {
+        return { stdout: 'PID ELAPSED COMMAND\n' }
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  worktreeId: 'repo1::/tmp/privacy-demo',
+                  repoId: 'repo1',
+                  repo: 'privacy-demo',
+                  displayName: 'privacy-demo',
+                  path: '/tmp/privacy-demo',
+                  branch: 'main',
+                  status: 'working',
+                  isActive: true,
+                  isMainWorktree: true,
+                  workspaceKind: 'worktree',
+                  childWorktreeIds: [],
+                  agents: [
+                    {
+                      paneKey: 'pane-privacy-1',
+                      orcaSessionId: 'sess-privacy-1',
+                      agentType: 'antigravity',
+                      state: 'working',
+                      conversationName: `Follow up with ${syntheticEmail}`,
+                      prompt: shortPrompt,
+                      toolName: 'read_file',
+                      toolInput: `owner=${syntheticEmail2} src/auth.ts`,
+                      lastAssistantMessage: `Sent status update to ${syntheticEmail}`,
+                      stateStartedAt: now - 10_000,
+                      updatedAt: now - 2_000,
+                      children: []
+                    }
+                  ]
+                }
+              ]
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              workers: [
+                {
+                  dispatchId: 'disp_priv_1',
+                  taskId: 'task_priv_1',
+                  state: 'succeeded',
+                  liveness: 'exited',
+                  agent: 'codex/gpt-5',
+                  workspace: 'repo1::/tmp/privacy-demo'
+                }
+              ]
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              messages: [
+                {
+                  id: 'm-priv',
+                  type: 'worker_done',
+                  from: 'worker_priv',
+                  subject: `APPROVED for ${syntheticEmail}`,
+                  body: 'All checks passed',
+                  payload: { dispatchId: 'disp_priv_1', taskId: 'task_priv_1' }
+                }
+              ]
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              dispatchId: 'disp_priv_1',
+              taskId: 'task_priv_1',
+              state: 'succeeded',
+              stage: 'settled',
+              liveness: 'exited',
+              settings: { runtime: { source: 'admitted', model: 'gpt-5', effort: 'high' } },
+              workspace: 'repo1::/tmp/privacy-demo'
+            }
+          })
+        }
+      }
+      throw new Error(`unexpected command: ${bin} ${args.join(' ')}`)
+    }
+  }
+
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-priv-runs-'))
+  try {
+    const snap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/privacy-demo',
+      stages: makeSampleStages('en'),
+      locale: 'en',
+      runner: mockRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const serialized = JSON.stringify(snap)
+    assert.equal(serialized.includes(shortPromptPhrase), false)
+    assert.equal(serialized.includes(syntheticEmail), false)
+    assert.equal(serialized.includes(syntheticEmail2), false)
+
+    const agent = snap.workspaces[0]?.agents[0]
+    assert.ok(agent)
+    assert.equal(agent.stageAssessment.stage, 'build')
+    assert.match(agent.promptSnippet ?? '', /^Prompt active \(\d+ chars · content hidden\)$/)
+
+    // 4. Panel defense-in-depth: even if an untrusted snapshot passes raw short prompt + email directly, UI hides them
+    const rawUntrustedSnap: LiveMonitorSnapshot = {
+      ...snap,
+      pendingOpenLiveTab: true,
+      workspaces: snap.workspaces.map((ws) => ({
+        ...ws,
+        agents: ws.agents.map((a) => ({
+          ...a,
+          conversationName: `Chat with ${syntheticEmail}`,
+          promptSnippet: `RAW_UNTRUSTED_SHORT_PROMPT ${syntheticEmail}`,
+          toolInputSnippet: `mailto:${syntheticEmail2}`,
+          lastMessageSnippet: `Replied to ${syntheticEmail}`
+        })),
+        dispatches: ws.dispatches.map((d) => ({
+          ...d,
+          subjectSnippet: `Review mail ${syntheticEmail}`
+        }))
+      }))
+    }
+    const panelHost = mockHost({
+      requests: {
+        'routing.get': () => makeRoutingSnapshot('en'),
+        'live.get': () => rawUntrustedSnap,
+        'live.consumeOpenIntent': () => ({ openLive: false })
+      }
+    })
+    const ui = await mount(panel, { host: panelHost })
+    try {
+      await ui.settled()
+      assert.deepEqual(ui.errors, [])
+      assert.equal(ui.find({ text: /RAW_UNTRUSTED_SHORT_PROMPT/ }), null)
+      assert.equal(ui.find({ text: /alice\.smith/ }), null)
+      assert.equal(ui.find({ text: /bob\+ops/ }), null)
+      assert.equal(ui.find({ label: /alice\.smith/ }), null)
+      assert.ok(ui.find({ text: /Prompt active \(\d+ chars · content hidden\)/ }))
+      assert.ok(ui.find({ text: /\[REDACTED\]/ }))
+      await ui.press({ type: 'Button', text: '中文' })
+      assert.equal(ui.find({ text: /RAW_UNTRUSTED_SHORT_PROMPT/ }), null)
+      assert.equal(ui.find({ text: /alice\.smith/ }), null)
+      assert.ok(ui.find({ text: /已发送提示词（\d+ 字符 · 正文已隐藏）/ }))
+    } finally {
+      await ui.unmount()
+    }
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
   }
 })

@@ -13,6 +13,7 @@ import {
   type UiLocale
 } from '../types'
 import {
+  buildSafePromptSummary,
   classifyStageFromModelAndText,
   computeStallLevel,
   extractReviewVerdict,
@@ -699,7 +700,13 @@ function parseAgentEntry(
   const conversationName = cleanRedactedSnippet(preferredConversationName, 80)
   const taskTitle = cleanRedactedSnippet(rawTaskTitle, 120)
   const strippedPrompt = rawPrompt ? stripOrcaWorkerBoilerplate(rawPrompt) : null
-  const promptSnippet = cleanRedactedSnippet(strippedPrompt, 160)
+  // Keep redacted prompt text strictly local for stage keyword inference; never surface raw prompt text in snapshots.
+  const classificationPrompt = cleanRedactedSnippet(strippedPrompt, 160)
+  const promptSnippet = buildSafePromptSummary({
+    rawPrompt: strippedPrompt,
+    taskId: extractedTaskId,
+    locale
+  })
   const toolName = readString(raw.toolName)
   const toolInputSnippet = redactSensitiveText(readString(raw.toolInput), 160)
   const lastMessageSnippet = cleanRedactedSnippet(readString(raw.lastAssistantMessage), 160)
@@ -744,7 +751,7 @@ function parseAgentEntry(
 
   const combinedText = [
     taskTitle,
-    promptSnippet,
+    classificationPrompt,
     linkedDispatch?.subjectSnippet,
     linkedDispatch?.progressSnippet
   ]

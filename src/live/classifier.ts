@@ -48,6 +48,8 @@ const GH_TOKEN_RE = new RegExp(
 const GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}\b/g
 const SLACK_TOKEN_RE = new RegExp('\\b' + 'xo' + 'x[baprs]-[A-Za-z0-9-]{10,}\\b', 'g')
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
+const EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g
 const KV_SECRET_RE =
   /((?:\b|(?<=[_-]))(?:api[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|proxy[_-]?authorization|authorization|set[_-]?cookie|cookie|credentials?|token|key|secret|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?!\[REDACTED\])(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))|[^\s,;'"&}\]]+)/gi
 const FLAG_SECRET_RE =
@@ -150,6 +152,7 @@ export function redactSensitiveText(
     .replace(GOOGLE_KEY_RE, '[REDACTED]')
     .replace(SLACK_TOKEN_RE, '[REDACTED]')
     .replace(JWT_RE, '[REDACTED]')
+    .replace(EMAIL_RE, '[REDACTED]')
     .replace(KV_SECRET_RE, '$1[REDACTED]')
     .replace(FLAG_SECRET_RE, '$1[REDACTED]')
     .replace(/\s+/g, ' ')
@@ -164,6 +167,41 @@ export function redactSensitiveText(
     redacted = `${redacted.slice(0, safeLimit - 1).trimEnd()}…`
   }
   return redacted
+}
+
+const SAFE_PROMPT_CHARS_RE =
+  /^(?:Prompt active \((\d+) chars · content hidden\)|已发送提示词（(\d+) 字符 · 正文已隐藏）)$/
+const SAFE_DISPATCH_TASK_RE = /^(?:Dispatched task|派发任务)\s+(task_[A-Za-z0-9_-]+)$/
+
+/**
+ * Convert a prompt or task ID into a safe metadata-only summary for UI/IPC display.
+ * Never surfaces raw user prompt prose (including short prompts or embedded emails).
+ */
+export function buildSafePromptSummary(params: {
+  rawPrompt?: string | null
+  taskId?: string | null
+  locale?: UiLocale
+}): string | null {
+  const locale: UiLocale = params.locale ?? DEFAULT_LOCALE
+  const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : ''
+  if (taskId && /^task_[A-Za-z0-9_-]+$/.test(taskId)) {
+    return pickText(locale, `Dispatched task ${taskId}`, `派发任务 ${taskId}`)
+  }
+  const trimmed = typeof params.rawPrompt === 'string' ? params.rawPrompt.trim() : ''
+  if (!trimmed) {
+    return null
+  }
+  const existingTask = SAFE_DISPATCH_TASK_RE.exec(trimmed)
+  if (existingTask?.[1]) {
+    return pickText(locale, `Dispatched task ${existingTask[1]}`, `派发任务 ${existingTask[1]}`)
+  }
+  const existingChars = SAFE_PROMPT_CHARS_RE.exec(trimmed)
+  const charCount = existingChars ? Number(existingChars[1] ?? existingChars[2]) : trimmed.length
+  return pickText(
+    locale,
+    `Prompt active (${charCount} chars · content hidden)`,
+    `已发送提示词（${charCount} 字符 · 正文已隐藏）`
+  )
 }
 
 const STRICT_VERDICT_PATTERNS: ReadonlyArray<{ verdict: LiveReviewVerdict; re: RegExp }> = [
