@@ -39,6 +39,7 @@ import {
   type RouterSnapshot,
   type RoutingConfig,
   type StageId,
+  type SyncTargetStatus,
   type UiLocale
 } from '../types'
 import {
@@ -88,6 +89,114 @@ type MergedRiskItem = {
 }
 
 const MAX_RISK_CALLOUT_ITEMS = 3
+const STAGE_STRATEGY_COL_WIDTH = 132
+const MODEL_RANK_COL_WIDTH = 34
+const MODEL_ACTION_COL_WIDTH = 24
+
+function getStageAddBtnColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 62 : 92
+}
+
+function getModelEffortColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 80 : 84
+}
+
+function extractGlobalRuleTargetNames(syncTargets: readonly SyncTargetStatus[]): string[] {
+  const names: string[] = []
+  const seen = new Set<string>()
+  for (const target of syncTargets) {
+    const label = target.label.trim()
+    const targetPath = target.path.toLowerCase()
+    if (
+      targetPath.endsWith('model-routing.json') ||
+      targetPath.endsWith('model-routing.md') ||
+      label.startsWith('Orca 路由') ||
+      /^orca routing\b/i.test(label)
+    ) {
+      continue
+    }
+    let shortName = ''
+    if (/antigravity/i.test(label) || targetPath.includes('.gemini')) {
+      shortName = 'Antigravity'
+    } else if (/codex/i.test(label) || targetPath.includes('.codex')) {
+      shortName = 'Codex'
+    } else if (/opencode/i.test(label) || targetPath.includes('opencode')) {
+      shortName = 'OpenCode'
+    } else if (/hermes/i.test(label) || targetPath.includes('.hermes')) {
+      shortName = 'Hermes'
+    } else {
+      shortName =
+        label
+          .replace(/全局(?:人设)?规则$/, '')
+          .replace(/\s+global\s+rules?$/i, '')
+          .trim() || label
+    }
+    if (shortName && !seen.has(shortName)) {
+      seen.add(shortName)
+      names.push(shortName)
+    }
+  }
+  return names
+}
+
+export function formatSyncGlobalRulesSwitchLabel(
+  syncTargets: readonly SyncTargetStatus[],
+  locale: UiLocale = 'en'
+): string {
+  const names = extractGlobalRuleTargetNames(syncTargets)
+  if (names.length === 0) {
+    return pickText(locale, 'Sync global rule blocks', '同步全局规则')
+  }
+  const joined = names.join(' / ')
+  return pickText(
+    locale,
+    `Sync global rule blocks (${joined})`,
+    `同步全局规则（${joined}）`
+  )
+}
+
+function renderClosedLoopWorkflowStrip(locale: UiLocale): OrcaNode {
+  return (
+    <Box background="muted" border={true} radius="md" padding="sm" gap="xs">
+      <Row gap="xs" align="center" wrap={true}>
+        <Text size="xs" weight="semibold">
+          {pickText(locale, '1. Plan', '① 需求')}
+        </Text>
+        <Text size="xs" muted={true}>
+          →
+        </Text>
+        <Text size="xs" weight="semibold" tone="accent">
+          {pickText(locale, '3. Arch Review', '③ 审方案')}
+        </Text>
+        <Text size="xs" muted={true}>
+          →
+        </Text>
+        <Text size="xs" weight="semibold">
+          {pickText(locale, '2. Build (≥2∥)', '② 开发(≥2路)')}
+        </Text>
+        <Text size="xs" muted={true}>
+          ⇄
+        </Text>
+        <Text size="xs" weight="semibold" tone="accent">
+          {pickText(locale, '3. Gate', '③ 终审')}
+        </Text>
+        <Text size="xs" muted={true}>
+          →
+        </Text>
+        <Text size="xs" weight="semibold">
+          {pickText(locale, '4. Ops', '④ 部署')}
+        </Text>
+      </Row>
+      <Text size="xs" muted={true}>
+        {pickText(
+          locale,
+          'Gate: Zero real P0/P1 · P2 & below ignored · Parallel Build ≥2 agents when splittable',
+          '放行门禁：清零 P0/P1 · P2 及以下可忽略 · 可拆分开发最低并发 ≥2 路'
+        )}
+      </Text>
+    </Box>
+  )
+}
 
 export function renderLoadingFallback(
   loadingError: string | null,
@@ -133,7 +242,7 @@ export function renderPanelHeader(
   const statusBadge = getSyncStatusBadge(saving, dirty, snapshot.diagnostics.syncState, locale)
   const quotaSummary = computeHeaderQuotaSummary(snapshot.diagnostics, locale)
   return (
-    <Stack gap="none">
+    <Stack gap="xs">
       <Row justify="between" align="center" gap="xs" wrap={true}>
         <Heading level={3}>{pickText(locale, 'Model Router', '多模型动态路由')}</Heading>
         <Row gap="xs" align="center" wrap={true}>
@@ -333,7 +442,8 @@ export function renderRemoveManagedBlocksControls(
   snapshot: RouterSnapshot,
   locale: UiLocale,
   confirmRemoveBlocks: ConfirmRemoveBlocksTarget | null,
-  saving: boolean
+  saving: boolean,
+  syncTargets?: readonly SyncTargetStatus[]
 ): OrcaNode {
   const currentBaseKind = resolveDraftBaseKind(snapshot)
   const currentCorruptFp = snapshot.diagnostics.corruptFingerprint
@@ -342,14 +452,25 @@ export function renderRemoveManagedBlocksControls(
     confirmRemoveBlocks.baseKind === currentBaseKind &&
     (currentBaseKind !== 'corrupted' ||
       confirmRemoveBlocks.corruptFingerprint === currentCorruptFp)
+  const targetNames = extractGlobalRuleTargetNames(
+    syncTargets ?? snapshot.diagnostics.syncTargets
+  )
+  const targetScopeEn =
+    targetNames.length > 0
+      ? `global rule files (${targetNames.join(' / ')})`
+      : 'enabled global rule files'
+  const targetScopeZh =
+    targetNames.length > 0
+      ? `全局规则文件（${targetNames.join(' / ')}）`
+      : '已启用的全局规则文件'
 
   return (
     <Stack gap="xs">
       <Text size="xs" muted={true}>
         {pickText(
           locale,
-          'Before uninstalling or disabling this plugin, cleanly remove managed routing blocks from your global rule files (preserving all custom rules) and turn off global auto-sync.',
-          '卸载或停用插件前可安全移除全局规则文件中的受管路由区块（保留原有手写规则），并同步关闭全局自动同步。'
+          `Before uninstalling or disabling this plugin, cleanly remove managed routing blocks from your ${targetScopeEn} (preserving all custom rules) and turn off global auto-sync.`,
+          `卸载或停用插件前可安全移除${targetScopeZh}中的受管路由区块（保留原有手写规则），并同步关闭全局自动同步。`
         )}
       </Text>
       {isConfirmActive ? (
@@ -442,8 +563,8 @@ function renderBlankOnboardingCallout(
           <Text size="xs" muted={true}>
             {pickText(
               locale,
-              'No local models detected automatically. Click "+ Add Model" on any stage to enter a custom model ID (e.g. codex/gpt-5, claude/claude-sonnet, antigravity/gemini-pro, hermes/provider/model).',
-              '暂未自动探测到本机模型。点击任意阶段右上角「+ 添加模型」即可手动输入自定义模型 ID（如 codex/gpt-5、claude/claude-sonnet、antigravity/gemini-pro、hermes/provider/model）。'
+              'No local models detected automatically. Click "+ Add Model" on any stage to enter a custom model ID (e.g. codex/gpt-5, claude/claude-sonnet, opencode/provider/model, hermes/provider/model).',
+              '暂未自动探测到本机模型。点击任意阶段右上角「+ 模型」即可手动输入自定义模型 ID（如 codex/gpt-5、claude/claude-sonnet、opencode/provider/model、hermes/provider/model）。'
             )}
           </Text>
         )}
@@ -619,6 +740,8 @@ export function renderStagesTab(params: {
 
       {renderMergedRiskCallout(snapshot, draft, locale)}
 
+      {renderClosedLoopWorkflowStrip(locale)}
+
       {STAGE_ORDER.map((stageId) => {
         const meta = STAGE_META[stageId]
         const stageTitle = getStageTitle(stageId, locale)
@@ -630,25 +753,29 @@ export function renderStagesTab(params: {
           isAddingCustom && customAddValue.length > 0
             ? validateCustomRowValue(customAddValue, stage.models, -1, locale)
             : null
+        const addBtnColWidth = getStageAddBtnColWidth(locale)
+        const effortColWidth = getModelEffortColWidth(locale)
 
         return (
           <Card key={stageId}>
             <Stack gap="xs">
-              <Row justify="between" align="center" gap="xs" wrap={true}>
-                <Row gap="xs" align="center">
-                  <Text weight="semibold" size="sm">
-                    {stageTitle}
-                  </Text>
-                  {meta.allowedStrategies.length <= 1 ? (
-                    <Badge tone="neutral">
-                      {getStrategyMeta(stage.strategy, locale).shortLabel}
-                    </Badge>
-                  ) : null}
-                </Row>
+              <Row justify="between" align="center" gap="xs">
+                <Box grow={true} minWidth={0}>
+                  <Row gap="xs" align="center">
+                    <Text weight="semibold" size="sm">
+                      {stageTitle}
+                    </Text>
+                    {meta.allowedStrategies.length <= 1 ? (
+                      <Badge tone="neutral">
+                        {getStrategyMeta(stage.strategy, locale).shortLabel}
+                      </Badge>
+                    ) : null}
+                  </Row>
+                </Box>
 
-                <Row gap="xs" align="center">
+                <Box direction="row" gap="xs" align="center" shrink={false}>
                   {meta.allowedStrategies.length > 1 ? (
-                    <Box width={128} shrink={false}>
+                    <Box width={STAGE_STRATEGY_COL_WIDTH} shrink={false}>
                       <Select
                         label={pickText(locale, `${stageTitle} strategy`, `${stageTitle}策略`)}
                         labelHidden={true}
@@ -662,20 +789,23 @@ export function renderStagesTab(params: {
                       />
                     </Box>
                   ) : null}
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    tooltip={pickText(
-                      locale,
-                      `Add model to "${stageTitle}" (up to ${MAX_MODELS_PER_STAGE})`,
-                      `向「${stageTitle}」追加模型（最多 ${MAX_MODELS_PER_STAGE} 个）`
-                    )}
-                    disabled={saving || !canAddMore}
-                    onPress={() => handleAddModel(stageId)}
-                  >
-                    {pickText(locale, '+ Add Model', '+ 添加模型')}
-                  </Button>
-                </Row>
+                  <Box width={addBtnColWidth} shrink={false} align="stretch">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      tone="neutral"
+                      tooltip={pickText(
+                        locale,
+                        `Add model to "${stageTitle}" (up to ${MAX_MODELS_PER_STAGE})`,
+                        `向「${stageTitle}」追加模型（最多 ${MAX_MODELS_PER_STAGE} 个）`
+                      )}
+                      disabled={saving || !canAddMore}
+                      onPress={() => handleAddModel(stageId)}
+                    >
+                      {pickText(locale, '+ Add Model', '+ 模型')}
+                    </Button>
+                  </Box>
+                </Box>
               </Row>
 
               {stage.models.length === 0 && !isAddingCustom ? (
@@ -683,7 +813,7 @@ export function renderStagesTab(params: {
                   {pickText(
                     locale,
                     'Unassigned — click "+ Add Model" to configure.',
-                    '未分配 — 点击右上角「+ 添加模型」配置。'
+                    '未分配 — 点击右上角「+ 模型」配置。'
                   )}
                 </Text>
               ) : stage.models.length > 0 ? (
@@ -724,7 +854,9 @@ export function renderStagesTab(params: {
                 return (
                   <Stack key={`${stageId}-row-${index}`} gap="xs">
                     <Row gap="xs" align="center">
-                      <Badge tone={index === 0 ? 'accent' : 'neutral'}>{`#${index + 1}`}</Badge>
+                      <Box width={MODEL_RANK_COL_WIDTH} shrink={false} align="center">
+                        <Badge tone={index === 0 ? 'accent' : 'neutral'}>{`#${index + 1}`}</Badge>
+                      </Box>
                       <Box grow={true} minWidth={0}>
                         <Select
                           label={pickText(
@@ -739,7 +871,7 @@ export function renderStagesTab(params: {
                           onChange={(value) => handleModelSelect(stageId, index, value)}
                         />
                       </Box>
-                      <Box width={84} shrink={false}>
+                      <Box width={effortColWidth} shrink={false}>
                         <Select
                           label={pickText(
                             locale,
@@ -753,33 +885,37 @@ export function renderStagesTab(params: {
                           onChange={(value) => handleEffortChange(stageId, index, value)}
                         />
                       </Box>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        tooltip={pickText(
-                          locale,
-                          `Move "${stageTitle}" #${index + 1} up`,
-                          `上移「${stageTitle}」#${index + 1}`
-                        )}
-                        disabled={saving || index === 0}
-                        onPress={() => handleMoveModelUp(stageId, index)}
-                      >
-                        ↑
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        tone="danger"
-                        tooltip={pickText(
-                          locale,
-                          `Remove "${stageTitle}" #${index + 1}`,
-                          `移除「${stageTitle}」#${index + 1}`
-                        )}
-                        disabled={saving}
-                        onPress={() => handleRemoveModel(stageId, index)}
-                      >
-                        ×
-                      </Button>
+                      <Box width={MODEL_ACTION_COL_WIDTH} shrink={false} align="center">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          tooltip={pickText(
+                            locale,
+                            `Move "${stageTitle}" #${index + 1} up`,
+                            `上移「${stageTitle}」#${index + 1}`
+                          )}
+                          disabled={saving || index === 0}
+                          onPress={() => handleMoveModelUp(stageId, index)}
+                        >
+                          ↑
+                        </Button>
+                      </Box>
+                      <Box width={MODEL_ACTION_COL_WIDTH} shrink={false} align="center">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          tone="danger"
+                          tooltip={pickText(
+                            locale,
+                            `Remove "${stageTitle}" #${index + 1}`,
+                            `移除「${stageTitle}」#${index + 1}`
+                          )}
+                          disabled={saving}
+                          onPress={() => handleRemoveModel(stageId, index)}
+                        >
+                          ×
+                        </Button>
+                      </Box>
                     </Row>
 
                     {showFullCustomModelId ? (
@@ -801,8 +937,8 @@ export function renderStagesTab(params: {
                               labelHidden={true}
                               placeholder={pickText(
                                 locale,
-                                'e.g. codex/gpt-5 or hermes/provider/model',
-                                '例如: codex/gpt-5 或 hermes/provider/model'
+                                'e.g. codex/gpt-5, opencode/provider/model, hermes/provider/model',
+                                '例如: codex/gpt-5、opencode/provider/model、hermes/provider/model'
                               )}
                               value={customDraftValue}
                               invalid={customRowError !== null}
@@ -813,23 +949,27 @@ export function renderStagesTab(params: {
                               onSubmit={() => handleConfirmCustomModel(stageId, index)}
                             />
                           </Box>
-                          <Button
-                            size="xs"
-                            variant="solid"
-                            tone="accent"
-                            disabled={saving || customRowError !== null}
-                            onPress={() => handleConfirmCustomModel(stageId, index)}
-                          >
-                            {pickText(locale, 'Confirm', '确认')}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={saving}
-                            onPress={() => handleCancelCustomModel(stageId, index)}
-                          >
-                            {pickText(locale, 'Cancel', '取消')}
-                          </Button>
+                          <Box shrink={false}>
+                            <Button
+                              size="xs"
+                              variant="solid"
+                              tone="accent"
+                              disabled={saving || customRowError !== null}
+                              onPress={() => handleConfirmCustomModel(stageId, index)}
+                            >
+                              {pickText(locale, 'Confirm', '确认')}
+                            </Button>
+                          </Box>
+                          <Box shrink={false}>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={saving}
+                              onPress={() => handleCancelCustomModel(stageId, index)}
+                            >
+                              {pickText(locale, 'Cancel', '取消')}
+                            </Button>
+                          </Box>
                         </Row>
                         {customRowError ? (
                           <Text tone="danger" size="xs">
@@ -855,8 +995,8 @@ export function renderStagesTab(params: {
                         labelHidden={true}
                         placeholder={pickText(
                           locale,
-                          'e.g. codex/gpt-5, claude/claude-sonnet, hermes/provider/model',
-                          '例如: codex/gpt-5、claude/claude-sonnet、hermes/provider/model'
+                          'e.g. codex/gpt-5, opencode/provider/model, hermes/provider/model',
+                          '例如: codex/gpt-5、opencode/provider/model、hermes/provider/model'
                         )}
                         value={customAddValue}
                         invalid={customAddError !== null}
@@ -865,23 +1005,27 @@ export function renderStagesTab(params: {
                         onSubmit={() => handleConfirmCustomAdd(stageId)}
                       />
                     </Box>
-                    <Button
-                      size="xs"
-                      variant="solid"
-                      tone="accent"
-                      disabled={saving || !customAddValue || customAddError !== null}
-                      onPress={() => handleConfirmCustomAdd(stageId)}
-                    >
-                      {pickText(locale, 'Confirm', '确认')}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={saving}
-                      onPress={() => handleCancelCustomAdd(stageId)}
-                    >
-                      {pickText(locale, 'Cancel', '取消')}
-                    </Button>
+                    <Box shrink={false}>
+                      <Button
+                        size="xs"
+                        variant="solid"
+                        tone="accent"
+                        disabled={saving || !customAddValue || customAddError !== null}
+                        onPress={() => handleConfirmCustomAdd(stageId)}
+                      >
+                        {pickText(locale, 'Confirm', '确认')}
+                      </Button>
+                    </Box>
+                    <Box shrink={false}>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={saving}
+                        onPress={() => handleCancelCustomAdd(stageId)}
+                      >
+                        {pickText(locale, 'Cancel', '取消')}
+                      </Button>
+                    </Box>
                   </Row>
                   {customAddError ? (
                     <Text tone="danger" size="xs">
@@ -961,11 +1105,7 @@ export function renderStagesTab(params: {
         <Stack gap="sm">
           <Stack gap="xs">
             <Switch
-              label={pickText(
-                locale,
-                'Sync global rule blocks (Antigravity / Codex / Hermes)',
-                '同步全局规则（Antigravity / Codex / Hermes）'
-              )}
+              label={formatSyncGlobalRulesSwitchLabel(diagnostics.syncTargets, locale)}
               checked={draft.syncGlobalRules}
               disabled={saving}
               onChange={handleSyncToggle}
@@ -991,13 +1131,17 @@ export function renderStagesTab(params: {
               return (
                 <Stack key={`note-${stageId}`} gap="xs">
                   {idx > 0 ? <Separator /> : null}
-                  <Row justify="between" align="center" gap="xs" wrap={true}>
-                    <Text size="xs" weight="semibold">
-                      {stageTitle}
-                    </Text>
-                    <Text muted={true} size="xs">
-                      {formatStageFamilySummary(stage.models, locale)}
-                    </Text>
+                  <Row justify="between" align="center" gap="xs">
+                    <Box grow={true} minWidth={0}>
+                      <Text size="xs" weight="semibold">
+                        {stageTitle}
+                      </Text>
+                    </Box>
+                    <Box shrink={false} align="end">
+                      <Text muted={true} size="xs">
+                        {formatStageFamilySummary(stage.models, locale)}
+                      </Text>
+                    </Box>
                   </Row>
                   <Text size="xs">
                     {autoNote || pickText(locale, 'Unassigned', '未分配')}
@@ -1012,7 +1156,13 @@ export function renderStagesTab(params: {
 
           <Separator />
 
-          {renderRemoveManagedBlocksControls(snapshot, locale, confirmRemoveBlocks, saving)}
+          {renderRemoveManagedBlocksControls(
+            snapshot,
+            locale,
+            confirmRemoveBlocks,
+            saving,
+            diagnostics.syncTargets
+          )}
         </Stack>
       </Collapsible>
     </Stack>

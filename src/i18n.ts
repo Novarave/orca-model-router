@@ -175,21 +175,36 @@ export const STAGE_STRATEGY_COPY_I18N: Record<
           'Use #1 for routine scoping and first-pass vision extraction; automatically pick the highest-tier model for L3 architecture decisions.',
         defaultNote:
           'Use #1 for scoping and vision extraction; promote to highest-tier model for L3 architecture and blind-review in Stage 3.'
+      },
+      risk_tiered: {
+        label: 'Risk-Tiered (Cross-Check on High Risk)',
+        description:
+          'Use #1 for routine scoping and first-pass vision extraction; cross-check L3 architecture decisions with #2 before sending to Stage 3 blind review.',
+        defaultNote:
+          'Cross-check high-risk architecture plans between #1 and #2 before Stage 3 blind review.'
+      },
+      parallel_split: {
+        label: 'Parallel Collaboration + Ordered Fallback',
+        description:
+          'Fan out independent scoping or architecture subtasks across pool models in parallel; single tasks use #1 with ordered fallback.',
+        defaultNote:
+          'Collaborate across pool models on independent planning tracks; single tasks use #1 with fallback.'
       }
     },
     build: {
       parallel_split: {
         label: 'Parallel Split + Single Fallback',
         description:
-          'Split multi-module tasks across isolated worktrees; use #1 with ordered fallback for single tasks (never edit the same file concurrently).',
+          'Split splittable modules across >=2 parallel sub-agents in isolated worktrees (preserving >=2 concurrency on failover; never edit the same file concurrently).',
         defaultNote:
-          'Split independent modules across separate worktrees; single tasks use #1 with immediate failover on rate limit.'
+          'Split independent modules across >=2 parallel worktrees (preserve >=2 concurrency on failover); single tasks use #1 with instant failover.'
       },
       primary_fallback: {
         label: 'Primary + Ordered Fallback',
         description:
-          'Run sequentially on #1 by default; fail over down the pool only when rate-limited or errored.',
-        defaultNote: 'Focus implementation on #1 primary; fail over to backup models on quota or error.'
+          'Use #1 primary with ordered failover; still fan out >=2 parallel sub-agents on splittable non-overlapping modules (including after failover).',
+        defaultNote:
+          'Run on #1 primary with instant failover; fan out >=2 parallel sub-agents when modules split cleanly without file overlap.'
       }
     },
     review: {
@@ -240,19 +255,34 @@ export const STAGE_STRATEGY_COPY_I18N: Record<
           '日常需求澄清与原型识图走 #1；L3 重大架构定案按模型能力分档自动启用池内最高阶模型。',
         defaultNote:
           '日常需求澄清与识图拆解走 #1，L3 核心架构定案启用池内高阶模型并送 ③ 跨家族盲审'
+      },
+      risk_tiered: {
+        label: '按风险分级（高风险交叉定案）',
+        description:
+          '日常需求澄清走 #1；L3 重大架构方案与 #2 交叉把关后再送 ③ 跨家族盲审。',
+        defaultNote: '日常需求定界走 #1，高风险架构与 #2 交叉定案并送 ③ 跨家族盲审'
+      },
+      parallel_split: {
+        label: '多路并行协作 + 按序兜底',
+        description:
+          '独立的需求拆解与方案调研可并行分配给池内模型协作；单任务仅用 #1 并按序兜底。',
+        defaultNote: '多子域方案调研并行协作，单任务优先 #1 并按序兜底'
       }
     },
     build: {
       parallel_split: {
         label: '多任务并行分流 + 单任务兜底',
         description:
-          '多模块并行时横向分摊给池内多个模型同时开工；单任务仅用 #1，限流再顺延（绝不重复写同文件）。',
-        defaultNote: '多模块按独立 worktree 横向并行分流开发；单任务优先 #1，限流自动顺延兜底'
+          '凡可无冲突拆分任务最低并发 2 路子 Agent（独立 worktree 互不重叠文件边界，兜底同样遵循）；单任务仅用 #1，限流再顺延。',
+        defaultNote:
+          '可无冲突拆分任务最低并发 2 路独立 worktree 并行开发（兜底同样遵循）；单任务优先 #1 限流秒切'
       },
       primary_fallback: {
         label: '主用 + 按序兜底',
-        description: '单模型顺序主备执行：默认只派 #1 开发，遇限流或失败按顺位切换备选模型。',
-        defaultNote: '开发与修复默认集中使用 #1 主力，仅在限流或报错时顺延切换后续模型'
+        description:
+          '按「主用+兜底」顺位执行；凡可无冲突拆分任务同样遵循最低并发 2 路子 Agent（兜底同样遵循），仅极小单文件或强串行允许单路。',
+        defaultNote:
+          '开发与修复按 #1 主力与兜底顺位执行，可无冲突拆分任务最低并发 2 路子 Agent（兜底同样遵循）'
       }
     },
     review: {
