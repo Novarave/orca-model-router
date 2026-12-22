@@ -108,13 +108,14 @@ export function getKnownModelOptions(snapshot: RouterSnapshot | null): readonly 
   return BUILTIN_MODEL_OPTIONS
 }
 
-function getModelSortGroup(value: string): number {
+export function getModelSortGroup(value: string): number {
   const lower = value.toLowerCase()
   if (lower.startsWith('antigravity/')) return 0
   if (lower.startsWith('codex/')) return 1
   if (lower.startsWith('claude/')) return 2
-  if (lower.startsWith('hermes/')) return 3
-  return 4
+  if (lower.startsWith('opencode/') || lower.startsWith('opencode2/')) return 3
+  if (lower.startsWith('hermes/')) return 4
+  return 5
 }
 
 export function buildSortedModelCatalog(snapshot: RouterSnapshot): {

@@ -2,6 +2,7 @@
 // Never defines custom JSX tags; strictly imports only 'orca', '../types', '../live/types', '../live/classifier' (zero-IO), and sibling panel modules.
 import {
   Badge,
+  Box,
   Button,
   Callout,
   Card,
@@ -60,6 +61,16 @@ const STAGE_PILL_LABEL: Record<UiLocale, Record<StageId, string>> = {
   }
 }
 
+const MAX_CHAT_TAB_TITLE_CHARS = 26
+
+function getLiveStatusBadgeColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 80 : 108
+}
+
+function getLiveStageBadgeColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 92 : 132
+}
+
 function isValidTimestamp(ts: number | null | undefined): ts is number {
   return typeof ts === 'number' && Number.isFinite(ts) && ts > 0
 }
@@ -93,13 +104,18 @@ function truncatePlainText(text: string, maxChars: number): string {
   return `${cleaned.slice(0, maxChars).trimEnd()}…`
 }
 
-function truncateTabTitle(text: string, maxChars = 12): string {
+function cleanChatTitle(text: string): string {
   const cleaned = stripMarkdownForSnippet(text).trim()
   if (!cleaned) return ''
   const withoutVerdict = cleaned
     .replace(/^(?:APPROVED|PASS|NEEDS[_ -]?FIX|BLOCK|ESCALATION)\s*[｜|:：，,\-—]\s*/i, '')
     .trim()
-  const candidate = withoutVerdict || cleaned
+  return withoutVerdict || cleaned
+}
+
+function truncateTabTitle(text: string, maxChars = MAX_CHAT_TAB_TITLE_CHARS): string {
+  const candidate = cleanChatTitle(text)
+  if (!candidate) return ''
   if (candidate.length <= maxChars) {
     return candidate
   }
@@ -111,10 +127,20 @@ function formatWorkspacePlainStatus(
   locale: UiLocale
 ): { text: string; tone: Tone } {
   if (ws.stalledCount > 0) {
-    return { text: pickText(locale, 'May Be Stalled', '可能卡住了'), tone: 'danger' }
+    const hasDangerStall =
+      ws.agents.some((a) => a.stallLevel === 'danger') ||
+      ws.agents.every((a) => a.stallLevel === 'none')
+    return {
+      text: pickText(locale, 'May Be Stalled', '可能卡住了'),
+      tone: hasDangerStall ? 'danger' : 'warning'
+    }
   }
   if (ws.waitingCount > 0) {
-    return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'warning' }
+    const hasBlocked = ws.agents.some((a) => a.state === 'blocked')
+    return {
+      text: pickText(locale, 'Waiting on You', '等你确认'),
+      tone: hasBlocked ? 'danger' : 'warning'
+    }
   }
   if (ws.activeAgentCount > 0) {
     return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
@@ -138,17 +164,21 @@ function formatAgentPlainStatus(
   agent: LiveAgentSession,
   locale: UiLocale
 ): { text: string; tone: Tone } {
-  if (agent.stallLevel !== 'none') {
+  if (agent.stallLevel === 'danger') {
     return { text: pickText(locale, 'May Be Stalled', '可能卡住了'), tone: 'danger' }
+  }
+  if (agent.stallLevel === 'warning') {
+    return { text: pickText(locale, 'May Be Stalled', '可能卡住了'), tone: 'warning' }
   }
   switch (agent.state) {
     case 'working':
       return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
-    case 'waiting':
     case 'blocked':
+      return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'danger' }
+    case 'waiting':
       return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'warning' }
     case 'done':
-      return { text: pickText(locale, 'Done', '已结束'), tone: 'success' }
+      return { text: pickText(locale, 'Done', '已结束'), tone: 'neutral' }
   }
 }
 
@@ -211,33 +241,37 @@ function resolveSelectedAgent(
   return pickMostRecentActiveAgent(visibleAgents)
 }
 
-function formatChatTabLabel(
+function formatChatTabInfo(
   agent: LiveAgentSession,
   index: number,
   workspace: LiveWorkspaceView,
   locale: UiLocale
-): string {
+): { label: string; fullTitle: string } {
   const wsNameLower = workspace.displayName.trim().toLowerCase()
-  let title = ''
-  const conv = redactSensitiveText(agent.conversationName, 48) ?? ''
+  let fullTitle = ''
+  // Privacy hardening: always redact emails/secrets and NEVER fall back to raw promptSnippet.
+  const conv = redactSensitiveText(agent.conversationName, 64) ?? ''
   if (conv && conv.toLowerCase() !== wsNameLower) {
-    title = truncateTabTitle(conv, 12)
+    fullTitle = cleanChatTitle(conv)
   }
-  if (!title && agent.linkedDispatchId) {
+  if (!fullTitle && agent.linkedDispatchId) {
     const linked = workspace.dispatches.find((d) => d.dispatchId === agent.linkedDispatchId)
-    const safeSubject = redactSensitiveText(linked?.subjectSnippet, 48)
+    const safeSubject = redactSensitiveText(linked?.subjectSnippet, 64)
     if (safeSubject) {
-      title = truncateTabTitle(safeSubject, 12)
+      fullTitle = cleanChatTitle(safeSubject)
     }
   }
-  if (!title) {
-    title = agent.isChild
+  if (!fullTitle) {
+    fullTitle = agent.isChild
       ? pickText(locale, 'Sub-chat', '子会话')
       : index === 0
         ? pickText(locale, 'Main chat', '主聊天')
         : pickText(locale, `Chat #${index + 1}`, `聊天 #${index + 1}`)
   }
-  return title
+  return {
+    label: truncateTabTitle(fullTitle, MAX_CHAT_TAB_TITLE_CHARS),
+    fullTitle
+  }
 }
 
 function renderProjectSummaryCard(
@@ -247,17 +281,22 @@ function renderProjectSummaryCard(
 ): OrcaNode {
   const statusBadge = formatWorkspacePlainStatus(workspace, locale)
   const runningChatCount = visibleAgents.filter((a) => a.state === 'working').length
+  const statusColWidth = getLiveStatusBadgeColWidth(locale)
   return (
     <Card title={workspace.displayName} description={formatWorkspaceSubtitle(workspace, locale)}>
-      <Row justify="between" align="center" gap="xs" wrap={true}>
-        <Text size="xs" muted={true}>
-          {pickText(
-            locale,
-            `${runningChatCount} active chat(s)`,
-            `${runningChatCount} 个聊天在运行`
-          )}
-        </Text>
-        <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+      <Row justify="between" align="center" gap="xs">
+        <Box grow={true} minWidth={0}>
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              `${runningChatCount} active chat(s)`,
+              `${runningChatCount} 个聊天在运行`
+            )}
+          </Text>
+        </Box>
+        <Box width={statusColWidth} shrink={false} align="end">
+          <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+        </Box>
       </Row>
     </Card>
   )
@@ -307,6 +346,7 @@ function renderCurrentChatCard(
   const cleanedLastMessage = redactedLastMessage
     ? stripMarkdownForSnippet(redactedLastMessage)
     : ''
+  const statusColWidth = getLiveStatusBadgeColWidth(locale)
 
   return (
     <Card
@@ -321,15 +361,17 @@ function renderCurrentChatCard(
           <Row gap="xs" wrap={true} align="center">
             {visibleAgents.map((agent, idx) => {
               const isSelected = agent.paneKey === selected.paneKey
+              const tabInfo = formatChatTabInfo(agent, idx, workspace, locale)
               return (
                 <Button
                   key={agent.paneKey}
                   size="xs"
                   variant={isSelected ? 'solid' : 'outline'}
                   tone={isSelected ? 'accent' : 'neutral'}
+                  tooltip={tabInfo.fullTitle}
                   onPress={() => handleLiveSelectPane(agent.paneKey)}
                 >
-                  {formatChatTabLabel(agent, idx, workspace, locale)}
+                  {tabInfo.label}
                 </Button>
               )
             })}
@@ -357,7 +399,11 @@ function renderCurrentChatCard(
         ) : null}
 
         {selected.stallLevel !== 'none' ? (
-          <Text size="xs" weight="medium">
+          <Text
+            size="xs"
+            weight="medium"
+            tone={selected.stallLevel === 'danger' ? 'danger' : 'warning'}
+          >
             {pickText(
               locale,
               `No progress for ${formatDuration(selected.idleMs, locale)} — may be stalled`,
@@ -374,11 +420,13 @@ function renderCurrentChatCard(
           )}
         </Text>
 
-        <Row gap="xs" align="center" wrap={true}>
-          <Text size="xs">
-            {pickText(locale, `Status: ${agentStatus.text}`, `状态：${agentStatus.text}`)}
-          </Text>
-          <Badge tone={agentStatus.tone}>{agentStatus.text}</Badge>
+        <Row justify="between" align="center" gap="xs">
+          <Box grow={true} minWidth={0}>
+            <Text size="xs">{pickText(locale, 'Status', '状态')}</Text>
+          </Box>
+          <Box width={statusColWidth} shrink={false} align="end">
+            <Badge tone={agentStatus.tone}>{agentStatus.text}</Badge>
+          </Box>
         </Row>
 
         <Text size="xs">
@@ -527,6 +575,7 @@ function renderModelCard(
     !selected && liveChildDispatches.length === 0
       ? workspace.dispatches[0]?.model?.trim() || null
       : null
+  const stageColWidth = getLiveStageBadgeColWidth(locale)
 
   return (
     <Card title={pickText(locale, 'Active Model', '正在用哪个模型')}>
@@ -580,7 +629,7 @@ function renderModelCard(
                 `子任务正在调用（${liveChildDispatches.length}）`
               )}
             </Text>
-            {liveChildDispatches.slice(0, 8).map((item) => {
+            {liveChildDispatches.slice(0, 8).map((item, idx) => {
               const childLabel = formatChildTaskLabel(item, allWorkspaces, locale)
               const rawChildModel =
                 item.stageAssessment.matchedModel?.trim() || item.model?.trim() || null
@@ -594,16 +643,23 @@ function renderModelCard(
                 ? STAGE_PILL_LABEL[locale][item.stageAssessment.stage]
                 : pickText(locale, 'Running', '进行中')
               return (
-                <Stack key={`child-model-${item.dispatchId}`} gap="none">
-                  <Row justify="between" align="center" gap="xs" wrap={true}>
-                    <Text size="xs" weight="medium">
-                      {childLabel}
+                <Stack key={`child-model-${item.dispatchId}`} gap="xs">
+                  {idx > 0 ? <Separator /> : null}
+                  <Stack gap="none">
+                    <Row justify="between" align="center" gap="xs">
+                      <Box grow={true} minWidth={0}>
+                        <Text size="xs" weight="semibold">
+                          {childLabel}
+                        </Text>
+                      </Box>
+                      <Box width={stageColWidth} shrink={false} align="end">
+                        <Badge tone="accent">{stageLabel}</Badge>
+                      </Box>
+                    </Row>
+                    <Text size="xs" muted={true}>
+                      {childModelText}
                     </Text>
-                    <Badge tone="accent">{stageLabel}</Badge>
-                  </Row>
-                  <Text size="xs" muted={true}>
-                    {childModelText}
-                  </Text>
+                  </Stack>
                 </Stack>
               )
             })}
@@ -627,6 +683,7 @@ function renderDispatchesCard(
   dispatches: readonly LiveDispatchRecord[],
   locale: UiLocale
 ): OrcaNode {
+  const statusColWidth = getLiveStatusBadgeColWidth(locale)
   return (
     <Card
       title={pickText(
@@ -659,17 +716,23 @@ function renderDispatchesCard(
               : pickText(locale, 'Model: Not recorded', '用的模型：模型未记录')
 
             return (
-              <Stack key={item.dispatchId} gap="none">
+              <Stack key={item.dispatchId} gap="xs">
                 {idx > 0 ? <Separator /> : null}
-                <Row justify="between" align="center" gap="xs" wrap={true}>
-                  <Text size="xs" weight="semibold">
-                    {titleText}
+                <Stack gap="none">
+                  <Row justify="between" align="center" gap="xs">
+                    <Box grow={true} minWidth={0}>
+                      <Text size="xs" weight="semibold">
+                        {titleText}
+                      </Text>
+                    </Box>
+                    <Box width={statusColWidth} shrink={false} align="end">
+                      <Badge tone={statusTone}>{statusText}</Badge>
+                    </Box>
+                  </Row>
+                  <Text size="xs" muted={true}>
+                    {modelText}
                   </Text>
-                  <Badge tone={statusTone}>{statusText}</Badge>
-                </Row>
-                <Text size="xs" muted={true}>
-                  {modelText}
-                </Text>
+                </Stack>
               </Stack>
             )
           })}
@@ -686,6 +749,7 @@ function renderHermesProcessesCard(
   if (processes.length === 0) {
     return null
   }
+  const stageColWidth = getLiveStageBadgeColWidth(locale)
   return (
     <Card
       title={pickText(
@@ -703,32 +767,38 @@ function renderHermesProcessesCard(
             .filter(Boolean)
             .join(' · ')
           return (
-            <Stack key={`hermes-proc-${proc.pid}`} gap="none">
+            <Stack key={`hermes-proc-${proc.pid}`} gap="xs">
               {index > 0 ? <Separator /> : null}
-              <Row justify="between" align="center" gap="xs" wrap={true}>
-                <Text size="xs" weight="semibold">
-                  {pickText(
-                    locale,
-                    `PID ${proc.pid} · Elapsed ${proc.elapsed}`,
-                    `进程 ${proc.pid} · 已运行 ${proc.elapsed}`
-                  )}
-                </Text>
-                <Badge tone="accent">
-                  {proc.stageAssessment.stage
-                    ? STAGE_PILL_LABEL[locale][proc.stageAssessment.stage]
-                    : pickText(locale, 'Working', '正在工作')}
-                </Badge>
-              </Row>
-              <Text size="xs">{modelLine}</Text>
-              {proc.queryFileName ? (
-                <Text size="xs" muted={true}>
-                  {pickText(
-                    locale,
-                    `Spec file: ${proc.queryFileName}`,
-                    `任务文件：${proc.queryFileName}`
-                  )}
-                </Text>
-              ) : null}
+              <Stack gap="none">
+                <Row justify="between" align="center" gap="xs">
+                  <Box grow={true} minWidth={0}>
+                    <Text size="xs" weight="semibold">
+                      {pickText(
+                        locale,
+                        `PID ${proc.pid} · Elapsed ${proc.elapsed}`,
+                        `进程 ${proc.pid} · 已运行 ${proc.elapsed}`
+                      )}
+                    </Text>
+                  </Box>
+                  <Box width={stageColWidth} shrink={false} align="end">
+                    <Badge tone="accent">
+                      {proc.stageAssessment.stage
+                        ? STAGE_PILL_LABEL[locale][proc.stageAssessment.stage]
+                        : pickText(locale, 'Working', '正在工作')}
+                    </Badge>
+                  </Box>
+                </Row>
+                <Text size="xs">{modelLine}</Text>
+                {proc.queryFileName ? (
+                  <Text size="xs" muted={true}>
+                    {pickText(
+                      locale,
+                      `Spec file: ${proc.queryFileName}`,
+                      `任务文件：${proc.queryFileName}`
+                    )}
+                  </Text>
+                ) : null}
+              </Stack>
             </Stack>
           )
         })}
@@ -751,6 +821,7 @@ function renderAllActiveWorkspacesCard(
       w.dispatches.length > 0
   )
   const list = activeOrRecent.length > 0 ? activeOrRecent : workspaces
+  const statusColWidth = getLiveStatusBadgeColWidth(locale)
 
   return (
     <Card
@@ -771,21 +842,27 @@ function renderAllActiveWorkspacesCard(
                 ? `${repoName} · ${ws.displayName}`
                 : ws.displayName
             const statusBadge = formatWorkspacePlainStatus(ws, locale)
+            const fullButtonLabel = ws.isFocused
+              ? pickText(locale, `${baseLabel} (Current)`, `${baseLabel}（当前）`)
+              : baseLabel
 
             return (
-              <Row key={ws.worktreeId} justify="between" align="center" gap="xs" wrap={true}>
-                <Button
-                  size="xs"
-                  variant={isSelected ? 'solid' : 'outline'}
-                  tone={isSelected ? 'accent' : 'neutral'}
-                  icon="folder"
-                  onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
-                >
-                  {ws.isFocused
-                    ? pickText(locale, `${baseLabel} (Current)`, `${baseLabel}（当前）`)
-                    : baseLabel}
-                </Button>
-                <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+              <Row key={ws.worktreeId} justify="between" align="center" gap="xs">
+                <Box grow={true} minWidth={0} align="start">
+                  <Button
+                    size="xs"
+                    variant={isSelected ? 'solid' : 'outline'}
+                    tone={isSelected ? 'accent' : 'neutral'}
+                    icon="folder"
+                    tooltip={fullButtonLabel}
+                    onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
+                  >
+                    {fullButtonLabel}
+                  </Button>
+                </Box>
+                <Box width={statusColWidth} shrink={false} align="end">
+                  <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+                </Box>
               </Row>
             )
           })}
@@ -847,7 +924,7 @@ export function renderLiveTab(params: {
 
         <Row gap="xs" align="center">
           {snapshot ? (
-            <Row gap="xs" align="center">
+            <Row gap={locale === 'zh' ? 'none' : 'xs'} align="center">
               <RelativeTime at={snapshot.generatedAt} format="short" muted={true} />
               <Text size="xs" muted={true}>
                 {pickText(locale, 'checked', '检测')}

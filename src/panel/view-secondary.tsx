@@ -64,6 +64,40 @@ import {
 } from './state'
 import { renderFeedbackCallouts, renderRemoveManagedBlocksControls } from './view-stages'
 
+const SIMULATOR_LABEL_COL_WIDTH = 64
+
+function getQuotaPlanColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 56 : 60
+}
+
+function getQuotaStatusColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 76 : 92
+}
+
+function getQuotaPercentColWidth(locale: UiLocale): number {
+  return locale === 'zh' ? 140 : 156
+}
+
+function extractConfiguredOpenCodeProviders(
+  diagnostics: RouterSnapshot['diagnostics']
+): string[] {
+  const raw = (diagnostics as { openCodeProviders?: unknown }).openCodeProviders
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const cleaned = item.trim()
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(cleaned)
+    }
+  }
+  return out
+}
+
 function getRiskOptions(locale: UiLocale): { value: RiskLevel; label: string }[] {
   return [
     { value: 'L0', label: pickText(locale, 'L0 Q&A / Script', 'L0 问答脚本') },
@@ -154,19 +188,24 @@ function renderQuotaWindowRow(
 ): OrcaNode {
   const windowLabel = formatQuotaWindowLabel(kind, win.windowMinutes, locale)
   const resetText = formatQuotaResetText(win.resetsAt, win.resetDescription, nowMs, locale)
+  const percentColWidth = getQuotaPercentColWidth(locale)
   return (
     <Stack key={key} gap="none">
-      <Row justify="between" align="center" gap="xs" wrap={true}>
-        <Text size="xs" muted={true}>
-          {windowLabel}
-        </Text>
-        <Badge tone={quotaRemainingTone(win.remainingPercent)}>
-          {pickText(
-            locale,
-            `${formatQuotaPercent(win.remainingPercent)} left · ${formatQuotaPercent(win.usedPercent)} used`,
-            `余 ${formatQuotaPercent(win.remainingPercent)} · 已用 ${formatQuotaPercent(win.usedPercent)}`
-          )}
-        </Badge>
+      <Row justify="between" align="center" gap="xs">
+        <Box grow={true} minWidth={0}>
+          <Text size="xs" muted={true}>
+            {windowLabel}
+          </Text>
+        </Box>
+        <Box width={percentColWidth} shrink={false} align="end">
+          <Badge tone={quotaRemainingTone(win.remainingPercent)}>
+            {pickText(
+              locale,
+              `${formatQuotaPercent(win.remainingPercent)} left · ${formatQuotaPercent(win.usedPercent)} used`,
+              `余 ${formatQuotaPercent(win.remainingPercent)} · 已用 ${formatQuotaPercent(win.usedPercent)}`
+            )}
+          </Badge>
+        </Box>
       </Row>
       {resetText ? (
         <Text size="xs" muted={true}>
@@ -192,6 +231,12 @@ function renderOrcaProviderQuotaCard(
     provider.resetCreditsNextExpiresAt !== null
       ? formatRelativeCountdown(provider.resetCreditsNextExpiresAt, nowMs, locale, 'expire')
       : null
+  const planColWidth = getQuotaPlanColWidth(locale)
+  const statusColWidth = getQuotaStatusColWidth(locale)
+  const hasCircuitBreakerCondition =
+    provider.status === 'rate_limited' ||
+    windows.some(({ win }) => win.remainingPercent <= 0) ||
+    provider.buckets.some((bucket) => bucket.remainingPercent <= 0)
 
   return (
     <Box
@@ -201,14 +246,22 @@ function renderOrcaProviderQuotaCard(
       padding="xs"
       gap="xs"
     >
-      <Row justify="between" align="center" gap="xs" wrap={true}>
-        <Text size="sm" weight="semibold">
-          {provider.displayName}
-        </Text>
-        <Row gap="xs" align="center" wrap={true}>
-          {provider.planType ? <Badge tone="accent">{provider.planType}</Badge> : null}
-          <Badge tone={providerQuotaStatusTone(provider.status)}>{statusText}</Badge>
-        </Row>
+      <Row justify="between" align="center" gap="xs">
+        <Box grow={true} minWidth={0}>
+          <Text size="sm" weight="semibold">
+            {provider.displayName}
+          </Text>
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
+          {provider.planType ? (
+            <Box width={planColWidth} shrink={false} align="end">
+              <Badge tone="accent">{provider.planType}</Badge>
+            </Box>
+          ) : null}
+          <Box width={statusColWidth} shrink={false} align="end">
+            <Badge tone={providerQuotaStatusTone(provider.status)}>{statusText}</Badge>
+          </Box>
+        </Box>
       </Row>
 
       {windows.length > 0 ? (
@@ -260,15 +313,19 @@ function renderOrcaProviderQuotaCard(
             )
             return (
               <Stack key={`${provider.providerKey}-bucket-${idx}`} gap="none">
-                <Row justify="between" align="center" gap="xs" wrap={true}>
-                  <Text size="xs">{bucket.label}</Text>
-                  <Badge tone={quotaRemainingTone(bucket.remainingPercent)}>
-                    {pickText(
-                      locale,
-                      `${formatQuotaPercent(bucket.remainingPercent)} left`,
-                      `余 ${formatQuotaPercent(bucket.remainingPercent)}`
-                    )}
-                  </Badge>
+                <Row justify="between" align="center" gap="xs">
+                  <Box grow={true} minWidth={0}>
+                    <Text size="xs">{bucket.label}</Text>
+                  </Box>
+                  <Box width={statusColWidth} shrink={false} align="end">
+                    <Badge tone={quotaRemainingTone(bucket.remainingPercent)}>
+                      {pickText(
+                        locale,
+                        `${formatQuotaPercent(bucket.remainingPercent)} left`,
+                        `余 ${formatQuotaPercent(bucket.remainingPercent)}`
+                      )}
+                    </Badge>
+                  </Box>
                 </Row>
                 {bucketReset ? (
                   <Text size="xs" muted={true}>
@@ -279,6 +336,16 @@ function renderOrcaProviderQuotaCard(
             )
           })}
         </Stack>
+      ) : null}
+
+      {hasCircuitBreakerCondition ? (
+        <Text size="xs" tone="warning">
+          {pickText(
+            locale,
+            'Circuit breaker active: stage-dispatch auto-skips exhausted or rate-limited buckets and fails over.',
+            '熔断保护生效：额度耗尽或限流时 stage-dispatch 自动跳过并顺延兜底。'
+          )}
+        </Text>
       ) : null}
 
       {windows.length === 0 &&
@@ -325,9 +392,11 @@ export function renderStatusTab(params: {
   } = params
   const diagnostics = snapshot.diagnostics
   const accountQuotas = diagnostics.accountQuotas
+  const openCodeProviders = extractConfiguredOpenCodeProviders(diagnostics)
   const showQuotaCard =
     accountQuotas?.fetchState === 'unavailable' ||
-    (accountQuotas?.providers.length ?? 0) > 0
+    (accountQuotas?.providers.length ?? 0) > 0 ||
+    openCodeProviders.length > 0
   const showHermesCard =
     diagnostics.hermesDetected ||
     diagnostics.hermesAccounts.length > 0 ||
@@ -338,6 +407,30 @@ export function renderStatusTab(params: {
   const detectedItems = summarizeDetectedModels(trulyDetectedModels, locale)
   const syncSection = computeSyncSectionSummary(diagnostics, locale)
   const nowMs = diagnostics.checkedAt
+  const statusColWidth = getQuotaStatusColWidth(locale)
+  const quotaDescription =
+    openCodeProviders.length > 0
+      ? pickText(
+          locale,
+          'Read-only sanitized status from local Orca and OpenCode channels (zero emails, keys, or tokens)',
+          '读取本地 Orca 与 OpenCode 只读状态，仅展示脱敏百分比与渠道状态，绝不输出任何邮箱、密钥或令牌'
+        )
+      : pickText(
+          locale,
+          'Read-only sanitized quota percentages from local Orca accounts (zero emails, keys, or tokens)',
+          '读取本地 Orca 渠道只读额度状态，仅展示脱敏百分比，绝不输出任何邮箱、密钥或令牌'
+        )
+  const detectedModelsDescription = showHermesCard
+    ? pickText(
+        locale,
+        'Discovered automatically via Orca CLI, OpenCode CLI, and local Hermes config',
+        '自动探测自 Orca 本机已装模型、OpenCode 及本地 Hermes 配置'
+      )
+    : pickText(
+        locale,
+        'Discovered automatically via local Orca and OpenCode CLIs',
+        '自动探测自本地 Orca 与 OpenCode 已发现模型'
+      )
 
   return (
     <Stack gap="sm">
@@ -369,20 +462,20 @@ export function renderStatusTab(params: {
       {showQuotaCard ? (
         <Card
           title={pickText(locale, 'Provider Quotas Overview', '全渠道额度总览')}
-          description={pickText(
-            locale,
-            'Read-only sanitized quota percentages from local Orca accounts (zero emails, keys, or tokens)',
-            '读取本地 Orca 渠道只读额度状态，仅展示脱敏百分比，绝不输出任何邮箱、密钥或令牌'
-          )}
+          description={quotaDescription}
         >
           <Stack gap="xs">
             {accountQuotas?.fetchState === 'unavailable' ? (
-              <Box border={true} radius="md" padding="xs" gap="none">
-                <Row justify="between" align="center" gap="xs" wrap={true}>
-                  <Text size="sm" weight="medium">
-                    {pickText(locale, 'Orca Provider Quotas', 'Orca 渠道额度')}
-                  </Text>
-                  <Badge tone="neutral">{pickText(locale, 'Unavailable', '未获取到')}</Badge>
+              <Box border={true} radius="md" padding="xs" gap="xs">
+                <Row justify="between" align="center" gap="xs">
+                  <Box grow={true} minWidth={0}>
+                    <Text size="sm" weight="semibold">
+                      {pickText(locale, 'Orca Provider Quotas', 'Orca 渠道额度')}
+                    </Text>
+                  </Box>
+                  <Box width={statusColWidth} shrink={false} align="end">
+                    <Badge tone="neutral">{pickText(locale, 'Unavailable', '未获取到')}</Badge>
+                  </Box>
                 </Row>
                 <Text size="xs" muted={true}>
                   {pickText(
@@ -400,6 +493,34 @@ export function renderStatusTab(params: {
               </Stack>
             ) : null}
 
+            {openCodeProviders.map((provider) => (
+              <Box
+                key={`opencode-provider-${provider}`}
+                border={true}
+                radius="md"
+                padding="xs"
+                gap="xs"
+              >
+                <Row justify="between" align="center" gap="xs">
+                  <Box grow={true} minWidth={0}>
+                    <Text size="sm" weight="semibold">
+                      {provider}
+                    </Text>
+                  </Box>
+                  <Box width={statusColWidth} shrink={false} align="end">
+                    <Badge tone="success">{pickText(locale, 'Configured', '已配置')}</Badge>
+                  </Box>
+                </Row>
+                <Text size="xs" muted={true}>
+                  {pickText(
+                    locale,
+                    `OpenCode channel (${provider}): configured · no quota API`,
+                    `OpenCode 通道（${provider}）：已配置 · 无额度查询接口`
+                  )}
+                </Text>
+              </Box>
+            ))}
+
             {accountQuotas && accountQuotas.hiddenUnconfiguredCount > 0 ? (
               <Text size="xs" muted={true}>
                 {pickText(
@@ -415,24 +536,24 @@ export function renderStatusTab(params: {
 
       <Card
         title={pickText(locale, 'Detected Local Models', '本机已发现模型')}
-        description={pickText(
-          locale,
-          'Discovered automatically via Orca CLI and optional local Hermes config',
-          '自动探测自 Orca 本机已装 Agent 模型及可选的本地 Hermes 配置'
-        )}
+        description={detectedModelsDescription}
       >
         <Stack gap="xs">
-          <Row justify="between" align="center" gap="xs" wrap={true}>
-            <Text size="xs" weight="medium">
-              {pickText(locale, 'Total Available', '可用模型总数')}
-            </Text>
-            <Badge tone={trulyDetectedModels.length > 0 ? 'success' : 'neutral'}>
-              {pickText(
-                locale,
-                `${trulyDetectedModels.length} detected`,
-                `${trulyDetectedModels.length} 个`
-              )}
-            </Badge>
+          <Row justify="between" align="center" gap="xs">
+            <Box grow={true} minWidth={0}>
+              <Text size="xs" weight="medium">
+                {pickText(locale, 'Total Available', '可用模型总数')}
+              </Text>
+            </Box>
+            <Box width={statusColWidth} shrink={false} align="end">
+              <Badge tone={trulyDetectedModels.length > 0 ? 'success' : 'neutral'}>
+                {pickText(
+                  locale,
+                  `${trulyDetectedModels.length} detected`,
+                  `${trulyDetectedModels.length} 个`
+                )}
+              </Badge>
+            </Box>
           </Row>
           {detectedItems.length > 0 ? (
             <KeyValue
@@ -462,18 +583,22 @@ export function renderStatusTab(params: {
         >
           <Stack gap="xs">
             {diagnostics.hermesPoolSummary ? (
-              <Row justify="between" align="center" gap="xs" wrap={true}>
-                <Text size="xs" weight="medium">
-                  {pickText(locale, 'Pool Summary', '账号池概况')}
-                </Text>
-                <Badge
-                  tone={hermesPoolBadgeTone(
-                    diagnostics.hermesPoolSummary,
-                    diagnostics.hermesAccounts
-                  )}
-                >
-                  {diagnostics.hermesPoolSummary}
-                </Badge>
+              <Row justify="between" align="center" gap="xs">
+                <Box grow={true} minWidth={0}>
+                  <Text size="xs" weight="medium">
+                    {pickText(locale, 'Pool Summary', '账号池概况')}
+                  </Text>
+                </Box>
+                <Box minWidth={statusColWidth} shrink={false} align="end">
+                  <Badge
+                    tone={hermesPoolBadgeTone(
+                      diagnostics.hermesPoolSummary,
+                      diagnostics.hermesAccounts
+                    )}
+                  >
+                    {diagnostics.hermesPoolSummary}
+                  </Badge>
+                </Box>
               </Row>
             ) : null}
 
@@ -524,13 +649,17 @@ export function renderStatusTab(params: {
 
                   return (
                     <Stack key={`${accountTitle}-${index}`} gap="none">
-                      <Row justify="between" align="center" gap="xs" wrap={true}>
-                        <Text size="sm" weight="medium">
-                          {accountTitle}
-                        </Text>
-                        <Badge tone={accountBadgeTone(account.status)}>
-                          {accountStatusLabel(account.status, locale)}
-                        </Badge>
+                      <Row justify="between" align="center" gap="xs">
+                        <Box grow={true} minWidth={0}>
+                          <Text size="xs" weight="semibold">
+                            {accountTitle}
+                          </Text>
+                        </Box>
+                        <Box width={statusColWidth} shrink={false} align="end">
+                          <Badge tone={accountBadgeTone(account.status)}>
+                            {accountStatusLabel(account.status, locale)}
+                          </Badge>
+                        </Box>
                       </Row>
                       {hints.length > 0 ? (
                         <Text
@@ -555,72 +684,6 @@ export function renderStatusTab(params: {
           </Stack>
         </Card>
       ) : null}
-
-      <Collapsible
-        key={syncSection.hasIssue ? 'sync-status-alert' : 'sync-status-ok'}
-        title={syncSection.title}
-        defaultOpen={syncSection.defaultOpen}
-      >
-        <Stack gap="xs">
-          <Row gap="xs" align="center" wrap={true}>
-            <Text muted={true} size="xs">
-              {pickText(locale, 'Last checked:', '最近检测：')}
-            </Text>
-            <RelativeTime at={diagnostics.checkedAt} format="short" muted={true} />
-          </Row>
-
-          <KeyValue
-            label={pickText(locale, 'Canonical Files', '核心配置文件')}
-            items={[
-              {
-                label: pickText(locale, 'JSON Config', 'JSON 配置'),
-                value: diagnostics.routingJsonPath,
-                code: true
-              },
-              {
-                label: pickText(locale, 'Markdown Handbook', 'Markdown 手册'),
-                value: diagnostics.routingMdPath,
-                code: true
-              }
-            ]}
-          />
-
-          <Separator />
-
-          {diagnostics.syncTargets.length === 0 ? (
-            <Text muted={true} size="sm">
-              {pickText(locale, 'No sync targets recorded.', '暂无全局同步目标记录')}
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {diagnostics.syncTargets.map((target) => {
-                const targetBadge = getSyncTargetBadge(target, locale)
-                return (
-                  <Stack key={target.path} gap="none">
-                    <Row justify="between" align="center" gap="xs" wrap={true}>
-                      <Text size="sm" weight="medium">
-                        {target.label}
-                      </Text>
-                      <Badge tone={targetBadge.tone}>{targetBadge.text}</Badge>
-                    </Row>
-                    <Text muted={true} size="xs">
-                      {target.path}
-                    </Text>
-                    {target.detail ? (
-                      <Text muted={true} size="xs">
-                        {sanitizeUserMessage(
-                          target.detail,
-                          pickText(locale, 'Status unavailable', '状态详情不可用')
-                        )}
-                      </Text>
-                    ) : null}
-                  </Stack>
-                )
-              })}
-            </Stack>
-          )}
-        </Stack>
-      </Collapsible>
 
       <Stack gap="xs">
         <Row gap="xs" wrap={true}>
@@ -656,6 +719,76 @@ export function renderStatusTab(params: {
       </Stack>
 
       <Collapsible
+        key={syncSection.hasIssue ? 'sync-status-alert' : 'sync-status-ok'}
+        title={syncSection.title}
+        defaultOpen={syncSection.defaultOpen}
+      >
+        <Stack gap="xs">
+          <Row gap="xs" align="center" wrap={true}>
+            <Text muted={true} size="xs">
+              {pickText(locale, 'Last checked:', '最近检测：')}
+            </Text>
+            <RelativeTime at={diagnostics.checkedAt} format="short" muted={true} />
+          </Row>
+
+          <KeyValue
+            label={pickText(locale, 'Canonical Files', '核心配置文件')}
+            items={[
+              {
+                label: pickText(locale, 'JSON Config', 'JSON 配置'),
+                value: diagnostics.routingJsonPath,
+                code: true
+              },
+              {
+                label: pickText(locale, 'Markdown Handbook', 'Markdown 手册'),
+                value: diagnostics.routingMdPath,
+                code: true
+              }
+            ]}
+          />
+
+          <Separator />
+
+          {diagnostics.syncTargets.length === 0 ? (
+            <Text muted={true} size="xs">
+              {pickText(locale, 'No sync targets recorded.', '暂无全局同步目标记录')}
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {diagnostics.syncTargets.map((target) => {
+                const targetBadge = getSyncTargetBadge(target, locale)
+                return (
+                  <Stack key={target.path} gap="none">
+                    <Row justify="between" align="center" gap="xs">
+                      <Box grow={true} minWidth={0}>
+                        <Text size="xs" weight="semibold">
+                          {target.label}
+                        </Text>
+                      </Box>
+                      <Box width={statusColWidth} shrink={false} align="end">
+                        <Badge tone={targetBadge.tone}>{targetBadge.text}</Badge>
+                      </Box>
+                    </Row>
+                    <Text muted={true} size="xs">
+                      {target.path}
+                    </Text>
+                    {target.detail ? (
+                      <Text muted={true} size="xs">
+                        {sanitizeUserMessage(
+                          target.detail,
+                          pickText(locale, 'Status unavailable', '状态详情不可用')
+                        )}
+                      </Text>
+                    ) : null}
+                  </Stack>
+                )
+              })}
+            </Stack>
+          )}
+        </Stack>
+      </Collapsible>
+
+      <Collapsible
         title={pickText(
           locale,
           'Pre-Uninstall Cleanup: Remove Managed Blocks',
@@ -663,7 +796,13 @@ export function renderStatusTab(params: {
         )}
         defaultOpen={false}
       >
-        {renderRemoveManagedBlocksControls(snapshot, locale, confirmRemoveBlocks, saving)}
+        {renderRemoveManagedBlocksControls(
+          snapshot,
+          locale,
+          confirmRemoveBlocks,
+          saving,
+          diagnostics.syncTargets
+        )}
       </Collapsible>
     </Stack>
   )
@@ -727,8 +866,8 @@ function renderDispatchSimulatorCard(params: {
       )}
     >
       <Stack gap="xs">
-        <Row gap="xs" align="center" wrap={true}>
-          <Box grow={true} minWidth={120}>
+        <Row gap="xs" align="center">
+          <Box grow={true} minWidth={0}>
             <Select
               label={pickText(locale, 'Stage', '模拟阶段')}
               labelHidden={true}
@@ -740,7 +879,7 @@ function renderDispatchSimulatorCard(params: {
               onChange={handleSimulatorStageChange}
             />
           </Box>
-          <Box width={128} shrink={false}>
+          <Box width={locale === 'zh' ? 120 : 128} shrink={false}>
             <Select
               label={pickText(locale, 'Risk Tier', '风险等级')}
               labelHidden={true}
@@ -753,9 +892,11 @@ function renderDispatchSimulatorCard(params: {
 
         {showAuthorSelect ? (
           <Row gap="xs" align="center">
-            <Text size="xs" muted={true}>
-              {pickText(locale, 'Author', '作者模型')}
-            </Text>
+            <Box width={SIMULATOR_LABEL_COL_WIDTH} shrink={false}>
+              <Text size="xs" muted={true}>
+                {pickText(locale, 'Author', '作者模型')}
+              </Text>
+            </Box>
             <Box grow={true} minWidth={0}>
               <Select
                 label={pickText(locale, 'Author model', '作者模型')}
@@ -770,9 +911,11 @@ function renderDispatchSimulatorCard(params: {
 
         {showParallelSelect ? (
           <Row gap="xs" align="center">
-            <Text size="xs" muted={true}>
-              {pickText(locale, 'Subtasks', '并行任务数')}
-            </Text>
+            <Box width={SIMULATOR_LABEL_COL_WIDTH} shrink={false}>
+              <Text size="xs" muted={true}>
+                {pickText(locale, 'Subtasks', '并行任务数')}
+              </Text>
+            </Box>
             <Box grow={true} minWidth={0}>
               <Select
                 label={pickText(locale, 'Parallel subtasks', '并行任务数')}
@@ -902,36 +1045,132 @@ export function renderMemoryTab(params: {
 
   return (
     <Stack gap="sm">
-      <Card title={pickText(locale, '4-Stage Workflow Quick Guide', '选模型速查：4 个阶段如何配合')}>
+      <Card title={pickText(locale, '4-Stage Workflow Quick Guide', '选模型速查：这 4 个阶段如何配合')}>
         <Stack gap="xs">
-          <Text size="xs" muted={true}>
-            {pickText(
-              locale,
-              '1. Plan & Architect: Clarify scope, assign L0-L3 risk, freeze interfaces; L3 plans get a pre-code cross-family blind review in Stage 3.',
-              '① 需求与架构：聊清边界、定 L0–L3 分级并冻结接口契约；L3 核心方案编码前先送 ③ 跨家族架构盲审；截图只做一次结构化提取。'
-            )}
-          </Text>
-          <Text size="xs" muted={true}>
-            {pickText(
-              locale,
-              '2. Build & Fix: Split independent modules across isolated worktrees or run #1 with instant 0s quota failover; escalate hard bugs to Review for root-cause first.',
-              '② 开发与修复：多模块按独立 worktree 横向并行分流，单任务仅用 #1 遇限流 0 秒秒切；疑难 Bug 1 轮未解先交 ③ 定因防盲猜。'
-            )}
-          </Text>
-          <Text size="xs" muted={true}>
-            {pickText(
-              locale,
-              '3. Review & Gate: Strictly cross-family read-only diff audits; single for L1/L2, parallel dual for L3; reject only on real P0/P1 (downgrade fuzz to P2/known limitations; stop on pass, <=10-round cap, brake after 2 non-converging rounds).',
-              '③ 审核与终审：强制跨家族只读查漏洞（含 L3 编码前架构盲审），按风险单审或双审；仅真实可触发 P0/P1 打回（fuzz 降级不阻断；放行即停、按需 ≤10 轮上限、连续 2 轮无收敛硬刹车）。'
-            )}
-          </Text>
-          <Text size="xs" muted={true}>
-            {pickText(
-              locale,
-              '4. Ops & Deploy: Run deployments, long-log compression, and zero-token health scripts; report code defects back to Build without editing core code.',
-              '④ 杂活与部署：承接部署、长日志压缩与 0-Token 巡检脚本（升级与重上线走完 ②→③→④，④ 发现缺陷退回 ② 不改核心代码）。'
-            )}
-          </Text>
+          <Box background="muted" border={true} radius="md" padding="xs" gap="xs">
+            <Row gap="xs" align="center" wrap={true}>
+              <Text size="xs" weight="semibold">
+                {pickText(locale, '1. Plan', '① 需求')}
+              </Text>
+              <Text size="xs" muted={true}>
+                →
+              </Text>
+              <Text size="xs" weight="semibold" tone="accent">
+                {pickText(locale, '3. Arch Review', '③ 审方案')}
+              </Text>
+              <Text size="xs" muted={true}>
+                →
+              </Text>
+              <Text size="xs" weight="semibold">
+                {pickText(locale, '2. Build (≥2∥)', '② 开发(≥2路)')}
+              </Text>
+              <Text size="xs" muted={true}>
+                ⇄
+              </Text>
+              <Text size="xs" weight="semibold" tone="accent">
+                {pickText(locale, '3. Gate', '③ 终审')}
+              </Text>
+              <Text size="xs" muted={true}>
+                →
+              </Text>
+              <Text size="xs" weight="semibold">
+                {pickText(locale, '4. Ops', '④ 部署')}
+              </Text>
+            </Row>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                'Gate: Zero real P0/P1 · P2 & below ignored',
+                '放行门禁：仅清零 P0/P1 · P2 及以下可忽略'
+              )}
+            </Text>
+          </Box>
+
+          <Stack gap="none">
+            <Text size="xs" weight="semibold">
+              {getStageTitle('plan', locale)}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Scope L0–L3 risk and send L3 plans to Stage 3 first',
+                '• 按风险分级定界与架构拍板，方案先送 ③ 把关'
+              )}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Extract screenshots into text checklists once only',
+                '• 截图只做一次结构化提取，不重复传图'
+              )}
+            </Text>
+          </Stack>
+
+          <Separator />
+
+          <Stack gap="none">
+            <Text size="xs" weight="semibold">
+              {getStageTitle('build', locale)}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Run ≥2 parallel agents on splittable modules (even on failover)',
+                '• 可拆分任务最低并发 2 路隔离开发（兜底同样遵循）'
+              )}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Escalate hard bugs to Stage 3 for root-cause first',
+                '• 疑难故障 1 轮未解，先交 ③ 只读定因再修'
+              )}
+            </Text>
+          </Stack>
+
+          <Separator />
+
+          <Stack gap="none">
+            <Text size="xs" weight="semibold">
+              {getStageTitle('review', locale)}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Cross-family read-only audit; block only real P0/P1',
+                '• 强制跨家族只读查漏，仅真实 P0/P1 阻断放行'
+              )}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Brake after 2 stagnant rounds; hard cap ≤10 rounds',
+                '• 连续 2 轮无收敛即停，最多 10 轮硬上限'
+              )}
+            </Text>
+          </Stack>
+
+          <Separator />
+
+          <Stack gap="none">
+            <Text size="xs" weight="semibold">
+              {getStageTitle('ops', locale)}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Deploy, compress logs, and write zero-token health checks',
+                '• 定稿后承接部署上线、长日志压缩与零消耗巡检'
+              )}
+            </Text>
+            <Text size="xs" muted={true}>
+              {pickText(
+                locale,
+                '• Return code defects to Stage 2 without editing core code',
+                '• 升级重上线走完 ②→③→④，发现缺陷退回 ② 修复'
+              )}
+            </Text>
+          </Stack>
         </Stack>
       </Card>
 
@@ -955,17 +1194,17 @@ export function renderMemoryTab(params: {
         )}
       >
         <Stack gap="xs">
-          <Text size="sm">
+          <Text size="xs">
             {pickText(locale, '1. Scope & Boundary Sign-Off', '① 需求范围与优先级定界')}
           </Text>
-          <Text size="sm">
+          <Text size="xs">
             {pickText(
               locale,
               '2. Git Push / PR Merge / Production Deploy',
               '② 推送远端 / 发起合并请求 / 变更生产环境'
             )}
           </Text>
-          <Text size="sm">
+          <Text size="xs">
             {pickText(
               locale,
               '3. Real-Device / Real-Environment Final Verification',

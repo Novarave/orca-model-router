@@ -4,6 +4,29 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.0] - 2026-12-22
+
+### 4-Tab UI Alignment, Unification & Live Monitor Polish
+- **Strict Vertical Alignment & Concise 4-Tab Chrome (`src/panel.tsx`, `src/panel/view-*.tsx`)**:
+  - Shortened tab navigation labels (`Stages` / `Live` / `Status` / `Guide` · `阶段分配` / `实时` / `状态` / `规则`) so all 4 tabs fit cleanly in narrow sidebar layouts.
+  - Locked fixed column widths across all 4 tabs: Stage model rows (`#rank`, growing model select, fixed effort select, `↑` / `×` action columns, widened `132px` strategy selector), Live Monitor right-aligned status & stage badge columns, Status tab quota plan/status/percentage/bucket columns, and Guide tab Dispatch Simulator label columns.
+  - Unified color, badge, and typography semantics across all tabs (`done` chats standardized to `neutral`, `blocked` to `danger`, `warning` vs `danger` stall distinction, uniform non-rainbow stage card titles, uniform `xs` body text), removed duplicate status text from the Live Monitor current-chat card, expanded chat tab titles to 26 characters with redacted hover tooltips, and refactored the 4-Stage Quick Guide into concise scannable lines with a closed-loop workflow strip.
+- **Live Monitor Active Subtasks Under Active Model**:
+  - Enhanced the **Active Subtasks** section directly beneath **Active Model** with per-item separators, aligned stage badge columns, and concise `<model> · <effort>` lines while strictly preserving `v2.3.3` email and raw short-prompt redaction across titles, tooltips, and task summaries.
+- **Dynamic Global Sync Target Labels**:
+  - Global sync switches and pre-uninstall cleanup copy dynamically reflect active rule sync targets (`Antigravity` / `Codex` / `OpenCode` / `Hermes`) rather than hardcoding tool lists, leaving zero Hermes references when Hermes is not detected.
+
+### OpenCode Channel Support, Antigravity Quota & Circuit-Breaker Hardening
+- **OpenCode CLI Channel Integration**:
+  - Added generic OpenCode channel support (`opencode/*` / `opencode2/*`) across model catalog sorting, rule sync targets (`~/.config/opencode/AGENTS.md`), Status tab configured-channel cards (when local OpenCode providers are discovered), custom model placeholders, and `bin/stage-dispatch.py` failover execution.
+- **Antigravity Managed-Account Quota & Circuit-Breaker Visibility**:
+  - Surfaces managed Antigravity account quota buckets and shows an inline circuit-breaker notice in the Status tab whenever a provider is rate-limited or a bucket reaches `0%` remaining, aligning with real-time quota preflight and error circuit-breaking in `bin/stage-dispatch.py`.
+
+### Parallel Stage ② Build Discipline (`>=2` Sub-Agents)
+- Updated the closed-loop workflow strip, 4-Stage Quick Guide, bilingual `src/i18n.ts` strategy descriptions, and synced rule documentation to reflect the `>=2` parallel sub-agent build rule for splittable non-overlapping modules (preserving `>=2` concurrency on failover).
+
+---
+
 ## [2.3.3] - 2026-12-21
 
 ### Live Route Monitor & Hermes Session Model Lookup

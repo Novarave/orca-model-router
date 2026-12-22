@@ -1,18 +1,25 @@
 // Bilingual blank-guided sidebar panel unit tests (executed via `orca plugin test`).
 import { assert, mockHost, mount, test } from 'orca/testing'
+import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from './live/types'
 import type { RoutingSaveInput } from './protocol'
 import * as panel from './panel'
+import { getModelSortGroup } from './panel/actions-helpers'
+import { formatSyncGlobalRulesSwitchLabel } from './panel/view-stages'
 import {
+  STAGE_ORDER,
   buildDispatchMap,
   cloneStages,
   createEmptyConfig,
+  getStageTitle,
   type ConfigSource,
   type GlobalSyncState,
   type HermesAccountHealth,
   type ModelOption,
+  type OrcaAccountQuotaSnapshot,
   type RouterSnapshot,
   type RoutingConfig,
   type SnapshotTrigger,
+  type SyncTargetStatus,
   type UiLocale
 } from './types'
 
@@ -64,6 +71,9 @@ function makeSnapshot(overrides?: {
   configSha256?: string | null
   hermesDetected?: boolean
   hermesAccounts?: HermesAccountHealth[]
+  accountQuotas?: OrcaAccountQuotaSnapshot
+  syncTargets?: SyncTargetStatus[]
+  openCodeProviders?: string[]
   discoveredModels?: ModelOption[]
 }): RouterSnapshot {
   const config: RoutingConfig = overrides?.config
@@ -98,7 +108,9 @@ function makeSnapshot(overrides?: {
           ? `${overrides.hermesAccounts.filter((a) => a.status === 'ok').length}/${overrides.hermesAccounts.length} OK`
           : null,
       hermesQuotaSummary: null,
-      syncTargets: [],
+      ...(overrides?.accountQuotas ? { accountQuotas: overrides.accountQuotas } : {}),
+      ...(overrides?.openCodeProviders ? { openCodeProviders: overrides.openCodeProviders } : {}),
+      syncTargets: overrides?.syncTargets ?? [],
       discoveredModels: overrides?.discoveredModels ?? [],
       warnings: [],
       routeAlerts: [],
@@ -438,4 +450,720 @@ test('P2-1 & P2-4: fallback-only models hide Auto-Fill after Clear All, and stal
   } finally {
     await ui.unmount()
   }
+})
+
+type TreeNode = {
+  type?: string
+  props?: Record<string, unknown>
+  children?: unknown[]
+}
+
+function textOfTreeNode(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (!node || typeof node !== 'object') return ''
+  if (Array.isArray(node)) return node.map(textOfTreeNode).join('')
+  const el = node as TreeNode
+  return Array.isArray(el.children) ? el.children.map(textOfTreeNode).join('') : ''
+}
+
+function findTabSubtree(node: unknown, tabValue: string): TreeNode | null {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findTabSubtree(item, tabValue)
+      if (hit) return hit
+    }
+    return null
+  }
+  const el = node as TreeNode
+  if (el.type === 'Tab' && el.props?.value === tabValue) return el
+  return Array.isArray(el.children) ? findTabSubtree(el.children, tabValue) : null
+}
+
+function findParentBoxOf(
+  node: unknown,
+  predicate: (el: TreeNode) => boolean,
+  nearestBox: TreeNode | null = null
+): TreeNode | null {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findParentBoxOf(item, predicate, nearestBox)
+      if (hit) return hit
+    }
+    return null
+  }
+  const el = node as TreeNode
+  if (predicate(el)) return nearestBox
+  const nextBox = el.type === 'Box' ? el : nearestBox
+  return Array.isArray(el.children) ? findParentBoxOf(el.children, predicate, nextBox) : null
+}
+
+function findCardByTitle(node: unknown, title: string): TreeNode | null {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findCardByTitle(item, title)
+      if (hit) return hit
+    }
+    return null
+  }
+  const el = node as TreeNode
+  if (el.type === 'Card' && el.props?.title === title) return el
+  return Array.isArray(el.children) ? findCardByTitle(el.children, title) : null
+}
+
+function collectTextLines(node: unknown, out: string[] = []): string[] {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collectTextLines(item, out)
+    return out
+  }
+  const el = node as TreeNode
+  if (el.type === 'Text') {
+    out.push(textOfTreeNode(el))
+  }
+  if (Array.isArray(el.children)) {
+    collectTextLines(el.children, out)
+  }
+  return out
+}
+
+function makeLiveAgentFixture(overrides: Partial<LiveAgentSession> & { paneKey: string }): LiveAgentSession {
+  return {
+    orcaSessionId: `sess-${overrides.paneKey}`,
+    agentType: 'antigravity',
+    state: 'working',
+    conversationName: null,
+    promptSnippet: null,
+    toolName: 'read_file',
+    toolInputSnippet: 'src/panel.tsx',
+    lastMessageSnippet: null,
+    stateStartedAt: 1766121550000,
+    updatedAt: 1766121590000,
+    elapsedMs: 50_000,
+    idleMs: 10_000,
+    stallLevel: 'none',
+    stageAssessment: { stage: 'build', confidence: 'exact', reason: 'build' },
+    model: 'antigravity/gemini-2.5-pro',
+    modelSource: 'configured',
+    linkedDispatchId: null,
+    isChild: false,
+    childrenCount: 0,
+    ...overrides
+  }
+}
+
+function makeLiveWorkspaceFixture(
+  overrides: Partial<LiveWorkspaceView> & { worktreeId: string; repo: string; displayName: string }
+): LiveWorkspaceView {
+  return {
+    path: `/tmp/${overrides.displayName}`,
+    branch: 'main',
+    status: 'working',
+    isFocused: false,
+    workspaceKind: 'worktree',
+    agents: [],
+    dispatches: [],
+    activeStageAssessment: { stage: 'build', confidence: 'exact', reason: 'build' },
+    activeAgentCount: 0,
+    stalledCount: 0,
+    waitingCount: 0,
+    latestVerdict: null,
+    ...overrides
+  }
+}
+
+test('v2.4.0 4-Tab UI alignment, badge semantics, duplicate-label removal, and dynamic sync labels (EN & ZH)', async () => {
+  const openCodeSyncTargets: SyncTargetStatus[] = [
+    {
+      label: 'Orca Routing Config (JSON)',
+      path: '~/.orca/model-routing.json',
+      synced: true,
+      exists: true,
+      required: true,
+      detail: 'Synced'
+    },
+    {
+      label: 'Antigravity / Gemini Global Rules',
+      path: '~/.gemini/GEMINI.md',
+      synced: true,
+      exists: true,
+      required: true,
+      detail: 'Synced'
+    },
+    {
+      label: 'Codex Global Rules',
+      path: '~/.codex/AGENTS.md',
+      synced: true,
+      exists: true,
+      required: true,
+      detail: 'Synced'
+    },
+    {
+      label: 'OpenCode Global Rules',
+      path: '~/.config/opencode/AGENTS.md',
+      synced: true,
+      exists: true,
+      required: true,
+      detail: 'Synced'
+    }
+  ]
+
+  assert.equal(
+    formatSyncGlobalRulesSwitchLabel(openCodeSyncTargets, 'en'),
+    'Sync global rule blocks (Antigravity / Codex / OpenCode)'
+  )
+  assert.equal(
+    formatSyncGlobalRulesSwitchLabel(openCodeSyncTargets, 'zh'),
+    '同步全局规则（Antigravity / Codex / OpenCode）'
+  )
+  assert.equal(formatSyncGlobalRulesSwitchLabel([], 'en'), 'Sync global rule blocks')
+  assert.equal(formatSyncGlobalRulesSwitchLabel([], 'zh'), '同步全局规则')
+
+  const cfg = createEmptyConfig('en', 1766121600000)
+  cfg.stages.plan.models = [{ model: 'claude/claude-opus-4', effort: 'high' }]
+  cfg.stages.build.models = [
+    { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' },
+    { model: 'antigravity/gemini-2.5-flash', effort: 'medium' }
+  ]
+  cfg.stages.review.models = [{ model: 'codex/gpt-5', effort: 'high' }]
+  cfg.stages.ops.models = [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }]
+
+  const longChatTitle = 'Refactor Four-Tab Layout'
+  const wsCurrent = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-cur',
+    repo: 'demo-repo',
+    displayName: 'main',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-work',
+        conversationName: longChatTitle,
+        state: 'working'
+      }),
+      makeLiveAgentFixture({
+        paneKey: 'pane-done',
+        conversationName: 'Finished Session',
+        state: 'done'
+      }),
+      makeLiveAgentFixture({
+        paneKey: 'pane-blocked',
+        conversationName: 'Blocked Approval',
+        state: 'blocked'
+      }),
+      makeLiveAgentFixture({
+        paneKey: 'pane-stall-warn',
+        conversationName: 'Slow Build Chat',
+        state: 'working',
+        stallLevel: 'warning',
+        idleMs: 95_000
+      })
+    ],
+    dispatches: [
+      {
+        dispatchId: 'disp_ui_1',
+        taskId: 'task_ui_1',
+        runId: null,
+        workspace: 'ws-cur',
+        workspaceRepo: 'demo-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'antigravity/gemini-2.5-pro',
+        effort: 'xhigh',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Align 4-tab fixed badge columns',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: { stage: 'build', confidence: 'exact', reason: 'build' }
+      }
+    ]
+  })
+  const wsIdle = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-idle',
+    repo: 'other-repo',
+    displayName: 'idle-branch',
+    isFocused: false,
+    activeAgentCount: 0,
+    agents: [],
+    dispatches: [
+      {
+        dispatchId: 'disp_idle_1',
+        taskId: 'task_idle_1',
+        runId: null,
+        workspace: 'ws-idle',
+        workspaceRepo: 'other-repo',
+        state: 'succeeded',
+        stage: 'settled',
+        liveness: 'exited',
+        waitingOnHuman: null,
+        model: 'codex/gpt-5',
+        effort: 'high',
+        modelSource: 'admitted',
+        verdict: 'APPROVED',
+        subjectSnippet: 'Completed review',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: { stage: 'review', confidence: 'exact', reason: 'review' }
+      }
+    ]
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-cur',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsCurrent, wsIdle],
+    hermesProcesses: [],
+    statusBarText: 'Live: demo-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'demo-repo'
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({
+          config: cfg,
+          syncState: 'synced_global',
+          configSha256: 'sha-align-1',
+          discoveredModels: SAMPLE_DISCOVERED,
+          syncTargets: openCodeSyncTargets,
+          openCodeProviders: ['provider-alpha'],
+          accountQuotas: {
+            fetchState: 'ok',
+            checkedAt: 1766121600000,
+            hiddenUnconfiguredCount: 1,
+            providers: [
+              {
+                providerKey: 'antigravity',
+                displayName: 'Antigravity',
+                status: 'rate_limited',
+                statusLabel: 'Rate Limited',
+                planType: 'Pro',
+                session: {
+                  usedPercent: 100,
+                  remainingPercent: 0,
+                  windowMinutes: 300,
+                  resetsAt: 1766125200000,
+                  resetDescription: null
+                },
+                weekly: null,
+                monthly: null,
+                prepaidBalance: null,
+                resetCreditsAvailable: null,
+                resetCreditsNextExpiresAt: null,
+                buckets: [
+                  {
+                    label: 'Gemini Pool · 5h',
+                    group: null,
+                    windowName: null,
+                    usedPercent: 100,
+                    remainingPercent: 0,
+                    windowMinutes: 300,
+                    resetsAt: null,
+                    resetDescription: null
+                  }
+                ],
+                updatedAt: 1766121600000
+              }
+            ]
+          }
+        }),
+      'live.get': () => liveSnap,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // 1) Stages tab: workflow strip, uniform non-rainbow stage titles, strict fixed-width row columns, dynamic sync switch
+    assert.ok(ui.find({ text: /Parallel Build ≥2 agents/ }))
+    const stagesTree = findTabSubtree(ui.tree(), 'stages')
+    assert.ok(stagesTree)
+    for (const stageId of STAGE_ORDER) {
+      const title = getStageTitle(stageId, 'en')
+      const titleNode = ui.find({ type: 'Text', text: title })
+      assert.ok(titleNode, `Expected stage title ${title}`)
+      assert.equal(titleNode.props.weight, 'semibold')
+      assert.equal(titleNode.props.size, 'sm')
+      assert.equal(titleNode.props.tone, undefined)
+    }
+
+    const rankBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '#1'
+    )
+    assert.equal(rankBox?.props?.width, 34)
+    assert.equal(rankBox?.props?.shrink, false)
+    assert.equal(rankBox?.props?.align, 'center')
+
+    const modelBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Select' && el.props?.label === '1. Plan & Architect #1 model'
+    )
+    assert.equal(modelBox?.props?.grow, true)
+    assert.equal(modelBox?.props?.minWidth, 0)
+
+    const effortBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Select' && el.props?.label === '1. Plan & Architect #1 effort'
+    )
+    assert.equal(effortBox?.props?.width, 84)
+    assert.equal(effortBox?.props?.shrink, false)
+
+    const strategyBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Select' && el.props?.label === '2. Build & Fix strategy'
+    )
+    assert.equal(strategyBox?.props?.width, 132)
+
+    const upBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Button' && textOfTreeNode(el) === '↑'
+    )
+    assert.equal(upBox?.props?.width, 24)
+    const rmBox = findParentBoxOf(
+      stagesTree,
+      (el) => el.type === 'Button' && textOfTreeNode(el) === '×'
+    )
+    assert.equal(rmBox?.props?.width, 24)
+
+    await ui.toggle({ type: 'Collapsible', text: /Advanced:/ })
+    assert.ok(ui.find({ label: 'Sync global rule blocks (Antigravity / Codex / OpenCode)' }))
+    assert.equal(ui.find({ label: /Hermes/ }), null)
+
+    // 2) Live tab: unclipped chat title with tooltip, no duplicate status label, aligned badges & uniform tones
+    await ui.select({ label: 'Navigation' }, 'live')
+    await ui.settled()
+
+    const longTabBtn = ui.find({ type: 'Button', text: longChatTitle })
+    assert.ok(longTabBtn)
+    assert.equal(longTabBtn.props.tooltip, longChatTitle)
+    assert.equal(ui.find({ text: /^Status: Working$/ }), null)
+    assert.ok(ui.find({ type: 'Text', text: 'Status' }))
+
+    const liveTree = findTabSubtree(ui.tree(), 'live')
+    assert.ok(liveTree)
+    const runningBadgeBox = findParentBoxOf(
+      liveTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Running'
+    )
+    assert.equal(runningBadgeBox?.props?.width, 108)
+    assert.equal(runningBadgeBox?.props?.shrink, false)
+    assert.equal(runningBadgeBox?.props?.align, 'end')
+
+    await ui.press({ type: 'Button', text: 'Finished Session' })
+    const doneBadge = ui.find({ type: 'Badge', text: 'Done' })
+    assert.equal(doneBadge?.props.tone, 'neutral')
+
+    await ui.press({ type: 'Button', text: 'Blocked Approval' })
+    const blockedBadge = ui.find({ type: 'Badge', text: 'Waiting on You' })
+    assert.equal(blockedBadge?.props.tone, 'danger')
+
+    await ui.press({ type: 'Button', text: 'Slow Build Chat' })
+    const warnStallBadge = ui.find({ type: 'Badge', text: 'May Be Stalled' })
+    assert.equal(warnStallBadge?.props.tone, 'warning')
+
+    await ui.press({ type: 'Button', text: 'All Active' })
+    const allLiveTree = findTabSubtree(ui.tree(), 'live')
+    const idleBadgeBox = findParentBoxOf(
+      allLiveTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Idle'
+    )
+    assert.equal(idleBadgeBox?.props?.width, 108)
+    assert.equal(idleBadgeBox?.props?.align, 'end')
+
+    // 3) Status tab: aligned quota columns, circuit-breaker warning, generic OpenCode card, zero Hermes residue
+    await ui.select({ label: 'Navigation' }, 'status')
+    const statusTree = findTabSubtree(ui.tree(), 'status')
+    assert.ok(statusTree)
+    assert.equal(/hermes/i.test(JSON.stringify(statusTree)), false)
+    assert.ok(ui.find({ text: /Circuit breaker active/ }))
+    assert.ok(ui.find({ text: /OpenCode channel \(provider-alpha\)/ }))
+
+    const planBox = findParentBoxOf(
+      statusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Pro'
+    )
+    assert.equal(planBox?.props?.width, 60)
+    const statusBadgeBox = findParentBoxOf(
+      statusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Rate Limited'
+    )
+    assert.equal(statusBadgeBox?.props?.width, 92)
+    const percentBadgeBox = findParentBoxOf(
+      statusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '0% left · 100% used'
+    )
+    assert.equal(percentBadgeBox?.props?.width, 156)
+    const bucketBadgeBox = findParentBoxOf(
+      statusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '0% left'
+    )
+    assert.equal(bucketBadgeBox?.props?.width, 92)
+
+    // 4) Guide tab: concise short-line Quick Guide + aligned Simulator label columns
+    await ui.select({ label: 'Navigation' }, 'memory')
+    const memoryTree = findTabSubtree(ui.tree(), 'memory')
+    assert.ok(memoryTree)
+    const guideCard = findCardByTitle(memoryTree, '4-Stage Workflow Quick Guide')
+    assert.ok(guideCard)
+    const guideLines = collectTextLines(guideCard)
+    assert.ok(guideLines.length >= 12)
+    for (const line of guideLines) {
+      assert.ok(line.length <= 72, `Expected concise guide line, got (${line.length}): ${line}`)
+    }
+    const authorLabelBox = findParentBoxOf(
+      memoryTree,
+      (el) => el.type === 'Text' && textOfTreeNode(el) === 'Author'
+    )
+    assert.equal(authorLabelBox?.props?.width, 64)
+
+    // 5) Switch to ZH and verify concise tab labels & ZH fixed widths
+    await ui.press({ type: 'Button', text: '中文' })
+    await ui.select({ label: '导航标签' }, 'stages')
+    const zhStagesTree = findTabSubtree(ui.tree(), 'stages')
+    const zhAddBox = findParentBoxOf(
+      zhStagesTree,
+      (el) => el.type === 'Button' && textOfTreeNode(el) === '+ 模型'
+    )
+    assert.equal(zhAddBox?.props?.width, 62)
+    const zhEffortBox = findParentBoxOf(
+      zhStagesTree,
+      (el) => el.type === 'Select' && el.props?.label === '① 需求与架构 #1 推理强度'
+    )
+    assert.equal(zhEffortBox?.props?.width, 80)
+
+    await ui.select({ label: '导航标签' }, 'status')
+    const zhStatusTree = findTabSubtree(ui.tree(), 'status')
+    const zhPlanBox = findParentBoxOf(
+      zhStatusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Pro'
+    )
+    assert.equal(zhPlanBox?.props?.width, 56)
+    const zhStatusBox = findParentBoxOf(
+      zhStatusTree,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '限流'
+    )
+    assert.equal(zhStatusBox?.props?.width, 76)
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.0 Live Monitor displays active child subtask models under Active Model and redacts emails/short prompts in tabs & tooltips', async () => {
+  const syntheticEmail = ['reviewer.ops', 'corp.example'].join('@')
+  const secretShortPrompt = 'SECRET_SHORT_PROMPT_ALPHA'
+
+  const wsMain = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-main',
+    repo: 'app-repo',
+    displayName: 'main',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-main-1',
+        conversationName: `Sync with ${syntheticEmail}`,
+        promptSnippet: secretShortPrompt,
+        state: 'working',
+        model: 'antigravity/gemini-2.5-pro',
+        stageAssessment: { stage: 'plan', confidence: 'exact', reason: 'plan' }
+      }),
+      makeLiveAgentFixture({
+        paneKey: 'pane-main-2',
+        conversationName: null,
+        promptSnippet: secretShortPrompt,
+        state: 'done',
+        model: null,
+        stageAssessment: { stage: null, confidence: 'unknown', reason: 'unknown' }
+      })
+    ],
+    dispatches: [
+      {
+        dispatchId: 'disp_child_1',
+        taskId: 'task_child_1',
+        runId: null,
+        workspace: 'ws-child-api',
+        workspaceRepo: 'app-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'antigravity/gemini-2.5-pro',
+        effort: 'xhigh',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Build API slot 1',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: {
+          stage: 'build',
+          confidence: 'exact',
+          reason: 'build',
+          matchedModel: 'antigravity/gemini-2.5-pro'
+        }
+      },
+      {
+        dispatchId: 'disp_child_2',
+        taskId: 'task_child_2',
+        runId: null,
+        workspace: 'ws-child-ui',
+        workspaceRepo: 'app-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'codex/gpt-5',
+        effort: 'high',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Build UI slot 2',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: {
+          stage: 'review',
+          confidence: 'exact',
+          reason: 'review',
+          matchedModel: 'codex/gpt-5'
+        }
+      },
+      {
+        dispatchId: 'disp_child_done',
+        taskId: 'task_child_done',
+        runId: null,
+        workspace: 'ws-child-settled',
+        workspaceRepo: 'app-repo',
+        state: 'succeeded',
+        stage: 'settled',
+        liveness: 'exited',
+        waitingOnHuman: null,
+        model: 'claude/claude-sonnet-4',
+        effort: 'medium',
+        modelSource: 'admitted',
+        verdict: 'APPROVED',
+        subjectSnippet: 'Settled child',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: { stage: 'review', confidence: 'exact', reason: 'review' }
+      }
+    ]
+  })
+  const wsChildApi = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-child-api',
+    repo: 'app-repo',
+    displayName: 'feat-api'
+  })
+  const wsChildUi = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-child-ui',
+    repo: 'app-repo',
+    displayName: 'feat-ui'
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-main',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsMain, wsChildApi, wsChildUi],
+    hermesProcesses: [],
+    statusBarText: 'Live: app-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'app-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED }),
+      'live.get': () => liveSnap,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+    const serialized = JSON.stringify(ui.tree())
+    assert.equal(serialized.includes(syntheticEmail), false)
+    assert.equal(serialized.includes(secretShortPrompt), false)
+
+    // Active Model card displays active subtasks directly underneath with aligned stage badge boxes
+    const liveTree = findTabSubtree(ui.tree(), 'live')
+    const modelCard = findCardByTitle(liveTree, 'Active Model')
+    assert.ok(modelCard)
+    assert.ok(ui.find({ text: 'Active Subtasks (2)' }))
+    assert.ok(ui.find({ text: 'feat-api' }))
+    assert.ok(ui.find({ text: 'gemini-2.5-pro · xhigh' }))
+    assert.ok(ui.find({ text: 'feat-ui' }))
+    assert.ok(ui.find({ text: 'gpt-5 · high' }))
+    assert.equal(textOfTreeNode(modelCard).includes('claude-sonnet-4'), false)
+
+    const childStageBox = findParentBoxOf(
+      modelCard,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '2. Build & Fix'
+    )
+    assert.equal(childStageBox?.props?.width, 132)
+    assert.equal(childStageBox?.props?.align, 'end')
+
+    // Second chat tab without conversationName falls back to generic label, never raw short prompt
+    assert.ok(ui.find({ type: 'Button', text: 'Chat #2' }))
+    assert.ok(ui.find({ text: /Prompt active \(\d+ chars · content hidden\)/ }))
+
+    // Switch to ZH and verify localized subtask heading & 92px stage badge column
+    await ui.press({ type: 'Button', text: '中文' })
+    assert.ok(ui.find({ text: '子任务正在调用（2）' }))
+    const zhLiveTree = findTabSubtree(ui.tree(), 'live')
+    const zhModelCard = findCardByTitle(zhLiveTree, '正在用哪个模型')
+    const zhChildStageBox = findParentBoxOf(
+      zhModelCard,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '② 开发修复'
+    )
+    assert.equal(zhChildStageBox?.props?.width, 92)
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.0 getModelSortGroup orders native Orca agents before OpenCode and Hermes', () => {
+  const ordered = [
+    'custom/my-model',
+    'hermes/provider-a/model-x',
+    'opencode/provider-b/model-y',
+    'claude/claude-opus-4',
+    'codex/gpt-5',
+    'antigravity/gemini-2.5-pro'
+  ].sort((a, b) => getModelSortGroup(a) - getModelSortGroup(b))
+
+  assert.deepEqual(ordered, [
+    'antigravity/gemini-2.5-pro',
+    'codex/gpt-5',
+    'claude/claude-opus-4',
+    'opencode/provider-b/model-y',
+    'hermes/provider-a/model-x',
+    'custom/my-model'
+  ])
 })

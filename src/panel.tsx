@@ -1,4 +1,4 @@
-// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v2.3.3).
+// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v2.4.0).
 // Pure Orca declarative components only — zero custom JSX tags, zero node:* or storage imports.
 import { plugin, Stack, Tab, Tabs, type PanelContext } from 'orca'
 import {
@@ -106,7 +106,7 @@ export default function Panel() {
             externalChangeNotice: s.externalChangeNotice
           })}
         </Tab>
-        <Tab value="live" label={pickText(locale, 'Live', '实时监控')} icon="gauge">
+        <Tab value="live" label={pickText(locale, 'Live', '实时')} icon="gauge">
           {renderLiveTab({
             snapshot: s.liveSnapshot,
             locale,
@@ -118,10 +118,10 @@ export default function Panel() {
             error: s.liveError
           })}
         </Tab>
-        <Tab value="status" label={pickText(locale, 'Status', '状态与检测')} icon="activity">
+        <Tab value="status" label={pickText(locale, 'Status', '状态')} icon="activity">
           {renderStatusTab(shared)}
         </Tab>
-        <Tab value="memory" label={pickText(locale, 'Guide & Sim', '规则与模拟')} icon="book">
+        <Tab value="memory" label={pickText(locale, 'Guide', '规则')} icon="book">
           {renderMemoryTab({
             snapshot: s.snapshot,
             draft: s.draft,

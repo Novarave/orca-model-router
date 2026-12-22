@@ -2,19 +2,19 @@
 
 **English** | [简体中文](./README.zh-CN.md) | [Changelog](./CHANGELOG.md)
 
-A global 4-stage multi-model routing plugin for [Orca](https://orca.ai) (**v2.3.3**) that orchestrates multiple AI models across **Plan**, **Build**, **Review**, and **Ops** — with blank-guided first-run setup, live **English / 简体中文** switching, a **Live Route Monitor** that follows your active project, a **stage automatic failover CLI runner (`bin/stage-dispatch.py`)**, official Antigravity effort mapping, multi-provider quota overview, auto-generated stage notes, cross-family blind-review enforcement, and safe atomic global rule sync.
+A global 4-stage multi-model routing plugin for [Orca](https://orca.ai) (**v2.4.0**) that orchestrates multiple AI models across **Plan**, **Build**, **Review**, and **Ops** — with blank-guided first-run setup, live **English / 简体中文** switching, a strictly aligned 4-tab UI, a **Live Route Monitor** that follows your active project and active subtasks, **OpenCode** channel support, a **stage automatic failover CLI runner (`bin/stage-dispatch.py`)**, official Antigravity effort mapping & quota circuit-breaker hardening, multi-provider quota overview, auto-generated stage notes, cross-family blind-review enforcement, and safe atomic global rule sync.
 
 ---
 
 ## Why Use Multi-Model Dynamic Router?
 
-When working with multiple AI coding agents (Antigravity, Codex, Claude, Hermes, or custom endpoints), hardcoding model assignments in scattered rule files leads to stale rules, accidental self-review (same model family auditing its own code), wasted quota on routine tasks, silent stalls, and opaque background worker activity.
+When working with multiple AI coding agents (Antigravity, Codex, Claude, OpenCode, Hermes, or custom endpoints), hardcoding model assignments in scattered rule files leads to stale rules, accidental self-review (same model family auditing its own code), wasted quota on routine tasks, silent stalls, and opaque background worker activity.
 
 **Multi-Model Dynamic Router** gives you one clean sidebar control plane, a live observability view, a failover CLI runner, and one machine-readable source of truth (`~/.orca/model-routing.json`, `schemaVersion: 3`):
 
 - **4-Stage Model Pools (0–4 models per stage)**:
   1. **Plan & Architect** — Clarify scope, assign L0–L3 risk tiers, freeze contracts, and run single-pass vision extraction.
-  2. **Build & Fix** — Implement features and tests using **Parallel Split** (isolated worktrees) or **Primary + Fallback**.
+  2. **Build & Fix** — Implement features and tests with `>=2` parallel sub-agents across isolated worktrees whenever tasks split cleanly without file overlap (preserving `>=2` concurrency on failover), or single-task **Primary + Fallback**.
   3. **Review & Gate** — Enforce **cross-family blind review** (never let the author's family audit its own code), with **Risk-Tiered** (L1/L2 single, L3 dual), **Always Dual**, or **Primary + Fallback** strategies, rejecting only on real-world triggerable P0/P1 defects (downgrading synthetic fuzz to P2 / Known Limitations), braking after 2 non-converging rounds, and capping loops at ≤10 rounds (stop immediately on pass).
   4. **Ops & Deploy** — Run deployments, compress long logs, and author zero-token health scripts without touching core business code.
 - **Fast Failover Discipline**: Documented rules for **0s instant failover** on explicit rate-limit/quota/auth errors and **90–120s stall detection** (verify clean workspace and terminated task before switching).
@@ -23,17 +23,17 @@ When working with multiple AI coding agents (Antigravity, Codex, Claude, Hermes,
 
 ## Key Features
 
-- **Blank-Guided Out of the Box**: Starts completely clean with zero hardcoded private models or providers and **zero disk writes** until you click **Save & Apply**. Configure only the stages you need (`0–4` models each) and clear anytime with **Clear All**.
+- **Blank-Guided Out of the Box & Strictly Aligned 4-Tab UI**: Starts completely clean with zero hardcoded private models or providers and **zero disk writes** until you click **Save & Apply**. Configure only the stages you need (`0–4` models each), clear anytime with **Clear All**, and enjoy concise 4-tab navigation (`Stages` / `Live` / `Status` / `Guide`), fixed-width aligned rows & badges, a closed-loop workflow strip, and uniform status tones across every view.
 - **Live Route Monitor & Dual Status Bar (`Live` Tab)**:
   - Automatically follows your focused Orca project via `workspace.changed`, `agent.status.changed`, `workspace.created`, and `workspace.removed` events.
-  - Displays active chats (with multi-chat pinning and auto-follow), active model & stage attribution (`exact` / `inferred` / `unknown`), 90s warning / 120s danger stall alerts, child subtask dispatches, review verdicts (`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`), external `hermes chat` CLI processes (including `--provider custom` leaf matching), and a **Current Project / All Active** toggle.
+  - Displays active chats (with multi-chat pinning, auto-follow, 26-char titles, and redacted hover tooltips), active model & stage attribution (`exact` / `inferred` / `unknown`), **active child subtask models directly under Active Model**, 90s warning / 120s danger stall alerts, review verdicts (`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`), external `hermes chat` CLI processes (including `--provider custom` leaf matching), and a **Current Project / All Active** toggle.
   - **Read-Only Hermes Session Model Lookup**: For Hermes main chats where Orca does not expose the model name, reads `~/.hermes/orca-sessions/*.json` and `~/.hermes/state.db` (`prompt_cache_clock.route` fallback to `sessions.model`) dynamically from the user's home directory and maps unique Hermes-family leaf hits back to your configured pool ID.
   - **Independent Dual Status Bar**: `active-route` shows global pool & sync health; `live-route` reflects focused project stage, waiting confirmations, or stall countdowns (click to open the **Live** tab directly).
-- **Stage Automatic Failover Runner (`bin/stage-dispatch.py`)**:
-  - Reads `~/.orca/model-routing.json` live and executes a spec strictly in your configured stage pool order (`#1 -> #2 -> #3 ...`), failing over automatically on quota, rate-limit, auth, or worker errors across Hermes / Antigravity / Codex / Claude — **never invoking models outside the pool**.
-  - Supports `--slot <1..N>`, `--name <worktree>`, `--base-branch <branch>`, `--task-title <title>`, `--in <dir>`, `--dry-run`, and `--json`, isolates Hermes runs from global `fallback_providers`, skips preflight-exhausted quota buckets, treats silent post-reply idle workers (`>= 90s`) as complete, and publishes atomic live run records (`~/.orca/stage-dispatch-runs/*.json`) for exact stage attribution in the Live Monitor.
-- **Official Antigravity Effort Mapping**: Maps efforts outside Orca's static `{low, medium, high}` preflight (`xhigh`, `none`, `minimal`, `max`) to official composite model IDs (e.g. `--model <model>-xhigh` without `--effort`) consistently across `dispatch` JSON, Markdown handbooks, simulator commands, and `bin/stage-dispatch.py`.
-- **Multi-Provider Quota Overview & Header Pill**: Dynamically reads sanitized read-only quota percentages via `orca account list --json` (zero emails, tokens, keys, or paths) and shows a compact top-right status pill that jumps straight to the **Status** tab, alongside a collapsible **Global Sync Files** section that stays compact when clean and auto-expands on sync issues.
+- **Stage Automatic Failover Runner (`bin/stage-dispatch.py`) & OpenCode Support**:
+  - Reads `~/.orca/model-routing.json` live and executes a spec strictly in your configured stage pool order (`#1 -> #2 -> #3 ...`), failing over automatically on quota, rate-limit, auth, or worker errors across Antigravity / Codex / Claude / OpenCode / Hermes — **never invoking models outside the pool**.
+  - Supports `--slot <1..N>`, `--name <worktree>`, `--base-branch <branch>`, `--task-title <title>`, `--in <dir>`, `--dry-run`, and `--json`, isolates Hermes runs from global `fallback_providers`, applies real-time quota circuit-breaking and managed Antigravity bucket preflight skipping, treats silent post-reply idle workers (`>= 90s`) as complete, and publishes atomic live run records (`~/.orca/stage-dispatch-runs/*.json`) for exact stage attribution in the Live Monitor.
+- **Official Antigravity Effort Mapping & Quota Circuit-Breaker Status**: Maps efforts outside Orca's static `{low, medium, high}` preflight (`xhigh`, `none`, `minimal`, `max`) to official composite model IDs (e.g. `--model <model>-xhigh` without `--effort`) consistently across `dispatch` JSON, Markdown handbooks, simulator commands, and `bin/stage-dispatch.py`, and highlights rate-limited or exhausted buckets with an inline circuit-breaker notice in **Status**.
+- **Multi-Provider Quota Overview & Header Pill**: Dynamically reads sanitized read-only quota percentages via `orca account list --json` (including managed Antigravity account pools and discovered OpenCode channels, with zero emails, tokens, keys, or paths) and shows a compact top-right status pill that jumps straight to the **Status** tab, alongside a collapsible **Global Sync Files** section that stays compact when clean and auto-expands on sync issues.
 - **Auto-Generated Read-Only Stage Notes**: Stage notes are deterministically generated from each stage's ordered model pool and effort levels (`Primary: ... | Fallback: ...`) and update live whenever pools, efforts, ordering, or language change — preventing stale hand-written notes across panel, JSON, and Markdown.
 - **Automatic Local Model Discovery & Live Bilingual UI (`EN` ↔ `中文`)**: Auto-detects local Orca CLI models (`orca agent models --json`) and optional `~/.hermes/config.yaml` text models, supports one-click **Auto-Fill from Detected Models**, and switches all UI, live monitor labels, Markdown handbooks, and managed rule blocks between English and Simplified Chinese instantaneously.
 - **Interactive Dispatch Simulator & Hardened Atomic Disk Sync**: Preview exact L0–L3 dispatches from your unsaved draft, watch external config/rule changes read-only with SHA-256 self-write deduplication, enforce `0o600` canonical permissions + home-directory/symlink fences + dual `(updatedAt + SHA-256)` optimistic locking, and remove managed blocks cleanly before uninstalling.
@@ -70,7 +70,7 @@ orca plugin install .
 orca plugin dev load .
 ```
 
-> **Upgrading from v1.0.0**: v2.3.3 adds two read-only capabilities (`workspace:read` and `agent:read`) to power the Live Route Monitor. After approving the updated permissions, click **Sync Now** (or run `Model Router: Sync Global Routing Files Now`) to refresh `~/.orca/model-routing.md` and managed global rule blocks.
+> **Upgrading from v1.0.0 / v2.3.x**: v2.4.0 keeps the exact same minimal read-only capabilities (`storage:own`, `notifications:show`, `workspace:read`, `agent:read`). After upgrading, click **Sync Now** (or run `Model Router: Sync Global Routing Files Now`) to refresh `~/.orca/model-routing.md` and managed global rule blocks.
 
 ---
 
@@ -80,12 +80,12 @@ orca plugin dev load .
 2. **Choose Your Language**: Click **`中文`** / **`EN`** in the top-right header at any time to switch all UI copy, Live Monitor labels, auto-generated stage notes, and generated rule docs.
 3. **Populate Your 4 Stages**:
    - Click **Auto-Fill from Detected Models** on the welcome card to generate a cross-family starter draft from your locally installed models, **or**
-   - Click **`+ Add Model`** on any stage to add detected models or enter any custom model ID (e.g. `codex/gpt-5`, `claude/claude-sonnet-4`, `antigravity/gemini-2.5-pro`, `hermes/provider/model`). Leave unused stages empty.
+   - Click **`+ Add Model`** on any stage to add detected models or enter any custom model ID (e.g. `codex/gpt-5`, `claude/claude-sonnet-4`, `antigravity/gemini-2.5-pro`, `opencode/provider/model`, `hermes/provider/model`). Leave unused stages empty.
 4. **Pick Strategies & Native Effort**: Choose per-stage strategy (`Primary+Fallback`, `Parallel Split`, `Risk-Tiered`, `Always Dual`) and native reasoning effort. Cross-family conflicts between Build/Plan and Review are highlighted in real time.
 5. **Save & Apply**: Click **Save & Apply** to write:
    - `~/.orca/model-routing.json` (machine-readable source of truth, `0o600`)
    - `~/.orca/model-routing.md` (human-readable engineering handbook, `0o600`)
-   - Signed managed blocks (`<!-- ORCA-MODEL-ROUTER:START -->` … `<!-- ORCA-MODEL-ROUTER:END -->`) in existing `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, and `~/.hermes/SOUL.md` directories (optional, controllable under **Advanced**).
+   - Signed managed blocks (`<!-- ORCA-MODEL-ROUTER:START -->` … `<!-- ORCA-MODEL-ROUTER:END -->`) in existing global rule directories (`~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, and `~/.hermes/SOUL.md`, optional and dynamically displayed under **Advanced**).
 6. **Run Automatic Failover Dispatch (`bin/stage-dispatch.py`)**:
    ```bash
    # Preview resolved pool order and commands without dispatching

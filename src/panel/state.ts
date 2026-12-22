@@ -758,7 +758,7 @@ export function buildMutationFeedback(
         message: pickText(
           locale,
           'Local config saved, but some global rule files failed to sync. Check the Status tab.',
-          '本地配置已保存，但部分全局规则文件同步失败，请前往「状态与检测」查看详情。'
+          '本地配置已保存，但部分全局规则文件同步失败，请前往「状态」查看详情。'
         )
       }
     case 'corrupted':
