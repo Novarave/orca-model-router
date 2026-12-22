@@ -2325,6 +2325,355 @@ test('v2.4.2 waiting-on-children false stall suppression: healthy children suppr
     assert.equal(sameDangerChild?.waitingOnChildren, undefined)
     assert.equal(sameDangerSnap.statusBarTone, 'danger')
     assert.equal(sameDangerSnap.statusBarText, 'demo-bot · Stalled 135s')
+
+    // Case 6 (P1-1 regression — double-child in same workspace):
+    // Linked child A (danger, 130s idle) + linked child B (healthy) + active main chat ->
+    // A MUST NEVER be muted by sibling B (A stays danger, waitingOnChildren undefined, stalledCount === 1)
+    clearLiveCollectorCache()
+    const doubleChildRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'folder:demo-bot',
+          repoId: 'folder-workspace:demo-bot',
+          repo: 'demo-bot',
+          displayName: 'demo-bot',
+          path: '/tmp/demo-bot',
+          branch: '',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'folder',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-main-active',
+              orcaSessionId: 'sess-main-active',
+              agentType: 'antigravity',
+              state: 'working',
+              conversationName: 'Main Coordinator',
+              stateStartedAt: now - 20_000,
+              updatedAt: now - 5_000,
+              children: []
+            },
+            {
+              paneKey: 'pane-child-a',
+              orcaSessionId: 'sess-child-a',
+              agentType: 'codex',
+              state: 'working',
+              prompt: 'Your task ID is: task_child_a\n=== TASK ===\nWorker A',
+              stateStartedAt: now - 140_000,
+              updatedAt: now - 130_000,
+              children: []
+            },
+            {
+              paneKey: 'pane-child-b',
+              orcaSessionId: 'sess-child-b',
+              agentType: 'antigravity',
+              state: 'working',
+              prompt: 'Your task ID is: task_child_b\n=== TASK ===\nWorker B',
+              stateStartedAt: now - 30_000,
+              updatedAt: now - 8_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_child_a',
+          taskId: 'task_child_a',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          terminal: 'pane-child-a',
+          workspace: 'folder:demo-bot'
+        },
+        {
+          dispatchId: 'disp_child_b',
+          taskId: 'task_child_b',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'antigravity/gemini-2.5-pro',
+          terminal: 'pane-child-b',
+          workspace: 'folder:demo-bot'
+        }
+      ]
+    })
+
+    const doubleChildSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'folder:demo-bot',
+      stages,
+      locale: 'en',
+      runner: doubleChildRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const doubleChildWs = doubleChildSnap.workspaces[0]
+    assert.ok(doubleChildWs)
+    const childA = doubleChildWs.agents.find((a) => a.paneKey === 'pane-child-a')
+    const childB = doubleChildWs.agents.find((a) => a.paneKey === 'pane-child-b')
+    const activeMain = doubleChildWs.agents.find((a) => a.paneKey === 'pane-main-active')
+    assert.equal(doubleChildWs.stalledCount, 1)
+    assert.equal(childA?.linkedDispatchId, 'disp_child_a')
+    assert.equal(childA?.stallLevel, 'danger')
+    assert.equal(childA?.waitingOnChildren, undefined)
+    assert.equal(childA?.waitingChildCount, undefined)
+    assert.equal(childB?.linkedDispatchId, 'disp_child_b')
+    assert.equal(childB?.stallLevel, 'none')
+    assert.equal(activeMain?.stallLevel, 'none')
+    assert.equal(doubleChildSnap.statusBarTone, 'danger')
+    assert.equal(doubleChildSnap.statusBarText, 'demo-bot · Stalled 130s')
+
+    // Case 7 (P1-2 regression — double-main-chat in same workspace):
+    // (7a) Chat 1 executing stage-dispatch.py + Chat 2 unrelated & stalled ->
+    //      Chat 1 stays calm (waitingOnChildren: true, stallLevel: none),
+    //      Chat 2 stays danger (waitingOnChildren undefined, stalledCount === 1).
+    clearLiveCollectorCache()
+    const doubleMainToolRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'repo1::/tmp/demo-app',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'demo-app',
+          path: '/tmp/demo-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: ['repo1::/tmp/demo-app/child-b'],
+          agents: [
+            {
+              paneKey: 'pane-chat-1',
+              orcaSessionId: 'sess-chat-1',
+              agentType: 'antigravity',
+              state: 'working',
+              conversationName: 'Release Dispatcher',
+              toolName: 'run_command',
+              toolInput: 'python3 bin/stage-dispatch.py --stage build --spec-file spec.md',
+              stateStartedAt: now - 150_000,
+              updatedAt: now - 135_000,
+              children: []
+            },
+            {
+              paneKey: 'pane-chat-2',
+              orcaSessionId: 'sess-chat-2',
+              agentType: 'codex',
+              state: 'working',
+              conversationName: 'Unrelated Bugfix',
+              toolName: 'read_file',
+              toolInput: 'src/index.ts',
+              stateStartedAt: now - 145_000,
+              updatedAt: now - 130_000,
+              children: []
+            }
+          ]
+        },
+        {
+          worktreeId: 'repo1::/tmp/demo-app/child-b',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'child-b',
+          path: '/tmp/demo-app/child-b',
+          branch: 'feat/child-b',
+          status: 'working',
+          isActive: false,
+          isMainWorktree: false,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-worker-b',
+              orcaSessionId: 'sess-worker-b',
+              agentType: 'antigravity',
+              state: 'working',
+              updatedAt: now - 10_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_b_healthy',
+          taskId: 'task_b_healthy',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'antigravity/gemini-2.5-pro',
+          workspace: 'repo1::/tmp/demo-app/child-b'
+        }
+      ]
+    })
+
+    const doubleMainToolSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/demo-app',
+      stages,
+      locale: 'en',
+      runner: doubleMainToolRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const dmToolWs = doubleMainToolSnap.workspaces.find(
+      (w) => w.worktreeId === 'repo1::/tmp/demo-app'
+    )
+    assert.ok(dmToolWs)
+    const dmChat1 = dmToolWs.agents.find((a) => a.paneKey === 'pane-chat-1')
+    const dmChat2 = dmToolWs.agents.find((a) => a.paneKey === 'pane-chat-2')
+    assert.equal(dmToolWs.stalledCount, 1)
+    assert.equal(dmChat1?.stallLevel, 'none')
+    assert.equal(dmChat1?.waitingOnChildren, true)
+    assert.equal(dmChat1?.waitingChildCount, 1)
+    assert.equal(dmChat2?.stallLevel, 'danger')
+    assert.equal(dmChat2?.waitingOnChildren, undefined)
+    assert.equal(dmChat2?.waitingChildCount, undefined)
+    assert.equal(doubleMainToolSnap.statusBarTone, 'danger')
+    assert.equal(doubleMainToolSnap.statusBarText, 'demo-app · Stalled 130s')
+
+    // (7b) Explicit parentSessionId attribution on dispatch strictly isolates ownership to Chat 1
+    //      even when Chat 1 has no active shell tool, while unrelated Chat 2 stays danger.
+    clearLiveCollectorCache()
+    const doubleMainExplicitRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'repo1::/tmp/demo-app',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'demo-app',
+          path: '/tmp/demo-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: ['repo1::/tmp/demo-app/child-b'],
+          agents: [
+            {
+              paneKey: 'pane-chat-1',
+              orcaSessionId: 'sess-chat-1',
+              agentType: 'antigravity',
+              state: 'working',
+              conversationName: 'Owner Chat',
+              stateStartedAt: now - 150_000,
+              updatedAt: now - 135_000,
+              children: []
+            },
+            {
+              paneKey: 'pane-chat-2',
+              orcaSessionId: 'sess-chat-2',
+              agentType: 'codex',
+              state: 'working',
+              conversationName: 'Unrelated Chat',
+              stateStartedAt: now - 145_000,
+              updatedAt: now - 130_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_b_owned',
+          taskId: 'task_b_owned',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'antigravity/gemini-2.5-pro',
+          workspace: 'repo1::/tmp/demo-app/child-b',
+          parentSessionId: 'orca_session_id:sess-chat-1'
+        }
+      ],
+      workerShows: {
+        disp_b_owned: {
+          parentSessionId: 'orca_session_id:sess-chat-1'
+        }
+      }
+    })
+
+    const doubleMainExplicitSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/demo-app',
+      stages,
+      locale: 'en',
+      runner: doubleMainExplicitRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const dmExpWs = doubleMainExplicitSnap.workspaces[0]
+    assert.ok(dmExpWs)
+    const expChat1 = dmExpWs.agents.find((a) => a.paneKey === 'pane-chat-1')
+    const expChat2 = dmExpWs.agents.find((a) => a.paneKey === 'pane-chat-2')
+    assert.equal(dmExpWs.stalledCount, 1)
+    assert.equal(expChat1?.stallLevel, 'none')
+    assert.equal(expChat1?.waitingOnChildren, true)
+    assert.equal(expChat1?.waitingChildCount, 1)
+    assert.equal(expChat2?.stallLevel, 'danger')
+    assert.equal(expChat2?.waitingOnChildren, undefined)
+
+    // (7c) Ambiguous >=2 non-child working chats with unattributed dispatch -> fail-safe (neither suppressed)
+    clearLiveCollectorCache()
+    const ambiguousDoubleMainRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'repo1::/tmp/demo-app',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'demo-app',
+          path: '/tmp/demo-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: ['repo1::/tmp/demo-app/child-b'],
+          agents: [
+            {
+              paneKey: 'pane-chat-1',
+              orcaSessionId: 'sess-chat-1',
+              agentType: 'antigravity',
+              state: 'working',
+              stateStartedAt: now - 150_000,
+              updatedAt: now - 135_000,
+              children: []
+            },
+            {
+              paneKey: 'pane-chat-2',
+              orcaSessionId: 'sess-chat-2',
+              agentType: 'codex',
+              state: 'working',
+              stateStartedAt: now - 145_000,
+              updatedAt: now - 130_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_b_unattr',
+          taskId: 'task_b_unattr',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'antigravity/gemini-2.5-pro',
+          workspace: 'repo1::/tmp/demo-app/child-b'
+        }
+      ]
+    })
+
+    const ambiguousSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/demo-app',
+      stages,
+      locale: 'en',
+      runner: ambiguousDoubleMainRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const ambWs = ambiguousSnap.workspaces[0]
+    assert.ok(ambWs)
+    assert.equal(ambWs.stalledCount, 2)
+    assert.equal(ambWs.agents.every((a) => a.stallLevel === 'danger' && a.waitingOnChildren === undefined), true)
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true })
     clearLiveCollectorCache()
