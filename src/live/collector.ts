@@ -49,6 +49,7 @@ import type {
   LiveMonitorSnapshot,
   LiveReviewVerdict,
   LiveStageAssessment,
+  LiveStallLevel,
   LiveWorkspaceView
 } from './types'
 
@@ -349,6 +350,34 @@ function isLiveWorker(state: string | null, liveness: string | null): boolean {
     stateLower === 'working' ||
     stateLower === 'starting'
   )
+}
+
+const TERMINAL_DISPATCH_STATES = new Set([
+  'succeeded',
+  'completed',
+  'failed',
+  'cancelled',
+  'canceled',
+  'stopped',
+  'error',
+  'done',
+  'exited'
+])
+
+function isActiveLiveChildDispatch(d: LiveDispatchRecord): boolean {
+  const livenessLower = (d.liveness ?? '').trim().toLowerCase()
+  if (livenessLower !== 'live') {
+    return false
+  }
+  const stageLower = (d.stage ?? '').trim().toLowerCase()
+  if (stageLower === 'settled') {
+    return false
+  }
+  const stateLower = (d.state ?? '').trim().toLowerCase()
+  if (!stateLower || stateLower === 'unknown' || TERMINAL_DISPATCH_STATES.has(stateLower)) {
+    return false
+  }
+  return true
 }
 
 function normalizeAgentState(rawState: unknown): LiveAgentState {
@@ -739,6 +768,7 @@ function parseAgentEntry(
   fallbackKeyPrefix: string,
   workspaceAgentHandles: Set<string>,
   representedDispatchIds: Set<string>,
+  agentHandlesMap: Map<LiveAgentSession, Set<string>>,
   hermesSessionModels: HermesSessionModelMap | null,
   orcaSessionModels: OrcaSessionModelMap | null,
   orcaTaskTitles: OrcaTaskTitleMap | null
@@ -917,6 +947,8 @@ function parseAgentEntry(
     childrenCount: rawChildren.length
   }
 
+  agentHandlesMap.set(currentSession, new Set(ownHandles))
+
   const out: LiveAgentSession[] = [currentSession]
   for (let childIdx = 0; childIdx < rawChildren.length; childIdx += 1) {
     out.push(
@@ -932,6 +964,7 @@ function parseAgentEntry(
         `${paneKey}#${childIdx}`,
         workspaceAgentHandles,
         representedDispatchIds,
+        agentHandlesMap,
         hermesSessionModels,
         orcaSessionModels,
         orcaTaskTitles
@@ -1586,7 +1619,28 @@ export async function collectLiveMonitorSnapshot(
         ? []
         : loadStageDispatchRuns(nowMs)
 
-  const workspaceViews: LiveWorkspaceView[] = rawWorktrees.map((wt, index) => {
+  interface WorkspaceDraft {
+    wt: RawWorktreeEntry
+    isFocused: boolean
+    matchedDispatches: LiveDispatchRecord[]
+    agents: LiveAgentSession[]
+    workspaceAgentHandles: Set<string>
+    representedDispatchIds: Set<string>
+    agentHandlesMap: Map<LiveAgentSession, Set<string>>
+  }
+
+  const knownChildWorktreeIds = new Set<string>()
+  for (const wt of rawWorktrees) {
+    for (const childId of wt.childWorktreeIds) {
+      knownChildWorktreeIds.add(childId)
+    }
+  }
+
+  const rawStallByAgent = new Map<LiveAgentSession, LiveStallLevel>()
+  const draftByWorktreeId = new Map<string, WorkspaceDraft>()
+
+  // Pass 1: match dispatches per workspace and parse agents with raw stall levels.
+  const workspaceDrafts: WorkspaceDraft[] = rawWorktrees.map((wt, index) => {
     const isFocused = index === focusedIndex
     const matchedDispatches: LiveDispatchRecord[] = []
     const matchedDispatchIds = new Set<string>()
@@ -1594,6 +1648,9 @@ export async function collectLiveMonitorSnapshot(
       if (!matchedDispatchIds.has(d.dispatchId)) {
         matchedDispatchIds.add(d.dispatchId)
         matchedDispatches.push(d)
+        if (d.workspace && d.workspace !== wt.worktreeId) {
+          knownChildWorktreeIds.add(d.workspace)
+        }
       }
     }
 
@@ -1632,6 +1689,7 @@ export async function collectLiveMonitorSnapshot(
     const agents: LiveAgentSession[] = []
     const workspaceAgentHandles = new Set<string>()
     const representedDispatchIds = new Set<string>()
+    const agentHandlesMap = new Map<LiveAgentSession, Set<string>>()
     for (let agentIdx = 0; agentIdx < wt.rawAgents.length; agentIdx += 1) {
       agents.push(
         ...parseAgentEntry(
@@ -1646,12 +1704,127 @@ export async function collectLiveMonitorSnapshot(
           `${wt.worktreeId}#${agentIdx}`,
           workspaceAgentHandles,
           representedDispatchIds,
+          agentHandlesMap,
           hermesSessionModels,
           orcaSessionModels,
           orcaTaskTitles
         )
       )
     }
+
+    for (const agent of agents) {
+      rawStallByAgent.set(agent, agent.stallLevel)
+    }
+
+    const draft: WorkspaceDraft = {
+      wt,
+      isFocused,
+      matchedDispatches,
+      agents,
+      workspaceAgentHandles,
+      representedDispatchIds,
+      agentHandlesMap
+    }
+    draftByWorktreeId.set(wt.worktreeId, draft)
+    return draft
+  })
+
+  const isDispatchLinkedToAgent = (
+    dispatch: LiveDispatchRecord,
+    agent: LiveAgentSession,
+    agentHandlesMap: ReadonlyMap<LiveAgentSession, Set<string>>
+  ): boolean => {
+    if (agent.linkedDispatchId && agent.linkedDispatchId === dispatch.dispatchId) {
+      return true
+    }
+    const dHandles = dispatchHandlesById.get(dispatch.dispatchId)
+    const aHandles = agentHandlesMap.get(agent)
+    if (dHandles && aHandles) {
+      for (const h of dHandles) {
+        if (aHandles.has(h)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  const getActiveChildDispatchesForAgent = (
+    draft: WorkspaceDraft,
+    agent: LiveAgentSession
+  ): LiveDispatchRecord[] => {
+    const out: LiveDispatchRecord[] = []
+    for (const d of draft.matchedDispatches) {
+      if (!isActiveLiveChildDispatch(d)) continue
+      if (isDispatchLinkedToAgent(d, agent, draft.agentHandlesMap)) continue
+
+      if (d.workspace === draft.wt.worktreeId) {
+        if (agent.isChild && !agent.linkedDispatchId) {
+          continue
+        }
+        if (knownChildWorktreeIds.has(draft.wt.worktreeId) && !agent.linkedDispatchId) {
+          const linkedToAnotherAgent = draft.agents.some(
+            (other) => other !== agent && isDispatchLinkedToAgent(d, other, draft.agentHandlesMap)
+          )
+          if (!linkedToAnotherAgent) {
+            continue
+          }
+        }
+      }
+
+      out.push(d)
+    }
+    return out
+  }
+
+  const isChildDispatchDangerStalled = (
+    dispatch: LiveDispatchRecord,
+    draft: WorkspaceDraft,
+    parentAgent: LiveAgentSession
+  ): boolean => {
+    if (dispatch.workspace && dispatch.workspace !== draft.wt.worktreeId) {
+      const childDraft = draftByWorktreeId.get(dispatch.workspace)
+      if (!childDraft) {
+        return false
+      }
+      return childDraft.agents.some((childAgent) => rawStallByAgent.get(childAgent) === 'danger')
+    }
+    const linkedOthers = draft.agents.filter(
+      (other) => other !== parentAgent && isDispatchLinkedToAgent(dispatch, other, draft.agentHandlesMap)
+    )
+    if (linkedOthers.length > 0) {
+      return linkedOthers.some((other) => rawStallByAgent.get(other) === 'danger')
+    }
+    return draft.agents.some(
+      (other) =>
+        other !== parentAgent && other.isChild && rawStallByAgent.get(other) === 'danger'
+    )
+  }
+
+  // Pass 2: suppress false parent stall alarms when waiting on healthy active live child dispatches.
+  const workspaceViews: LiveWorkspaceView[] = workspaceDrafts.map((draft) => {
+    const { wt, isFocused, matchedDispatches, agents, workspaceAgentHandles, representedDispatchIds } =
+      draft
+
+    for (const agent of agents) {
+      const rawStall = rawStallByAgent.get(agent) ?? agent.stallLevel
+      if (agent.state !== 'working' || (rawStall !== 'warning' && rawStall !== 'danger')) {
+        continue
+      }
+      const activeChildren = getActiveChildDispatchesForAgent(draft, agent)
+      if (activeChildren.length === 0) {
+        continue
+      }
+      const hasDangerStalledChild = activeChildren.some((d) =>
+        isChildDispatchDangerStalled(d, draft, agent)
+      )
+      if (!hasDangerStalledChild) {
+        agent.stallLevel = 'none'
+        agent.waitingOnChildren = true
+        agent.waitingChildCount = activeChildren.length
+      }
+    }
+
     agents.sort((a, b) => {
       const rankDiff = agentSortRank(a) - agentSortRank(b)
       if (rankDiff !== 0) return rankDiff

@@ -1548,3 +1548,159 @@ test('v2.4.1 quota snapshot >30m stale warning: pure boundary checks, bilingual 
     await nonStaleUi.unmount()
   }
 })
+
+test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH with fixed badge widths and keeps real stall alerts red', async () => {
+  assert.equal(PLUGIN_VERSION, '2.4.2')
+
+  const wsWaiting = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-waiting',
+    repo: 'app-repo',
+    displayName: 'main',
+    isFocused: true,
+    activeAgentCount: 1,
+    stalledCount: 0,
+    waitingCount: 0,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-parent-wait',
+        conversationName: 'Release Coordinator',
+        state: 'working',
+        idleMs: 125_000,
+        stallLevel: 'none',
+        waitingOnChildren: true,
+        waitingChildCount: 2
+      })
+    ]
+  })
+  const wsStalled = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-stalled',
+    repo: 'other-repo',
+    displayName: 'broken-branch',
+    isFocused: false,
+    activeAgentCount: 1,
+    stalledCount: 1,
+    waitingCount: 0,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-real-stall',
+        conversationName: 'Hung Build',
+        state: 'working',
+        idleMs: 140_000,
+        stallLevel: 'danger'
+      })
+    ]
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-waiting',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsWaiting, wsStalled],
+    hermesProcesses: [],
+    statusBarText: 'main · Waiting on 2 child tasks',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'main is waiting on 2 active child tasks',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => liveSnap,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // Top-right version badge updates dynamically to v2.4.2
+    assert.ok(ui.find({ type: 'Badge', text: 'v2.4.2' }))
+
+    // EN: workspace summary header badge + main chat status badge show calm accent "Waiting on children", zero red stalled text
+    const liveTreeEn = findTabSubtree(ui.tree(), 'live')
+    assert.ok(liveTreeEn)
+    const waitingBadgesEn = ui.findAll({ type: 'Badge', text: 'Waiting on children' })
+    assert.equal(waitingBadgesEn.length, 2)
+    for (const badge of waitingBadgesEn) {
+      assert.equal(badge.props.tone, 'accent')
+    }
+    const summaryCardEn = findCardByTitle(liveTreeEn, 'main')
+    const chatCardEn = findCardByTitle(liveTreeEn, 'Most Recent Chat')
+    assert.ok(summaryCardEn)
+    assert.ok(chatCardEn)
+    const summaryBadgeBoxEn = findParentBoxOf(
+      summaryCardEn,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Waiting on children'
+    )
+    assert.equal(summaryBadgeBoxEn?.props?.width, 108)
+    assert.equal(summaryBadgeBoxEn?.props?.shrink, false)
+    assert.equal(summaryBadgeBoxEn?.props?.align, 'end')
+    const chatBadgeBoxEn = findParentBoxOf(
+      chatCardEn,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Waiting on children'
+    )
+    assert.equal(chatBadgeBoxEn?.props?.width, 108)
+    assert.equal(chatBadgeBoxEn?.props?.shrink, false)
+    assert.equal(chatBadgeBoxEn?.props?.align, 'end')
+
+    assert.ok(ui.find({ text: 'Waiting for 2 child task(s) (2m 5s elapsed)' }))
+    assert.equal(ui.find({ type: 'Badge', text: 'May Be Stalled' }), null)
+    assert.equal(ui.find({ text: /may be stalled/i }), null)
+
+    // ZH: live toggle renders calm "等待子任务" badges (80px fixed column) & hint, zero "可能卡住了"
+    await ui.press({ type: 'Button', text: '中文' })
+    const liveTreeZh = findTabSubtree(ui.tree(), 'live')
+    assert.ok(liveTreeZh)
+    const waitingBadgesZh = ui.findAll({ type: 'Badge', text: '等待子任务' })
+    assert.equal(waitingBadgesZh.length, 2)
+    for (const badge of waitingBadgesZh) {
+      assert.equal(badge.props.tone, 'accent')
+    }
+    const summaryCardZh = findCardByTitle(liveTreeZh, 'main')
+    const chatCardZh = findCardByTitle(liveTreeZh, '最近有动静的聊天')
+    assert.ok(summaryCardZh)
+    assert.ok(chatCardZh)
+    const summaryBadgeBoxZh = findParentBoxOf(
+      summaryCardZh,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '等待子任务'
+    )
+    assert.equal(summaryBadgeBoxZh?.props?.width, 80)
+    assert.equal(summaryBadgeBoxZh?.props?.shrink, false)
+    assert.equal(summaryBadgeBoxZh?.props?.align, 'end')
+    const chatBadgeBoxZh = findParentBoxOf(
+      chatCardZh,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '等待子任务'
+    )
+    assert.equal(chatBadgeBoxZh?.props?.width, 80)
+    assert.equal(chatBadgeBoxZh?.props?.shrink, false)
+    assert.equal(chatBadgeBoxZh?.props?.align, 'end')
+
+    assert.ok(ui.find({ text: '正在等待 2 个子任务回报（已等 2 分 5 秒）' }))
+    assert.equal(ui.find({ type: 'Badge', text: '可能卡住了' }), null)
+    assert.equal(ui.find({ text: /可能卡住了/ }), null)
+
+    // Genuinely danger-stalled workspace still renders red danger stall badge & hint unchanged
+    await ui.press({ type: 'Button', text: '全部活跃' })
+    await ui.press({ type: 'Button', text: 'other-repo · broken-branch' })
+    const stalledBadgesZh = ui.findAll({ type: 'Badge', text: '可能卡住了' })
+    assert.ok(stalledBadgesZh.length >= 2)
+    assert.equal(stalledBadgesZh[0]?.props.tone, 'danger')
+    assert.ok(ui.find({ text: '已经 2 分 20 秒 没有新动静，可能卡住了' }))
+
+    await ui.press({ type: 'Button', text: 'EN' })
+    const stalledBadgesEn = ui.findAll({ type: 'Badge', text: 'May Be Stalled' })
+    assert.ok(stalledBadgesEn.length >= 2)
+    assert.equal(stalledBadgesEn[0]?.props.tone, 'danger')
+    assert.ok(ui.find({ text: 'No progress for 2m 20s — may be stalled' }))
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})

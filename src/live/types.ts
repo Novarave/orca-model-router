@@ -34,6 +34,10 @@ export interface LiveAgentSession {
   elapsedMs: number | null
   idleMs: number | null
   stallLevel: LiveStallLevel
+  /** True when a working parent chat crossed the idle threshold while waiting on healthy active live child dispatches. */
+  waitingOnChildren?: boolean
+  /** Count of healthy active live child dispatches that this working parent chat is waiting on. */
+  waitingChildCount?: number
   stageAssessment: LiveStageAssessment
   /** Real model when known: linked dispatch model, Hermes session DB, or Orca session DB (orca-session-db). */
   model?: string | null

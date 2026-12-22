@@ -142,6 +142,16 @@ function formatWorkspacePlainStatus(
       tone: hasBlocked ? 'danger' : 'warning'
     }
   }
+  if (
+    ws.agents.some(
+      (a) => a.state === 'working' && a.waitingOnChildren === true && a.stallLevel === 'none'
+    )
+  ) {
+    return {
+      text: pickText(locale, 'Waiting on children', '等待子任务'),
+      tone: 'accent'
+    }
+  }
   if (ws.activeAgentCount > 0) {
     return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
   }
@@ -172,6 +182,9 @@ function formatAgentPlainStatus(
   }
   switch (agent.state) {
     case 'working':
+      if (agent.waitingOnChildren === true) {
+        return { text: pickText(locale, 'Waiting on children', '等待子任务'), tone: 'accent' }
+      }
       return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
     case 'blocked':
       return { text: pickText(locale, 'Waiting on You', '等你确认'), tone: 'danger' }
@@ -412,6 +425,14 @@ function renderCurrentChatCard(
               locale,
               `No progress for ${formatDuration(selected.idleMs, locale)} — may be stalled`,
               `已经 ${formatDuration(selected.idleMs, locale)} 没有新动静，可能卡住了`
+            )}
+          </Text>
+        ) : selected.state === 'working' && selected.waitingOnChildren === true ? (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              `Waiting for ${Math.max(1, selected.waitingChildCount ?? 1)} child task(s) (${formatDuration(selected.idleMs ?? selected.elapsedMs, locale)} elapsed)`,
+              `正在等待 ${Math.max(1, selected.waitingChildCount ?? 1)} 个子任务回报（已等 ${formatDuration(selected.idleMs ?? selected.elapsedMs, locale)}）`
             )}
           </Text>
         ) : null}

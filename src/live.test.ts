@@ -501,8 +501,10 @@ test('live collector: joins inbox verdicts, caches settled worker-show, picks st
     assert.equal(snap1.workspaces.length, 1)
     const ws = snap1.workspaces[0]!
     assert.equal(ws.isFocused, true)
-    assert.equal(ws.stalledCount, 1)
-    assert.equal(ws.agents[0]?.stallLevel, 'danger')
+    assert.equal(ws.stalledCount, 0)
+    assert.equal(ws.agents[0]?.stallLevel, 'none')
+    assert.equal(ws.agents[0]?.waitingOnChildren, true)
+    assert.equal(ws.agents[0]?.waitingChildCount, 1)
     assert.equal(ws.agents[0]?.promptSnippet?.includes(fakeKey), false)
     assert.equal(ws.agents[0]?.toolInputSnippet?.includes('syntheticval123'), false)
 
@@ -514,8 +516,8 @@ test('live collector: joins inbox verdicts, caches settled worker-show, picks st
     assert.equal(settled.stageAssessment.confidence, 'exact')
     assert.equal(ws.latestVerdict, 'BLOCK')
     assert.equal(snap1.hermesProcesses.length, 1)
-    assert.equal(snap1.statusBarTone, 'danger')
-    assert.match(snap1.statusBarText, /demo-app · Stalled 125s/)
+    assert.equal(snap1.statusBarTone, 'accent')
+    assert.match(snap1.statusBarText, /demo-app · Waiting on 1 child task/)
 
     // Second collection reuses settled worker-show cache
     const callsBeforeSecond = showCalls.length
@@ -1693,6 +1695,638 @@ test('v2.4.1 live collector + panel: backfills main-chat model/effort and redact
     assert.equal(isolatedAgy?.modelSource, undefined)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('v2.4.2 waiting-on-children false stall suppression: healthy children suppress, danger child surfaces, terminal children resume, and cross-workspace isolation holds', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_100_000_000
+  const stages = makeSampleStages('en')
+
+  function makeScenarioRunner(opts: {
+    worktrees: Array<Record<string, unknown>>
+    workers: Array<Record<string, unknown>>
+    workerShows?: Record<string, Record<string, unknown>>
+  }): LiveCommandRunner {
+    return {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { stdout: JSON.stringify({ ok: true, result: { worktrees: opts.worktrees } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers: opts.workers } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const dispatchId = args[3]!
+          const custom = opts.workerShows?.[dispatchId]
+          const base = opts.workers.find((w) => w.dispatchId === dispatchId) ?? {}
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                dispatchId,
+                taskId: base.taskId ?? `task_${dispatchId}`,
+                state: base.state ?? 'ready',
+                stage: 'input_accepted',
+                liveness: base.liveness ?? 'live',
+                workspace: base.workspace ?? null,
+                ...custom
+              }
+            })
+          }
+        }
+        throw new Error(`unexpected command: ${bin} ${args.join(' ')}`)
+      }
+    }
+  }
+
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-v242-runs-'))
+  try {
+    // Case 1: 2 healthy active live child dispatches suppress false stall (both danger & warning parent idle) in EN & ZH
+    const healthyChildRunner = (parentIdleMs: number) =>
+      makeScenarioRunner({
+        worktrees: [
+          {
+            worktreeId: 'repo1::/tmp/demo-app',
+            repoId: 'repo1',
+            repo: 'demo-app',
+            displayName: 'demo-app',
+            path: '/tmp/demo-app',
+            branch: 'main',
+            status: 'working',
+            isActive: true,
+            isMainWorktree: true,
+            workspaceKind: 'worktree',
+            childWorktreeIds: ['repo1::/tmp/demo-app/child-1', 'repo1::/tmp/demo-app/child-2'],
+            agents: [
+              {
+                paneKey: 'pane-parent',
+                orcaSessionId: 'sess-parent',
+                agentType: 'antigravity',
+                state: 'working',
+                conversationName: 'Coordinator',
+                stateStartedAt: now - parentIdleMs - 10_000,
+                updatedAt: now - parentIdleMs,
+                children: []
+              }
+            ]
+          },
+          {
+            worktreeId: 'repo1::/tmp/demo-app/child-1',
+            repoId: 'repo1',
+            repo: 'demo-app',
+            displayName: 'child-1',
+            path: '/tmp/demo-app/child-1',
+            branch: 'feat/child-1',
+            status: 'working',
+            isActive: false,
+            isMainWorktree: false,
+            workspaceKind: 'worktree',
+            childWorktreeIds: [],
+            agents: [
+              {
+                paneKey: 'pane-c1',
+                orcaSessionId: 'sess-c1',
+                agentType: 'antigravity',
+                state: 'working',
+                stateStartedAt: now - 30_000,
+                updatedAt: now - 10_000,
+                children: []
+              }
+            ]
+          },
+          {
+            worktreeId: 'repo1::/tmp/demo-app/child-2',
+            repoId: 'repo1',
+            repo: 'demo-app',
+            displayName: 'child-2',
+            path: '/tmp/demo-app/child-2',
+            branch: 'feat/child-2',
+            status: 'working',
+            isActive: false,
+            isMainWorktree: false,
+            workspaceKind: 'worktree',
+            childWorktreeIds: [],
+            agents: [
+              {
+                paneKey: 'pane-c2',
+                orcaSessionId: 'sess-c2',
+                agentType: 'codex',
+                state: 'working',
+                stateStartedAt: now - 25_000,
+                updatedAt: now - 8_000,
+                children: []
+              }
+            ]
+          }
+        ],
+        workers: [
+          {
+            dispatchId: 'disp_c1',
+            taskId: 'task_c1',
+            state: 'ready',
+            liveness: 'live',
+            agent: 'antigravity/gemini-2.5-pro',
+            workspace: 'repo1::/tmp/demo-app/child-1'
+          },
+          {
+            dispatchId: 'disp_c2',
+            taskId: 'task_c2',
+            state: 'running',
+            liveness: 'live',
+            agent: 'codex/gpt-5',
+            workspace: 'repo1::/tmp/demo-app/child-2'
+          }
+        ]
+      })
+
+    for (const parentIdleMs of [95_000, 135_000]) {
+      clearLiveCollectorCache()
+      const snapEn = await collectLiveMonitorSnapshot({
+        focusedWorkspaceId: 'repo1::/tmp/demo-app',
+        stages,
+        locale: 'en',
+        runner: healthyChildRunner(parentIdleMs),
+        orcaBin: 'orca',
+        nowMs: now,
+        stageRunsDir: runsDir
+      })
+      const parentWsEn = snapEn.workspaces.find((w) => w.worktreeId === 'repo1::/tmp/demo-app')
+      assert.ok(parentWsEn)
+      assert.equal(parentWsEn.stalledCount, 0)
+      assert.equal(parentWsEn.agents[0]?.stallLevel, 'none')
+      assert.equal(parentWsEn.agents[0]?.waitingOnChildren, true)
+      assert.equal(parentWsEn.agents[0]?.waitingChildCount, 2)
+      assert.equal(snapEn.statusBarTone, 'accent')
+      assert.equal(snapEn.statusBarText, 'demo-app · Waiting on 2 child tasks')
+
+      const snapZh = await collectLiveMonitorSnapshot({
+        focusedWorkspaceId: 'repo1::/tmp/demo-app',
+        stages,
+        locale: 'zh',
+        runner: healthyChildRunner(parentIdleMs),
+        orcaBin: 'orca',
+        nowMs: now,
+        stageRunsDir: runsDir
+      })
+      assert.equal(snapZh.statusBarTone, 'accent')
+      assert.equal(snapZh.statusBarText, 'demo-app · 等待 2 个子任务')
+    }
+
+    // Case 2: danger-stalled child does NOT suppress parent alarm (and child never suppresses itself)
+    clearLiveCollectorCache()
+    const dangerChildRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'repo1::/tmp/demo-app',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'demo-app',
+          path: '/tmp/demo-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: ['repo1::/tmp/demo-app/child-1', 'repo1::/tmp/demo-app/child-2'],
+          agents: [
+            {
+              paneKey: 'pane-parent',
+              orcaSessionId: 'sess-parent',
+              agentType: 'antigravity',
+              state: 'working',
+              stateStartedAt: now - 150_000,
+              updatedAt: now - 135_000,
+              children: []
+            }
+          ]
+        },
+        {
+          worktreeId: 'repo1::/tmp/demo-app/child-1',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'child-1',
+          path: '/tmp/demo-app/child-1',
+          branch: 'feat/child-1',
+          status: 'working',
+          isActive: false,
+          isMainWorktree: false,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-c1',
+              orcaSessionId: 'sess-c1',
+              agentType: 'antigravity',
+              state: 'working',
+              updatedAt: now - 10_000,
+              children: []
+            }
+          ]
+        },
+        {
+          worktreeId: 'repo1::/tmp/demo-app/child-2',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'child-2',
+          path: '/tmp/demo-app/child-2',
+          branch: 'feat/child-2',
+          status: 'working',
+          isActive: false,
+          isMainWorktree: false,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-c2',
+              orcaSessionId: 'sess-c2',
+              agentType: 'codex',
+              state: 'working',
+              updatedAt: now - 130_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_c1',
+          taskId: 'task_c1',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'antigravity/gemini-2.5-pro',
+          workspace: 'repo1::/tmp/demo-app/child-1'
+        },
+        {
+          dispatchId: 'disp_c2',
+          taskId: 'task_c2',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-2'
+        }
+      ]
+    })
+
+    const dangerSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/demo-app',
+      stages,
+      locale: 'en',
+      runner: dangerChildRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const dangerParentWs = dangerSnap.workspaces.find((w) => w.worktreeId === 'repo1::/tmp/demo-app')
+    const dangerChildWs = dangerSnap.workspaces.find(
+      (w) => w.worktreeId === 'repo1::/tmp/demo-app/child-2'
+    )
+    assert.ok(dangerParentWs)
+    assert.ok(dangerChildWs)
+    assert.equal(dangerChildWs.stalledCount, 1)
+    assert.equal(dangerChildWs.agents[0]?.stallLevel, 'danger')
+    assert.equal(dangerChildWs.agents[0]?.waitingOnChildren, undefined)
+    assert.equal(dangerParentWs.stalledCount, 1)
+    assert.equal(dangerParentWs.agents[0]?.stallLevel, 'danger')
+    assert.equal(dangerParentWs.agents[0]?.waitingOnChildren, undefined)
+    assert.equal(dangerParentWs.agents[0]?.waitingChildCount, undefined)
+    assert.equal(dangerSnap.statusBarTone, 'danger')
+    assert.equal(dangerSnap.statusBarText, 'demo-app · Stalled 135s')
+
+    // Case 3: exited / succeeded / terminal / settled children do NOT suppress parent alarm
+    clearLiveCollectorCache()
+    const terminalChildrenRunner = makeScenarioRunner({
+      worktrees: [
+        {
+          worktreeId: 'repo1::/tmp/demo-app',
+          repoId: 'repo1',
+          repo: 'demo-app',
+          displayName: 'demo-app',
+          path: '/tmp/demo-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: ['repo1::/tmp/demo-app/child-done'],
+          agents: [
+            {
+              paneKey: 'pane-parent',
+              orcaSessionId: 'sess-parent',
+              agentType: 'antigravity',
+              state: 'working',
+              stateStartedAt: now - 150_000,
+              updatedAt: now - 135_000,
+              children: []
+            }
+          ]
+        }
+      ],
+      workers: [
+        {
+          dispatchId: 'disp_term_1',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_2',
+          state: 'failed',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_3',
+          state: 'cancelled',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_4',
+          state: 'stopped',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_5',
+          state: 'error',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_6',
+          state: 'done',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_7',
+          state: 'exited',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_8',
+          state: 'ready',
+          liveness: 'live',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        },
+        {
+          dispatchId: 'disp_term_9',
+          state: 'running',
+          liveness: 'unknown',
+          agent: 'codex/gpt-5',
+          workspace: 'repo1::/tmp/demo-app/child-done'
+        }
+      ],
+      workerShows: {
+        disp_term_8: { state: 'ready', stage: 'settled', liveness: 'live' }
+      }
+    })
+
+    const terminalSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo1::/tmp/demo-app',
+      stages,
+      locale: 'en',
+      runner: terminalChildrenRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const terminalWs = terminalSnap.workspaces[0]
+    assert.ok(terminalWs)
+    assert.equal(terminalWs.stalledCount, 1)
+    assert.equal(terminalWs.agents[0]?.stallLevel, 'danger')
+    assert.equal(terminalWs.agents[0]?.waitingOnChildren, undefined)
+    assert.equal(terminalWs.agents[0]?.waitingChildCount, undefined)
+    assert.equal(terminalSnap.statusBarTone, 'danger')
+    assert.equal(terminalSnap.statusBarText, 'demo-app · Stalled 135s')
+
+    // Case 4: cross-workspace isolation (healthy children in workspace B never suppress workspace A;
+    // and when workspace B is focused while workspace A is genuinely danger-stalled, status bar surfaces A's stall)
+    clearLiveCollectorCache()
+    const makeCrossWorkspaceRunner = (focusedRepo: 'alpha' | 'beta') =>
+      makeScenarioRunner({
+        worktrees: [
+          {
+            worktreeId: 'repoA::/tmp/alpha',
+            repoId: 'repoA',
+            repo: 'alpha',
+            displayName: 'alpha',
+            path: '/tmp/alpha',
+            branch: 'main',
+            status: 'working',
+            isActive: focusedRepo === 'alpha',
+            isMainWorktree: true,
+            workspaceKind: 'worktree',
+            childWorktreeIds: [],
+            agents: [
+              {
+                paneKey: 'pane-alpha',
+                orcaSessionId: 'sess-alpha',
+                agentType: 'antigravity',
+                state: 'working',
+                stateStartedAt: now - 150_000,
+                updatedAt: now - 135_000,
+                children: []
+              }
+            ]
+          },
+          {
+            worktreeId: 'repoB::/tmp/beta',
+            repoId: 'repoB',
+            repo: 'beta',
+            displayName: 'beta',
+            path: '/tmp/beta',
+            branch: 'main',
+            status: 'working',
+            isActive: focusedRepo === 'beta',
+            isMainWorktree: true,
+            workspaceKind: 'worktree',
+            childWorktreeIds: ['repoB::/tmp/beta/child-1', 'repoB::/tmp/beta/child-2'],
+            agents: [
+              {
+                paneKey: 'pane-beta',
+                orcaSessionId: 'sess-beta',
+                agentType: 'antigravity',
+                state: 'working',
+                stateStartedAt: now - 150_000,
+                updatedAt: now - 130_000,
+                children: []
+              }
+            ]
+          }
+        ],
+        workers: [
+          {
+            dispatchId: 'disp_b1',
+            taskId: 'task_b1',
+            state: 'ready',
+            liveness: 'live',
+            agent: 'antigravity/gemini-2.5-pro',
+            workspace: 'repoB::/tmp/beta/child-1'
+          },
+          {
+            dispatchId: 'disp_b2',
+            taskId: 'task_b2',
+            state: 'running',
+            liveness: 'live',
+            agent: 'codex/gpt-5',
+            workspace: 'repoB::/tmp/beta/child-2'
+          }
+        ]
+      })
+
+    const crossAlphaSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repoA::/tmp/alpha',
+      stages,
+      locale: 'en',
+      runner: makeCrossWorkspaceRunner('alpha'),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const wsAlpha = crossAlphaSnap.workspaces.find((w) => w.worktreeId === 'repoA::/tmp/alpha')
+    const wsBeta = crossAlphaSnap.workspaces.find((w) => w.worktreeId === 'repoB::/tmp/beta')
+    assert.ok(wsAlpha)
+    assert.ok(wsBeta)
+    assert.equal(wsAlpha.stalledCount, 1)
+    assert.equal(wsAlpha.agents[0]?.stallLevel, 'danger')
+    assert.equal(wsAlpha.agents[0]?.waitingOnChildren, undefined)
+    assert.equal(wsBeta.stalledCount, 0)
+    assert.equal(wsBeta.agents[0]?.stallLevel, 'none')
+    assert.equal(wsBeta.agents[0]?.waitingOnChildren, true)
+    assert.equal(wsBeta.agents[0]?.waitingChildCount, 2)
+    assert.equal(crossAlphaSnap.statusBarTone, 'danger')
+    assert.equal(crossAlphaSnap.statusBarText, 'alpha · Stalled 135s')
+
+    // When beta is focused while alpha is genuinely danger-stalled, status bar surfaces alpha's stall
+    clearLiveCollectorCache()
+    const crossBetaSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repoB::/tmp/beta',
+      stages,
+      locale: 'en',
+      runner: makeCrossWorkspaceRunner('beta'),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(crossBetaSnap.statusBarTone, 'danger')
+    assert.equal(crossBetaSnap.statusBarText, 'alpha · Stalled 135s')
+
+    // Case 5 (same-workspace / folder workspace): healthy child worker suppresses parent false stall,
+    // while danger-stalled child worker in same workspace surfaces both child & parent alarms
+    const makeSameWorkspaceRunner = (childIdleMs: number) =>
+      makeScenarioRunner({
+        worktrees: [
+          {
+            worktreeId: 'folder:demo-bot',
+            repoId: 'folder-workspace:demo-bot',
+            repo: 'demo-bot',
+            displayName: 'demo-bot',
+            path: '/tmp/demo-bot',
+            branch: '',
+            status: 'working',
+            isActive: true,
+            isMainWorktree: true,
+            workspaceKind: 'folder',
+            childWorktreeIds: [],
+            agents: [
+              {
+                paneKey: 'pane-main-bot',
+                orcaSessionId: 'sess-main-bot',
+                agentType: 'antigravity',
+                state: 'working',
+                conversationName: 'Main Bot',
+                stateStartedAt: now - 150_000,
+                updatedAt: now - 135_000,
+                children: []
+              },
+              {
+                paneKey: 'pane-child-bot',
+                orcaSessionId: 'sess-child-bot',
+                agentType: 'codex',
+                state: 'working',
+                prompt: 'Your task ID is: task_same_1\n=== TASK ===\nRun helper',
+                stateStartedAt: now - childIdleMs - 5_000,
+                updatedAt: now - childIdleMs,
+                children: []
+              }
+            ]
+          }
+        ],
+        workers: [
+          {
+            dispatchId: 'disp_same_1',
+            taskId: 'task_same_1',
+            state: 'ready',
+            liveness: 'live',
+            agent: 'codex/gpt-5',
+            terminal: 'pane-child-bot',
+            workspace: 'folder:demo-bot'
+          }
+        ]
+      })
+
+    clearLiveCollectorCache()
+    const sameHealthySnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'folder:demo-bot',
+      stages,
+      locale: 'en',
+      runner: makeSameWorkspaceRunner(10_000),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const sameHealthyWs = sameHealthySnap.workspaces[0]
+    assert.ok(sameHealthyWs)
+    const sameHealthyMain = sameHealthyWs.agents.find((a) => a.paneKey === 'pane-main-bot')
+    const sameHealthyChild = sameHealthyWs.agents.find((a) => a.paneKey === 'pane-child-bot')
+    assert.equal(sameHealthyWs.stalledCount, 0)
+    assert.equal(sameHealthyMain?.stallLevel, 'none')
+    assert.equal(sameHealthyMain?.waitingOnChildren, true)
+    assert.equal(sameHealthyMain?.waitingChildCount, 1)
+    assert.equal(sameHealthyChild?.stallLevel, 'none')
+    assert.equal(sameHealthyChild?.waitingOnChildren, undefined)
+    assert.equal(sameHealthySnap.statusBarTone, 'accent')
+    assert.equal(sameHealthySnap.statusBarText, 'demo-bot · Waiting on 1 child task')
+
+    clearLiveCollectorCache()
+    const sameDangerSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'folder:demo-bot',
+      stages,
+      locale: 'en',
+      runner: makeSameWorkspaceRunner(130_000),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const sameDangerWs = sameDangerSnap.workspaces[0]
+    assert.ok(sameDangerWs)
+    const sameDangerMain = sameDangerWs.agents.find((a) => a.paneKey === 'pane-main-bot')
+    const sameDangerChild = sameDangerWs.agents.find((a) => a.paneKey === 'pane-child-bot')
+    assert.equal(sameDangerWs.stalledCount, 2)
+    assert.equal(sameDangerMain?.stallLevel, 'danger')
+    assert.equal(sameDangerMain?.waitingOnChildren, undefined)
+    assert.equal(sameDangerChild?.stallLevel, 'danger')
+    assert.equal(sameDangerChild?.waitingOnChildren, undefined)
+    assert.equal(sameDangerSnap.statusBarTone, 'danger')
+    assert.equal(sameDangerSnap.statusBarText, 'demo-bot · Stalled 135s')
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
     clearLiveCollectorCache()
   }
 })

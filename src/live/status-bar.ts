@@ -78,6 +78,43 @@ function pickMostStalledAgent(workspace: LiveWorkspaceView): LiveAgentSession | 
   return worst
 }
 
+function pickWaitingOnChildrenAgent(workspace: LiveWorkspaceView): LiveAgentSession | null {
+  let best: LiveAgentSession | null = null
+  for (const agent of workspace.agents) {
+    if (
+      agent.state !== 'working' ||
+      agent.stallLevel !== 'none' ||
+      agent.waitingOnChildren !== true
+    ) {
+      continue
+    }
+    if (
+      best === null ||
+      (agent.waitingChildCount ?? 0) > (best.waitingChildCount ?? 0) ||
+      ((agent.waitingChildCount ?? 0) === (best.waitingChildCount ?? 0) &&
+        (agent.idleMs ?? 0) > (best.idleMs ?? 0))
+    ) {
+      best = agent
+    }
+  }
+  return best
+}
+
+function pickOtherDangerStalledWorkspace(
+  workspaces: readonly LiveWorkspaceView[]
+): { workspace: LiveWorkspaceView; agent: LiveAgentSession } | null {
+  let best: { workspace: LiveWorkspaceView; agent: LiveAgentSession } | null = null
+  for (const ws of workspaces) {
+    if (ws.isFocused || ws.stalledCount === 0) continue
+    const worst = pickMostStalledAgent(ws)
+    if (!worst || worst.stallLevel !== 'danger') continue
+    if (best === null || (worst.idleMs ?? 0) > (best.agent.idleMs ?? 0)) {
+      best = { workspace: ws, agent: worst }
+    }
+  }
+  return best
+}
+
 function pickPrimaryActiveAgent(workspace: LiveWorkspaceView): LiveAgentSession | null {
   return (
     workspace.agents.find((a) => a.state === 'working') ??
@@ -143,6 +180,43 @@ export function formatLiveStatusBar(
         locale,
         `${focused.displayName} has ${focused.waitingCount} session(s) waiting for confirmation — click to open Live Monitor`,
         `${focused.displayName} 有 ${focused.waitingCount} 个会话等待人工确认 — 点击打开实时监控`
+      )
+    }
+  }
+
+  const waitingOnChildrenAgent = pickWaitingOnChildrenAgent(focused)
+  if (waitingOnChildrenAgent) {
+    const otherDangerStalled = pickOtherDangerStalledWorkspace(snapshot.workspaces)
+    if (otherDangerStalled) {
+      const otherShort = truncateWorkspaceLabel(
+        otherDangerStalled.workspace.displayName ||
+          otherDangerStalled.workspace.repo ||
+          pickText(locale, 'Project', '项目')
+      )
+      const secs = Math.max(90, Math.floor((otherDangerStalled.agent.idleMs ?? 90_000) / 1000))
+      return {
+        text: pickText(locale, `${otherShort} · Stalled ${secs}s`, `${otherShort} · 停滞 ${secs}s`),
+        tone: 'danger',
+        tooltip: pickText(
+          locale,
+          `${otherDangerStalled.workspace.displayName} has a stalled session (${secs}s without progress, 90-120s stall alert) — click to open Live Monitor`,
+          `${otherDangerStalled.workspace.displayName} 存在停滞会话（已连续 ${secs} 秒无新进展，触发 90–120 秒假死提醒） — 点击打开实时监控`
+        )
+      }
+    }
+
+    const childCount = Math.max(1, waitingOnChildrenAgent.waitingChildCount ?? 1)
+    return {
+      text: pickText(
+        locale,
+        `${wsShort} · Waiting on ${childCount} child ${childCount === 1 ? 'task' : 'tasks'}`,
+        `${wsShort} · 等待 ${childCount} 个子任务`
+      ),
+      tone: 'accent',
+      tooltip: pickText(
+        locale,
+        `${focused.displayName} is waiting on ${childCount} active child ${childCount === 1 ? 'task' : 'tasks'} — click to open Live Monitor`,
+        `${focused.displayName} 正在等待 ${childCount} 个活跃子任务回报 — 点击打开实时监控`
       )
     }
   }

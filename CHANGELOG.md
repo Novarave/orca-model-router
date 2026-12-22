@@ -4,6 +4,20 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.2] - 2026-12-22
+
+### Suppress False Stall Alarms When Waiting on Healthy Live Child Tasks / 修复等待活跃子任务时的假停滞误报
+- **Workspace-Scoped Child Health Cross-Check (`src/live/types.ts`, `src/live/collector.ts`, `src/live/status-bar.ts`)**:
+  - Added optional backward-compatible `waitingOnChildren` and `waitingChildCount` fields to `LiveAgentSession`.
+  - When a `working` parent session crosses the 90–120s idle stall threshold while waiting on `>= 1` healthy active live child dispatch in its own workspace (`liveness === 'live'`, non-terminal active state, `stage !== 'settled'`, and zero `danger`-stalled mapped child workspace agents), suppresses the false stall (`stallLevel = 'none'`, `waitingOnChildren = true`, `waitingChildCount = N`), omits it from `stalledCount`, and renders a calm bilingual status bar label (`Waiting on N child tasks` / `等待 N 个子任务`) whenever no other workspace is genuinely stalled.
+  - Immediately resumes normal stall detection as soon as all child tasks settle/exit or any active child workspace hits `danger` stall, with strict workspace isolation.
+  - 当处于 `working` 状态的父会话因等待当前项目内健康活跃子任务（`liveness === 'live'`、非终态且无 `danger` 停滞子工作区）而超过 90–120 秒无输出时，自动抑制假停滞告警、不计入 `stalledCount`，并在状态栏显示温和的「等待 N 个子任务」文案；一旦子任务全部结束或任一子工作区出现 `danger` 停滞，立即恢复正常停滞检测。
+- **Calm Waiting Badge & Hint in Live Monitor (`src/panel/view-live.tsx`)**:
+  - Displays a calm `Waiting on children` / `等待子任务` (`accent` tone) badge on the workspace summary header (when `stalledCount === 0`) and main chat card (preserving fixed column widths at `420px`) plus a calm hint line (`Waiting for N child task(s) (... elapsed)` / `正在等待 N 个子任务回报（已等 ...）`), while leaving red stall alerts completely unchanged for genuinely stalled sessions.
+  - 在实时监控项目概览徽章与主聊天卡片中展示温和的「等待子任务」徽章（保持 420px 固定列宽对齐）与「正在等待 N 个子任务回报（已等 ...）」提示行，真停滞会话的红色告警样式保持不变。
+
+---
+
 ## [2.4.1] - 2026-12-22
 
 ### Panel Header Version Badge & Patch-Versioning Policy / 面板顶栏版本徽章与版本递增规范
