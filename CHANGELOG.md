@@ -4,6 +4,20 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.4] - 2026-12-22
+
+### Concrete Date+Time Quota Resets & Antigravity Model-Family Bucket Isolation / 全渠道具体日期时间重置显示与 Antigravity 模型组分桶精准匹配
+- **Unified Concrete Date+Time Formatting (`src/domain/quota.ts`, `src/panel/view-secondary.tsx`)**:
+  - Replaced upstream raw English `resetDescription` passthrough (`"9:10 PM"`, `"Sun 7:36 AM"`) and English-unit countdowns (`"4d 22h"`, `"~3h"`) with localized concrete local-timezone 24-hour date+time strings across all subscription windows, per-model buckets, reset credit expiry (`resetCreditsNextExpiresAt`), and Hermes re-sign-in / recovery hints (`12月28日 07:36` / `2027年1月2日 07:36` in ZH; `Dec 28, 07:36` / `2027-01-02 07:36` in EN).
+  - Added `parseFallbackResetTimestamp` supporting ISO / 4-digit-year dates, English relative countdowns (`"in 4d 22h"`, `"4 days, 23 hours"`, `"5h 12m"`, `"45m"`), and weekday/time descriptions (`"9:10 PM"`, `"Sun 7:36 AM"`, `"Monday 14:00"`) whenever `resetsAt` is absent.
+  - 将 Codex、Claude、Antigravity 窗口/分桶、重置券到期与 Hermes 重登/恢复时间统一升级为本地时区具体日期+24小时制时间（中文同一年 `12月28日 07:36`、跨年 `2027年1月2日 07:36`；英文同一年 `Dec 28, 07:36`、跨年 `2027-01-02 07:36`），无 `resetsAt` 时自动解析英文描述/倒计时，彻底消除中文界面英文残留与重复标签。
+- **Antigravity Model-Family Bucket Matching & Partial Exhaustion UI (`src/domain/quota.ts`, `src/panel/view-stages.tsx`, `src/panel/view-secondary.tsx`)**:
+  - Added `matchAntigravityModelBuckets`, `evaluateModelQuota`, and `summarizeProviderQuotaExhaustion` so `antigravity` models match strictly their own bucket family (`claude`/`opus`/`sonnet`/`haiku`/`gpt` → `Claude/GPT` buckets; `gemini`/`neon`/`carbon`/`helium`/`hydrogen`/`orchestrator` → `Gemini` buckets) without cross-group or top-level window contamination.
+  - Distinguished partial model-group exhaustion (e.g. `Claude and GPT models` at 100% while `Gemini Models` still has 66% remaining with `provider.status === "ok"`) from full channel exhaustion across the header pill, Stages risk alerts, and Status top circuit-breaker callout naming the exact exhausted group (`Antigravity (Claude and GPT models)`), highlighting exhausted buckets (`usedPercent >= 100`) in danger tone while preserving fixed column alignment.
+  - 新增 Antigravity 按目标模型家族精准匹配分桶（`Claude/GPT` 与 `Gemini` 组互不连坐污染）；在顶栏胶囊、阶段页提醒与状态页顶部熔断提示中区分部分模型组耗尽与全部耗尽并精确指明耗尽组名（如 `Antigravity (Claude and GPT models)`），逐桶列表中 `usedPercent >= 100` 的桶用危险色标出，其余正常桶保持正常色并严守固定列宽对齐。
+
+---
+
 ## [2.4.3] - 2026-12-22
 
 ### Elastic `>=2` Build Concurrency Rule & 1–7 Parallel-Task Dispatch Simulator / 弹性 ≥2 路并发规则与派发模拟器 1–7 路

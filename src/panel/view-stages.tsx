@@ -29,6 +29,7 @@ import {
   coerceEffortForModel,
   computeHeaderQuotaSummary,
   evaluateCrossFamilyWarnings,
+  evaluateModelQuota,
   generateStageNote,
   getAutoNoteHint,
   getEffortOptionsForModel,
@@ -37,6 +38,7 @@ import {
   isConfigAllEmpty,
   pickText,
   type ModelOption,
+  type ProviderQuotaInfo,
   type RouterSnapshot,
   type RoutingConfig,
   type StageId,
@@ -241,7 +243,11 @@ export function renderPanelHeader(
   dirty: boolean
 ): OrcaNode {
   const statusBadge = getSyncStatusBadge(saving, dirty, snapshot.diagnostics.syncState, locale)
-  const quotaSummary = computeHeaderQuotaSummary(snapshot.diagnostics, locale)
+  const quotaSummary = computeHeaderQuotaSummary(
+    snapshot.diagnostics,
+    locale,
+    snapshot.diagnostics.checkedAt
+  )
   return (
     <Stack gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -583,6 +589,24 @@ function renderBlankOnboardingCallout(
   )
 }
 
+function findQuotaProviderForModel(
+  providers: readonly ProviderQuotaInfo[],
+  modelId: string
+): ProviderQuotaInfo | null {
+  const parts = modelId.trim().toLowerCase().split('/').filter(Boolean)
+  if (parts.length < 2) return null
+  const prefix = parts[0]!
+  const normalizedPrefix = prefix.replace(/[-_]/g, '')
+  for (const provider of providers) {
+    const key = provider.providerKey.trim().toLowerCase()
+    const normalizedKey = key.replace(/[-_]/g, '')
+    if (key === prefix || normalizedKey === normalizedPrefix) {
+      return provider
+    }
+  }
+  return null
+}
+
 function renderMergedRiskCallout(
   snapshot: RouterSnapshot,
   draft: RoutingConfig,
@@ -611,6 +635,42 @@ function renderMergedRiskCallout(
       source: 'route_alert',
       message: alert.message
     })
+  }
+
+  const quotaProviders = snapshot.diagnostics.accountQuotas?.providers ?? []
+  if (quotaProviders.length > 0) {
+    const seenQuotaAlerts = new Set<string>()
+    for (const stageId of STAGE_ORDER) {
+      for (const entry of draft.stages[stageId].models) {
+        const provider = findQuotaProviderForModel(quotaProviders, entry.model)
+        if (!provider) continue
+        const evalRes = evaluateModelQuota(provider, entry.model)
+        if (!evalRes.isExhausted) continue
+        const groupNames = Array.from(
+          new Set(
+            evalRes.matchedBuckets
+              .filter((bucket) => bucket.usedPercent >= 100 || bucket.remainingPercent <= 0)
+              .map((bucket) => (bucket.group?.trim() || bucket.label.trim()).trim())
+              .filter(Boolean)
+          )
+        )
+        const targetLabel =
+          groupNames.length > 0
+            ? `${provider.displayName} (${groupNames.join(', ')})`
+            : provider.displayName
+        if (seenQuotaAlerts.has(targetLabel)) continue
+        seenQuotaAlerts.add(targetLabel)
+        merged.push({
+          severity: 'warning',
+          source: 'route_alert',
+          message: pickText(
+            locale,
+            `${targetLabel} quota exhausted; configured models in this group will fail over in pool.`,
+            `${targetLabel} 额度已耗尽，该分组已配模型将自动顺延兜底。`
+          )
+        })
+      }
+    }
   }
 
   if (merged.length === 0) {

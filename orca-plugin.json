@@ -3,7 +3,7 @@
   "publisher": "novarave",
   "id": "model-router",
   "name": "Multi-Model Dynamic Router",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "description": "Global 4-stage multi-model routing panel (Plan / Build / Review / Ops) with blank-guided setup, EN/ZH bilingual UI, live route monitor, Hermes session model lookup, stage-dispatch failover runner, official Antigravity effort mapping, multi-provider quota overview, auto-generated stage notes, and safe atomic global rule sync.",
   "author": {
     "name": "Novarave",

@@ -1707,7 +1707,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.3')
+  assert.equal(PLUGIN_VERSION, '2.4.4')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1778,7 +1778,7 @@ test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, ap
   })
   try {
     await ui.settled()
-    assert.ok(ui.find({ type: 'Badge', text: 'v2.4.3' }))
+    assert.ok(ui.find({ type: 'Badge', text: `v${PLUGIN_VERSION}` }))
 
     await ui.select({ label: 'Navigation' }, 'memory')
     await ui.select({ label: 'Stage' }, 'build')
@@ -1831,5 +1831,289 @@ test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, ap
     assert.deepEqual(ui.refusals, [])
   } finally {
     await ui.unmount()
+  }
+})
+
+test('v2.4.4 quota concrete date+time formatting across all channels and Antigravity partial vs full bucket exhaustion UI (EN & ZH)', async () => {
+  // Local timezone-safe reference: Tue 2026-12-22 17:11:00
+  const nowMs = new Date(2026, 11, 22, 17, 11, 0, 0).getTime()
+  const resetSameYearMs = new Date(2026, 11, 28, 7, 36, 0, 0).getTime()
+  const creditCrossYearMs = new Date(2027, 0, 2, 7, 36, 0, 0).getTime()
+
+  const cfgGeminiOnly = createEmptyConfig('en', nowMs)
+  cfgGeminiOnly.stages.build.models = [{ model: 'antigravity/gemini-4-neon', effort: 'high' }]
+  cfgGeminiOnly.stages.review.models = [{ model: 'codex/gpt-5', effort: 'high' }]
+
+  const partialQuotas: OrcaAccountQuotaSnapshot = {
+    fetchState: 'ok',
+    checkedAt: nowMs,
+    hiddenUnconfiguredCount: 0,
+    providers: [
+      {
+        providerKey: 'antigravity',
+        displayName: 'Antigravity',
+        status: 'ok',
+        statusLabel: 'OK',
+        planType: 'Pro',
+        session: null,
+        weekly: null,
+        monthly: null,
+        prepaidBalance: null,
+        resetCreditsAvailable: 2,
+        resetCreditsNextExpiresAt: creditCrossYearMs,
+        buckets: [
+          {
+            label: 'Claude and GPT models · 5h',
+            group: 'Claude and GPT models',
+            windowName: '5h',
+            usedPercent: 100,
+            remainingPercent: 0,
+            windowMinutes: 300,
+            resetsAt: resetSameYearMs,
+            resetDescription: 'Sun 7:36 AM'
+          },
+          {
+            label: 'Gemini Models · 5h',
+            group: 'Gemini Models',
+            windowName: '5h',
+            usedPercent: 34,
+            remainingPercent: 66,
+            windowMinutes: 300,
+            resetsAt: null,
+            resetDescription: 'in 4d 22h'
+          }
+        ],
+        updatedAt: nowMs
+      },
+      {
+        providerKey: 'codex',
+        displayName: 'Codex',
+        status: 'ok',
+        statusLabel: 'OK',
+        planType: 'Plus',
+        session: {
+          usedPercent: 20,
+          remainingPercent: 80,
+          windowMinutes: 300,
+          resetsAt: null,
+          resetDescription: '9:10 PM'
+        },
+        weekly: {
+          usedPercent: 40,
+          remainingPercent: 60,
+          windowMinutes: 10080,
+          resetsAt: null,
+          resetDescription: 'Sun 7:36 AM'
+        },
+        monthly: null,
+        prepaidBalance: null,
+        resetCreditsAvailable: null,
+        resetCreditsNextExpiresAt: null,
+        buckets: [],
+        updatedAt: nowMs
+      }
+    ]
+  }
+
+  const hermesAccounts: HermesAccountHealth[] = [
+    {
+      label: 'acct #1',
+      provider: 'relay',
+      status: 'rate_limited',
+      active: false,
+      reSignInHint: '~6d',
+      recoverHint: '~3h'
+    },
+    {
+      label: 'acct #2',
+      provider: 'relay',
+      status: 'ok',
+      active: true
+    }
+  ]
+
+  // 1) Partial exhaustion: Gemini-only build stage has zero false exhaustion alert; header pill is warning
+  const makePartialSnap = (config: RoutingConfig): RouterSnapshot => {
+    const base = makeSnapshot({
+      config,
+      syncState: 'synced_global',
+      discoveredModels: SAMPLE_DISCOVERED,
+      accountQuotas: partialQuotas,
+      hermesDetected: true,
+      hermesAccounts
+    })
+    base.diagnostics.checkedAt = nowMs
+    return base
+  }
+
+  const uiPartial = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () => makePartialSnap(cfgGeminiOnly)
+      }
+    })
+  })
+  try {
+    await uiPartial.settled()
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.4' }))
+
+    // Header pill reflects partial limit (warning, NOT red exhausted)
+    const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
+    assert.ok(headerPillEn)
+    assert.equal(headerPillEn.props.tone, 'warning')
+
+    // Stages tab: Gemini-only config is NOT falsely flagged as exhausted
+    assert.equal(uiPartial.find({ text: /Antigravity \(Claude and GPT models\) quota exhausted/ }), null)
+
+    // Status tab (EN): top callout names Antigravity (Claude and GPT models) with warning tone;
+    // concrete date+time rendered across windows, buckets, reset credits, and Hermes hints
+    await uiPartial.select({ label: 'Navigation' }, 'status')
+    assert.ok(uiPartial.find({ text: /Partial Model Pool Exhausted/ }))
+    assert.ok(uiPartial.find({ text: /Antigravity \(Claude and GPT models\) exhausted/ }))
+    assert.ok(uiPartial.find({ text: 'Resets Dec 28, 07:36' }))
+    assert.ok(uiPartial.find({ text: 'Resets Dec 27, 15:11' }))
+    assert.ok(uiPartial.find({ text: 'Resets Dec 22, 21:10' }))
+    assert.ok(uiPartial.find({ text: 'Resets Dec 27, 07:36' }))
+    assert.ok(uiPartial.find({ text: /Expires 2027-01-02 07:36/ }))
+    assert.ok(uiPartial.find({ text: /Re-sign in: Dec 28, 17:11/ }))
+    assert.ok(uiPartial.find({ text: /Recovers Dec 22, 20:11/ }))
+
+    // Exhausted bucket uses danger tone on both label & badge; healthy Gemini bucket stays normal & success
+    const exhaustedBucketText = uiPartial.find({
+      type: 'Text',
+      text: 'Claude and GPT models · 5h'
+    })
+    assert.equal(exhaustedBucketText?.props.tone, 'danger')
+    const healthyBucketText = uiPartial.find({ type: 'Text', text: 'Gemini Models · 5h' })
+    assert.equal(healthyBucketText?.props.tone, undefined)
+    const healthyBucketBadge = uiPartial.find({ type: 'Badge', text: '66% left' })
+    assert.equal(healthyBucketBadge?.props.tone, 'success')
+    const exhaustedBucketBadge = uiPartial.find({ type: 'Badge', text: '0% left' })
+    assert.equal(exhaustedBucketBadge?.props.tone, 'danger')
+
+    // Strict EN fixed column alignment preserved
+    const statusTreeEn = findTabSubtree(uiPartial.tree(), 'status')
+    assert.equal(
+      findParentBoxOf(statusTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Partial Limit')
+        ?.props?.width,
+      92
+    )
+    assert.equal(
+      findParentBoxOf(statusTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === '66% left')
+        ?.props?.width,
+      92
+    )
+
+    // Switch live to ZH: concrete Chinese dates everywhere, ZERO English countdown/time residue, ZERO duplicate "重置 重置"
+    await uiPartial.press({ type: 'Button', text: '中文' })
+    const headerPillZh = uiPartial.find({ type: 'Button', text: /1 项部分耗尽/ })
+    assert.ok(headerPillZh)
+    assert.equal(headerPillZh.props.tone, 'warning')
+
+    assert.ok(uiPartial.find({ text: /部分模型组额度耗尽/ }))
+    assert.ok(uiPartial.find({ text: /部分模型组耗尽：Antigravity \(Claude and GPT models\)/ }))
+    assert.ok(uiPartial.find({ text: '12月28日 07:36 重置' }))
+    assert.ok(uiPartial.find({ text: '12月27日 15:11 重置' }))
+    assert.ok(uiPartial.find({ text: '12月22日 21:10 重置' }))
+    assert.ok(uiPartial.find({ text: '12月27日 07:36 重置' }))
+    assert.ok(uiPartial.find({ text: /2027年1月2日 07:36 过期/ }))
+    assert.ok(uiPartial.find({ text: /预计重登：12月28日 17:11/ }))
+    assert.ok(uiPartial.find({ text: /12月22日 20:11 恢复/ }))
+
+    const statusTreeZh = findTabSubtree(uiPartial.tree(), 'status')
+    const statusZhJson = JSON.stringify(statusTreeZh)
+    assert.equal(statusZhJson.includes('Sun 7:36 AM'), false)
+    assert.equal(statusZhJson.includes('9:10 PM'), false)
+    assert.equal(statusZhJson.includes('4d 22h'), false)
+    assert.equal(statusZhJson.includes('~6d'), false)
+    assert.equal(statusZhJson.includes('~3h'), false)
+    assert.equal(statusZhJson.includes('重置 重置'), false)
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === '部分耗尽')
+        ?.props?.width,
+      76
+    )
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === '余 66%')
+        ?.props?.width,
+      76
+    )
+
+    assert.deepEqual(uiPartial.errors, [])
+    assert.deepEqual(uiPartial.warnings, [])
+    assert.deepEqual(uiPartial.refusals, [])
+  } finally {
+    await uiPartial.unmount()
+  }
+
+  // 2) Stages tab accurately flags Antigravity (Claude and GPT models) when a Claude model IS configured
+  const cfgWithClaude = createEmptyConfig('en', nowMs)
+  cfgWithClaude.stages.plan.models = [{ model: 'antigravity/claude-sonnet-5-5', effort: 'high' }]
+  cfgWithClaude.stages.build.models = [{ model: 'antigravity/gemini-4-neon', effort: 'high' }]
+  cfgWithClaude.stages.review.models = [{ model: 'codex/gpt-5', effort: 'high' }]
+
+  const uiClaudeAlert = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () => makePartialSnap(cfgWithClaude)
+      }
+    })
+  })
+  try {
+    await uiClaudeAlert.settled()
+    assert.ok(
+      uiClaudeAlert.find({
+        text: /Antigravity \(Claude and GPT models\) quota exhausted/
+      })
+    )
+    assert.deepEqual(uiClaudeAlert.errors, [])
+  } finally {
+    await uiClaudeAlert.unmount()
+  }
+
+  // 3) Full Antigravity exhaustion (all buckets 100%) renders danger top circuit-breaker callout
+  const fullQuotas: OrcaAccountQuotaSnapshot = {
+    ...partialQuotas,
+    providers: [
+      {
+        ...partialQuotas.providers[0]!,
+        status: 'rate_limited',
+        statusLabel: 'Rate Limited',
+        buckets: partialQuotas.providers[0]!.buckets.map((bucket) => ({
+          ...bucket,
+          usedPercent: 100,
+          remainingPercent: 0
+        }))
+      }
+    ]
+  }
+  const uiFull = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () => {
+          const snap = makeSnapshot({
+            config: cfgGeminiOnly,
+            syncState: 'synced_global',
+            accountQuotas: fullQuotas
+          })
+          snap.diagnostics.checkedAt = nowMs
+          return snap
+        }
+      }
+    })
+  })
+  try {
+    await uiFull.settled()
+    const headerDanger = uiFull.find({ type: 'Button', text: /1 Exhausted/ })
+    assert.ok(headerDanger)
+    assert.equal(headerDanger.props.tone, 'danger')
+    await uiFull.select({ label: 'Navigation' }, 'status')
+    const callout = uiFull.find({ type: 'Callout', title: 'Quota Circuit Breaker Active' })
+    assert.ok(callout)
+    assert.equal(callout.props.tone, 'danger')
+    assert.ok(uiFull.find({ text: /Antigravity \(Claude and GPT models, Gemini Models\)/ }))
+    assert.deepEqual(uiFull.errors, [])
+  } finally {
+    await uiFull.unmount()
   }
 })

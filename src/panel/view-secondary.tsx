@@ -21,18 +21,20 @@ import {
   STAGE_ORDER,
   anyStageUsesHermes,
   computeSyncSectionSummary,
+  formatAbsoluteDateTime,
   formatFamilyLabel,
   formatQuotaPercent,
   formatQuotaResetText,
   formatQuotaWindowLabel,
-  formatRelativeCountdown,
   getEffortLabel,
   getProviderQuotaStatusLabel,
   getStageTitle,
+  parseFallbackResetTimestamp,
   pickText,
   providerQuotaStatusTone,
   quotaRemainingTone,
   resolveStageRoute,
+  summarizeProviderQuotaExhaustion,
   type ModelOption,
   type ProviderQuotaInfo,
   type ProviderQuotaWindow,
@@ -289,17 +291,24 @@ function renderOrcaProviderQuotaCard(
   if (provider.weekly) windows.push({ kind: 'weekly', win: provider.weekly })
   if (provider.monthly) windows.push({ kind: 'monthly', win: provider.monthly })
 
-  const statusText = getProviderQuotaStatusLabel(provider.status, locale)
+  const exhaustion = summarizeProviderQuotaExhaustion(provider)
+  const isPartialExhausted = exhaustion.state === 'partial_exhausted'
+  const isAllExhausted = exhaustion.state === 'all_exhausted'
+  const statusText =
+    isPartialExhausted && provider.status === 'ok'
+      ? pickText(locale, 'Partial Limit', '部分耗尽')
+      : getProviderQuotaStatusLabel(provider.status, locale)
+  const statusTone =
+    isPartialExhausted && provider.status === 'ok'
+      ? 'warning'
+      : providerQuotaStatusTone(provider.status)
   const creditExpiry =
     provider.resetCreditsNextExpiresAt !== null
-      ? formatRelativeCountdown(provider.resetCreditsNextExpiresAt, nowMs, locale, 'expire')
+      ? formatQuotaResetText(provider.resetCreditsNextExpiresAt, null, nowMs, locale, 'expire')
       : null
   const planColWidth = getQuotaPlanColWidth(locale)
   const statusColWidth = getQuotaStatusColWidth(locale)
-  const hasCircuitBreakerCondition =
-    provider.status === 'rate_limited' ||
-    windows.some(({ win }) => win.remainingPercent <= 0) ||
-    provider.buckets.some((bucket) => bucket.remainingPercent <= 0)
+  const hasCircuitBreakerCondition = isPartialExhausted || isAllExhausted
   const isStale = isQuotaSnapshotStale(provider.updatedAt, nowMs, provider.status)
   const staleAgeText =
     isStale && typeof provider.updatedAt === 'number'
@@ -327,7 +336,7 @@ function renderOrcaProviderQuotaCard(
             </Box>
           ) : null}
           <Box width={statusColWidth} shrink={false} align="end">
-            <Badge tone={providerQuotaStatusTone(provider.status)}>{statusText}</Badge>
+            <Badge tone={statusTone}>{statusText}</Badge>
           </Box>
         </Box>
       </Row>
@@ -386,6 +395,10 @@ function renderOrcaProviderQuotaCard(
             {pickText(locale, 'Model Pool Quotas', '分模型池额度')}
           </Text>
           {provider.buckets.map((bucket, idx) => {
+            const bucketExhausted = bucket.usedPercent >= 100 || bucket.remainingPercent <= 0
+            const bucketTone = bucketExhausted
+              ? 'danger'
+              : quotaRemainingTone(bucket.remainingPercent)
             const bucketReset = formatQuotaResetText(
               bucket.resetsAt,
               bucket.resetDescription,
@@ -396,10 +409,16 @@ function renderOrcaProviderQuotaCard(
               <Stack key={`${provider.providerKey}-bucket-${idx}`} gap="none">
                 <Row justify="between" align="center" gap="xs">
                   <Box grow={true} minWidth={0}>
-                    <Text size="xs">{bucket.label}</Text>
+                    <Text
+                      size="xs"
+                      tone={bucketExhausted ? 'danger' : undefined}
+                      weight={bucketExhausted ? 'medium' : undefined}
+                    >
+                      {bucket.label}
+                    </Text>
                   </Box>
                   <Box width={statusColWidth} shrink={false} align="end">
-                    <Badge tone={quotaRemainingTone(bucket.remainingPercent)}>
+                    <Badge tone={bucketTone}>
                       {pickText(
                         locale,
                         `${formatQuotaPercent(bucket.remainingPercent)} left`,
@@ -420,12 +439,18 @@ function renderOrcaProviderQuotaCard(
       ) : null}
 
       {hasCircuitBreakerCondition ? (
-        <Text size="xs" tone="warning">
-          {pickText(
-            locale,
-            'Circuit breaker active: stage-dispatch auto-skips exhausted or rate-limited buckets and fails over.',
-            '熔断保护生效：额度耗尽或限流时 stage-dispatch 自动跳过并顺延兜底。'
-          )}
+        <Text size="xs" tone={isAllExhausted ? 'danger' : 'warning'}>
+          {isPartialExhausted
+            ? pickText(
+                locale,
+                `Circuit breaker active (partial): ${exhaustion.targetLabel} exhausted; remaining model pools stay available and stage-dispatch auto-skips exhausted groups.`,
+                `部分模型组熔断：${exhaustion.targetLabel} 已耗尽，其余模型组仍可用；stage-dispatch 自动跳过已耗尽组并顺延兜底。`
+              )
+            : pickText(
+                locale,
+                `Circuit breaker active: ${exhaustion.targetLabel} exhausted; stage-dispatch auto-skips exhausted or rate-limited buckets and fails over.`,
+                `熔断保护生效：${exhaustion.targetLabel} 额度已耗尽或限流，stage-dispatch 自动跳过并顺延兜底。`
+              )}
         </Text>
       ) : null}
 
@@ -568,6 +593,54 @@ export function renderStatusTab(params: {
               </Box>
             ) : accountQuotas && accountQuotas.providers.length > 0 ? (
               <Stack gap="xs">
+                {(() => {
+                  const partialTargets: string[] = []
+                  const fullTargets: string[] = []
+                  for (const provider of accountQuotas.providers) {
+                    const summary = summarizeProviderQuotaExhaustion(provider)
+                    if (summary.state === 'partial_exhausted') {
+                      partialTargets.push(summary.targetLabel)
+                    } else if (summary.state === 'all_exhausted') {
+                      fullTargets.push(summary.targetLabel)
+                    }
+                  }
+                  if (partialTargets.length === 0 && fullTargets.length === 0) {
+                    return null
+                  }
+                  const hasFull = fullTargets.length > 0
+                  return (
+                    <Callout
+                      tone={hasFull ? 'danger' : 'warning'}
+                      icon={hasFull ? 'error' : 'warning'}
+                      title={
+                        hasFull
+                          ? pickText(locale, 'Quota Circuit Breaker Active', '额度熔断保护已触发')
+                          : pickText(locale, 'Partial Model Pool Exhausted', '部分模型组额度耗尽')
+                      }
+                    >
+                      <Stack gap="none">
+                        {partialTargets.length > 0 ? (
+                          <Text size="xs">
+                            {pickText(
+                              locale,
+                              `Partial group limit: ${partialTargets.join('; ')} exhausted (other model pools remain available).`,
+                              `部分模型组耗尽：${partialTargets.join('；')} 已耗尽（其余模型组仍可用）。`
+                            )}
+                          </Text>
+                        ) : null}
+                        {fullTargets.length > 0 ? (
+                          <Text size="xs">
+                            {pickText(
+                              locale,
+                              `Fully exhausted: ${fullTargets.join('; ')} (auto-skipped by stage-dispatch).`,
+                              `全部模型组耗尽：${fullTargets.join('；')}（stage-dispatch 自动跳过）。`
+                            )}
+                          </Text>
+                        ) : null}
+                      </Stack>
+                    </Callout>
+                  )
+                })()}
                 {accountQuotas.providers.map((provider) =>
                   renderOrcaProviderQuotaCard(provider, nowMs, locale)
                 )}
@@ -709,23 +782,56 @@ export function renderStatusTab(params: {
                     : account.label
                   const hints: string[] = []
                   if (account.active) hints.push(pickText(locale, 'Active', '当前活跃'))
-                  if (account.reSignInHint) {
-                    hints.push(
-                      pickText(
-                        locale,
-                        `Re-sign in: ${account.reSignInHint}`,
-                        `预计重登：${account.reSignInHint}`
+                  if (account.expiresAtMs || account.reSignInHint) {
+                    const reSignInTs =
+                      typeof account.expiresAtMs === 'number' &&
+                      Number.isFinite(account.expiresAtMs) &&
+                      account.expiresAtMs > 0
+                        ? account.expiresAtMs
+                        : account.reSignInHint
+                          ? parseFallbackResetTimestamp(account.reSignInHint, nowMs)
+                          : null
+                    const formattedReSignIn =
+                      reSignInTs !== null ? formatAbsoluteDateTime(reSignInTs, nowMs, locale) : null
+                    if (formattedReSignIn) {
+                      hints.push(
+                        pickText(
+                          locale,
+                          `Re-sign in: ${formattedReSignIn}`,
+                          `预计重登：${formattedReSignIn}`
+                        )
                       )
-                    )
+                    } else if (account.reSignInHint) {
+                      hints.push(
+                        pickText(
+                          locale,
+                          `Re-sign in: ${account.reSignInHint}`,
+                          `预计重登：${account.reSignInHint}`
+                        )
+                      )
+                    }
                   }
                   if (account.recoverHint) {
-                    hints.push(
-                      pickText(
-                        locale,
-                        `Recovers in ${account.recoverHint}`,
-                        `预计 ${account.recoverHint} 后恢复`
+                    const recoverTs = parseFallbackResetTimestamp(account.recoverHint, nowMs)
+                    const formattedRecover =
+                      recoverTs !== null ? formatAbsoluteDateTime(recoverTs, nowMs, locale) : null
+                    if (formattedRecover) {
+                      hints.push(
+                        pickText(
+                          locale,
+                          `Recovers ${formattedRecover}`,
+                          `${formattedRecover} 恢复`
+                        )
                       )
-                    )
+                    } else {
+                      hints.push(
+                        pickText(
+                          locale,
+                          `Recovers in ${account.recoverHint}`,
+                          `预计 ${account.recoverHint} 后恢复`
+                        )
+                      )
+                    }
                   }
 
                   return (
