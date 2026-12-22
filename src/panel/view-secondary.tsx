@@ -571,6 +571,34 @@ export function renderStatusTab(params: {
           description={quotaDescription}
         >
           <Stack gap="xs">
+            {(() => {
+              const lastSyncedAt =
+                typeof accountQuotas?.checkedAt === 'number' &&
+                Number.isFinite(accountQuotas.checkedAt) &&
+                accountQuotas.checkedAt > 0
+                  ? accountQuotas.checkedAt
+                  : typeof diagnostics.checkedAt === 'number' &&
+                      Number.isFinite(diagnostics.checkedAt) &&
+                      diagnostics.checkedAt > 0
+                    ? diagnostics.checkedAt
+                    : null
+              return lastSyncedAt !== null ? (
+                <Row gap="xs" align="center" wrap={true}>
+                  <Text size="xs" muted={true}>
+                    {pickText(
+                      locale,
+                      'Auto-synced every 3m · Last synced',
+                      '每 3 分钟自动同步 · 上次同步'
+                    )}
+                  </Text>
+                  <RelativeTime at={lastSyncedAt} format="short" muted={true} />
+                </Row>
+              ) : (
+                <Text size="xs" muted={true}>
+                  {pickText(locale, 'Auto-synced every 3m', '每 3 分钟自动同步')}
+                </Text>
+              )
+            })()}
             {accountQuotas?.fetchState === 'unavailable' ? (
               <Box border={true} radius="md" padding="xs" gap="xs">
                 <Row justify="between" align="center" gap="xs">

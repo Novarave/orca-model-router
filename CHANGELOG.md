@@ -4,6 +4,26 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.5] - 2026-12-22
+
+### 3-Minute Auto Quota Sync, Live Codex/Antigravity Quota Recovery & OpenCode Review Failover Fixes / 3 分钟后台自动同步额度、Codex/Antigravity 实时额度探测与 OpenCode 审核容错修复
+- **3-Minute Automatic Background Quota Sync (`src/worker/handlers.ts`, `src/worker.ts`, `src/panel/view-secondary.tsx`)**:
+  - Added a background 3-minute periodic quota refresh loop in the plugin worker (with overlap guard and clean teardown on deactivate) so provider snapshots stay fresh automatically without manual clicks, while displaying the 3-minute auto-sync cadence alongside the manual refresh button in the **Status** tab.
+  - 插件后台新增每 3 分钟自动静默刷新各渠道额度的定时循环（带防重入锁与卸载自动清理），并在「状态」页展示每 3 分钟自动同步节奏，无需手动频繁刷新即可保持最新额度快照。
+- **Direct Live Codex OAuth Quota Probe & Reset-Card Instant Recovery (`src/storage/probes-accounts.ts`, `bin/stage-dispatch.py`)**:
+  - Added direct live Codex usage verification against `https://chatgpt.com/backend-api/wham/usage` using local `~/.codex/auth.json` credentials (strict regular-file/no-symlink/size guard, zero tokens or PII persisted/logged) whenever cached `orca account list` Codex data is stale (>3 minutes) or reports `100%` used / `rate_limited`, eliminating false `quota_preflight` skips immediately after spending a Codex reset credit card.
+  - Paired with direct `agy usage --json` fallback & multi-group bucket aggregation (tightened to the 3-minute freshness window `ANTIGRAVITY_STALE_MS = 180_000`) so Antigravity and Codex preflight both reflect real-time quota recovery.
+  - 新增直连官方 `https://chatgpt.com/backend-api/wham/usage` 的 Codex 实时额度校验（仅本地只读 `~/.codex/auth.json`、严防软链与大文件、零令牌/PII 落盘或打印），当 `orca account list` 缓存超过 3 分钟或显示 `100%` / `rate_limited` 时自动实时复核，彻底解决使用 Codex 重置券恢复满额后仍被误判 `quota_preflight` 跳过的问题；同时与 `agy usage --json` 直连兜底及多分桶聚合对齐 3 分钟新鲜度窗口。
+- **Non-Contagious Header Summary & Per-Model Independent Quota Badges (`src/domain/quota.ts`, `src/panel/view-stages.tsx`)**:
+  - Refined header quota summaries and per-model badges in **Stages** so each model displays its own matched quota status independently without letting one exhausted model group or provider contaminate healthy sibling models.
+  - 优化顶栏额度汇总与「阶段分配」页逐模型独立额度徽章：每个模型严格按自身归属渠道/模型组独立显示状态，单个耗尽分组不再连坐污染其他健康模型。
+- **OpenCode Read-Only Review Worktree Binding & Balance-Exhaustion Detection (`bin/stage-dispatch.py`)**:
+  - Expanded `_QUOTA_PHRASE_PAT` to recognize `"Insufficient user balance"` / `"top up your user balance"` and similar provider billing messages as `quota` (0s circuit-breaker failover) instead of generic `exit_error`.
+  - Added `readonly_ok` handling in `_resolve_cli_workdir` so read-only review dispatches (`--stage review` or `--mode readonly`) with `--name <worktree>` bind directly to `--repo` instead of falsely skipping OpenCode with `unisolated_opencode`, while preserving strict write-mode worktree isolation.
+  - 扩展 `_QUOTA_PHRASE_PAT` 以精准识别 `"Insufficient user balance"` / `"top up your user balance"` 等余额不足报错为 `quota`（触发 0 秒熔断顺延而非误归为 `exit_error`）；在 `_resolve_cli_workdir` 中为只读审核（`--stage review` 或 `--mode readonly`）支持带 `--name` 时直接绑定 `--repo` 执行，避免误报 `unisolated_opencode` 跳过，同时完整保留写入模式的 worktree 隔离护栏。
+
+---
+
 ## [2.4.4] - 2026-12-22
 
 ### Concrete Date+Time Quota Resets & Antigravity Model-Family Bucket Isolation / 全渠道具体日期时间重置显示与 Antigravity 模型组分桶精准匹配

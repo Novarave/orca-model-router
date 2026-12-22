@@ -5,6 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  AGY_STALE_THRESHOLD_MS,
+  AUTO_QUOTA_SYNC_INTERVAL_MS,
+  CODEX_STALE_THRESHOLD_MS,
+  invokeCodexUsageProbe,
+  parseCodexWhamUsageOutput,
+  refreshAccountQuotas,
+  setCodexUsageRunnerForTest
+} from './storage/probes-accounts'
+import {
   BACKUP_SUFFIX,
   CORRUPT_BACKUP_PREFIX,
   MANAGED_BLOCK_END,
@@ -2302,4 +2311,228 @@ print("PY_STAGE_DISPATCH_AGY_OK")
     timeout: 15_000
   })
   assert.ok(out.includes('PY_STAGE_DISPATCH_AGY_OK'))
+})
+
+test('parseCodexWhamUsageOutput parses 5h/7d windows, clears spent reset credits, resolves rate_limited, and strips PII', () => {
+  assert.equal(AUTO_QUOTA_SYNC_INTERVAL_MS, 180_000)
+  assert.equal(CODEX_STALE_THRESHOLD_MS, 180_000)
+  assert.equal(AGY_STALE_THRESHOLD_MS, 180_000)
+
+  const now = 1797938877000
+  const fakeEmail = ['codex-user', 'example.test'].join('@')
+  const fakeAccountId = 'acct_synthetic_99999'
+  const fakeUserId = 'user_synthetic_88888'
+
+  const whamPayload = JSON.stringify({
+    user_id: fakeUserId,
+    account_id: fakeAccountId,
+    email: fakeEmail,
+    plan_type: 'plus',
+    rate_limit: {
+      allowed: true,
+      limit_reached: false,
+      primary_window: {
+        used_percent: 5,
+        limit_window_seconds: 18000,
+        reset_after_seconds: 17669,
+        reset_at: 1797956546
+      },
+      secondary_window: {
+        used_percent: 1,
+        limit_window_seconds: 604800,
+        reset_after_seconds: 604469,
+        reset_at: 1798543346
+      }
+    },
+    rate_limit_reset_credits: {
+      available_count: 0,
+      next_expires_at: null
+    }
+  })
+
+  const existingWithCredits = {
+    providerKey: 'codex',
+    displayName: 'Codex',
+    status: 'rate_limited' as const,
+    statusLabel: 'Rate Limited',
+    planType: 'Pro',
+    session: {
+      usedPercent: 100,
+      remainingPercent: 0,
+      windowMinutes: 300,
+      resetsAt: now + 60_000,
+      resetDescription: null
+    },
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: 2,
+    resetCreditsNextExpiresAt: now + 86_400_000,
+    buckets: [],
+    updatedAt: now - 600_000
+  }
+
+  const parsed = parseCodexWhamUsageOutput(whamPayload, 'en', now, existingWithCredits)
+  assert.ok(parsed)
+  assert.equal(parsed.providerKey, 'codex')
+  assert.equal(parsed.status, 'ok')
+  assert.equal(parsed.statusLabel, 'OK')
+  assert.equal(parsed.planType, 'Plus')
+  assert.equal(parsed.updatedAt, now)
+  assert.equal(parsed.session?.usedPercent, 5)
+  assert.equal(parsed.session?.remainingPercent, 95)
+  assert.equal(parsed.session?.windowMinutes, 300)
+  assert.equal(parsed.session?.resetsAt, 1797956546 * 1000)
+  assert.equal(parsed.weekly?.usedPercent, 1)
+  assert.equal(parsed.weekly?.remainingPercent, 99)
+  assert.equal(parsed.weekly?.windowMinutes, 10080)
+  assert.equal(parsed.weekly?.resetsAt, 1798543346 * 1000)
+  // Reset card spent (available_count === 0) must clear stale existing.resetCreditsAvailable
+  assert.equal(parsed.resetCreditsAvailable, null)
+  assert.equal(parsed.resetCreditsNextExpiresAt, null)
+
+  // Strict PII stripping
+  const serialized = JSON.stringify(parsed)
+  assert.equal(serialized.includes(fakeEmail), false)
+  assert.equal(serialized.includes(fakeAccountId), false)
+  assert.equal(serialized.includes(fakeUserId), false)
+
+  // limit_reached: true -> rate_limited with localized label, reset_after_seconds fallback, and positive reset credits
+  const limitedPayload = JSON.stringify({
+    plan_type: 'pro',
+    rate_limit: {
+      allowed: false,
+      limit_reached: true,
+      primary_window: {
+        used_percent: 42,
+        limit_window_seconds: 18000,
+        reset_after_seconds: 1200
+      }
+    },
+    rate_limit_reset_credits: {
+      available_count: 3,
+      next_expires_at: 1799000000
+    }
+  })
+  const parsedLimitedZh = parseCodexWhamUsageOutput(limitedPayload, 'zh', now)
+  assert.ok(parsedLimitedZh)
+  assert.equal(parsedLimitedZh.status, 'rate_limited')
+  assert.equal(parsedLimitedZh.statusLabel, '限流')
+  assert.equal(parsedLimitedZh.session?.resetsAt, now + 1200 * 1000)
+  assert.equal(parsedLimitedZh.resetCreditsAvailable, 3)
+  assert.equal(parsedLimitedZh.resetCreditsNextExpiresAt, 1799000000 * 1000)
+})
+
+test('Codex live fallback recovers stale rate_limited snapshot in collectAccountQuotas and refreshAccountQuotas', async () => {
+  const now = 1797938877000
+  const cfgWithCodex = makeSampleConfig('en', now)
+  const staleRateLimitedOrca = JSON.stringify({
+    ok: true,
+    result: {
+      rateLimits: {
+        codex: {
+          provider: 'codex',
+          status: 'rate_limited',
+          planType: 'plus',
+          session: { usedPercent: 100, windowMinutes: 300 },
+          weekly: { usedPercent: 100, windowMinutes: 10080 },
+          rateLimitResetCredits: { availableCount: 1, nextExpiresAt: now + 86_400_000 },
+          updatedAt: now - 30_000
+        }
+      }
+    }
+  })
+  const liveRecoveredWham = JSON.stringify({
+    plan_type: 'plus',
+    rate_limit: {
+      allowed: true,
+      limit_reached: false,
+      primary_window: {
+        used_percent: 0,
+        limit_window_seconds: 18000,
+        reset_after_seconds: 18000
+      },
+      secondary_window: {
+        used_percent: 0,
+        limit_window_seconds: 604800,
+        reset_after_seconds: 604800
+      }
+    },
+    rate_limit_reset_credits: {
+      available_count: 0,
+      next_expires_at: null
+    }
+  })
+
+  try {
+    let codexCalls = 0
+    setAccountQuotaRunnerForTest(async () => staleRateLimitedOrca)
+    setCodexUsageRunnerForTest(async () => {
+      codexCalls += 1
+      return liveRecoveredWham
+    })
+
+    // 1) Even without forceRefresh, rate_limited status triggers live Codex fallback immediately
+    const snap = await collectAccountQuotas(cfgWithCodex, { now })
+    assert.equal(codexCalls, 1)
+    assert.equal(snap.fetchState, 'ok')
+    const codex = snap.providers.find((p) => p.providerKey === 'codex')
+    assert.ok(codex)
+    assert.equal(codex.status, 'ok')
+    assert.equal(codex.session?.usedPercent, 0)
+    assert.equal(codex.session?.remainingPercent, 100)
+    assert.equal(codex.resetCreditsAvailable, null)
+    assert.equal(codex.updatedAt, now)
+
+    // 2) refreshAccountQuotas({ forceRefresh: true }) re-invokes live Codex runner and recovers cache
+    clearAccountQuotaCache()
+    const refreshed = await refreshAccountQuotas({ forceRefresh: true, now: now + 10_000 })
+    assert.equal(codexCalls, 2)
+    assert.equal(refreshed, true)
+
+    // 3) When orca account list fails but live Codex succeeds, fetchState upgrades to 'ok'
+    clearAccountQuotaCache()
+    setAccountQuotaRunnerForTest(async () => {
+      throw new Error('orca cli unavailable')
+    })
+    const upgraded = await collectAccountQuotas(cfgWithCodex, { now: now + 20_000 })
+    assert.equal(upgraded.fetchState, 'ok')
+    assert.equal(upgraded.providers.length, 1)
+    assert.equal(upgraded.providers[0]!.providerKey, 'codex')
+    assert.equal(upgraded.providers[0]!.status, 'ok')
+  } finally {
+    setAccountQuotaRunnerForTest(null)
+    setCodexUsageRunnerForTest(null)
+    clearAccountQuotaCache()
+  }
+})
+
+test('invokeCodexUsageProbe without ~/.codex/auth.json avoids sync TDZ ReferenceError across consecutive calls', async () => {
+  const prevRouterHome = process.env.ORCA_MODEL_ROUTER_HOME
+  const prevHome = process.env.HOME
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-router-codex-tdz-'))
+  try {
+    process.env.ORCA_MODEL_ROUTER_HOME = tempHome
+    process.env.HOME = tempHome
+    setCodexUsageRunnerForTest(null)
+    clearAccountQuotaCache()
+
+    const first = await invokeCodexUsageProbe()
+    assert.equal(first, null)
+
+    const second = await invokeCodexUsageProbe()
+    assert.equal(second, null)
+
+    const [c1, c2] = await Promise.all([invokeCodexUsageProbe(), invokeCodexUsageProbe()])
+    assert.equal(c1, null)
+    assert.equal(c2, null)
+  } finally {
+    if (prevRouterHome === undefined) delete process.env.ORCA_MODEL_ROUTER_HOME
+    else process.env.ORCA_MODEL_ROUTER_HOME = prevRouterHome
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    setCodexUsageRunnerForTest(null)
+    clearAccountQuotaCache()
+    fs.rmSync(tempHome, { recursive: true, force: true })
+  }
 })

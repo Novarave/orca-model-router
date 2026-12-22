@@ -27,6 +27,7 @@ import {
   computeSyncSectionSummary,
   configsEqual,
   createEmptyConfig,
+  evaluateConfiguredModelQuota,
   evaluateCrossFamilyWarnings,
   evaluateModelQuota,
   formatAbsoluteDateTime,
@@ -665,7 +666,7 @@ test('v2.4.1 version single source of truth: PLUGIN_VERSION dynamically matches 
     version: string
   }
   assert.equal(PLUGIN_VERSION, manifest.version)
-  assert.equal(PLUGIN_VERSION, '2.4.4')
+  assert.equal(PLUGIN_VERSION, '2.4.5')
   assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
   const versionSource = fs.readFileSync(path.join(repoRoot, 'src', 'version.ts'), 'utf8')
   assert.ok(versionSource.includes('orca-plugin.json'))
@@ -909,4 +910,298 @@ test('v2.4.4 Antigravity model-family bucket matching isolates Gemini from exhau
   assert.ok(headerFullEn)
   assert.equal(headerFullEn.tone, 'danger')
   assert.equal(headerFullEn.exhaustedCount, 1)
+})
+
+test('v2.4.5 non-contagious header quota summary and per-model evaluateConfiguredModelQuota isolation (EN & ZH)', () => {
+  const nowMs = new Date(2026, 11, 22, 19, 0, 0, 0).getTime()
+
+  const codexExhausted: ProviderQuotaInfo = {
+    providerKey: 'codex',
+    displayName: 'Codex',
+    status: 'rate_limited',
+    statusLabel: 'Rate Limited',
+    planType: 'Plus',
+    session: {
+      usedPercent: 100,
+      remainingPercent: 0,
+      windowMinutes: 300,
+      resetsAt: nowMs + 3_600_000,
+      resetDescription: null
+    },
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [],
+    updatedAt: nowMs
+  }
+
+  const agyMixed: ProviderQuotaInfo = {
+    providerKey: 'antigravity',
+    displayName: 'Antigravity',
+    status: 'ok',
+    statusLabel: 'OK',
+    planType: 'Pro',
+    session: null,
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [
+      {
+        label: 'Claude and GPT models · 5h',
+        group: 'Claude and GPT models',
+        windowName: '5h',
+        usedPercent: 100,
+        remainingPercent: 0,
+        windowMinutes: 300,
+        resetsAt: nowMs + 7_200_000,
+        resetDescription: null
+      },
+      {
+        label: 'Gemini Models · 5h',
+        group: 'Gemini Models',
+        windowName: '5h',
+        usedPercent: 44,
+        remainingPercent: 56,
+        windowMinutes: 300,
+        resetsAt: nowMs + 7_200_000,
+        resetDescription: null
+      }
+    ],
+    updatedAt: nowMs
+  }
+
+  const claudeOkNoBreakdown: ProviderQuotaInfo = {
+    providerKey: 'claude',
+    displayName: 'Claude',
+    status: 'ok',
+    statusLabel: 'OK',
+    planType: 'Max',
+    session: null,
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [],
+    updatedAt: nowMs
+  }
+
+  const openCodeGoOk: ProviderQuotaInfo = {
+    providerKey: 'opencode-go',
+    displayName: 'OpenCode Go',
+    status: 'ok',
+    statusLabel: 'OK',
+    planType: 'Go',
+    session: {
+      usedPercent: 25,
+      remainingPercent: 75,
+      windowMinutes: 300,
+      resetsAt: nowMs + 3_600_000,
+      resetDescription: null
+    },
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [],
+    updatedAt: nowMs
+  }
+
+  const mixedDiag = {
+    checkedAt: nowMs,
+    accountQuotas: {
+      fetchState: 'ok' as const,
+      hiddenUnconfiguredCount: 0,
+      checkedAt: nowMs,
+      providers: [codexExhausted, agyMixed, claudeOkNoBreakdown, openCodeGoOk]
+    },
+    hermesAccounts: [
+      { label: 'acct #1', provider: 'google-ai-ultra', status: 'ok' as const, active: true }
+    ],
+    hermesPoolSummary: '1/1 OK',
+    hermesQuotaSummary: '85% left'
+  }
+
+  // 1) Header summary: Codex exhausted while Antigravity/others remain available
+  const headerEn = computeHeaderQuotaSummary(mixedDiag, 'en', nowMs)
+  assert.ok(headerEn)
+  assert.equal(headerEn.tone, 'danger')
+  assert.equal(headerEn.exhaustedCount, 1)
+  assert.equal(headerEn.label, '● Codex Exhausted · Others OK')
+
+  const headerZh = computeHeaderQuotaSummary(mixedDiag, 'zh', nowMs)
+  assert.ok(headerZh)
+  assert.equal(headerZh.tone, 'danger')
+  assert.equal(headerZh.exhaustedCount, 1)
+  assert.equal(headerZh.label, '● Codex 耗尽 · 其余可用')
+
+  // 2) Multiple exhausted + others available
+  const headerMultiWithOthersEn = computeHeaderQuotaSummary(
+    {
+      ...mixedDiag,
+      accountQuotas: {
+        ...mixedDiag.accountQuotas,
+        providers: [
+          codexExhausted,
+          { ...claudeOkNoBreakdown, status: 'rate_limited' },
+          agyMixed
+        ]
+      },
+      hermesAccounts: [],
+      hermesQuotaSummary: null
+    },
+    'en',
+    nowMs
+  )
+  assert.equal(headerMultiWithOthersEn?.label, '● 2 Exhausted · Others OK')
+  const headerMultiWithOthersZh = computeHeaderQuotaSummary(
+    {
+      ...mixedDiag,
+      accountQuotas: {
+        ...mixedDiag.accountQuotas,
+        providers: [
+          codexExhausted,
+          { ...claudeOkNoBreakdown, status: 'rate_limited' },
+          agyMixed
+        ]
+      },
+      hermesAccounts: [],
+      hermesQuotaSummary: null
+    },
+    'zh',
+    nowMs
+  )
+  assert.equal(headerMultiWithOthersZh?.label, '● 2 项耗尽 · 其余可用')
+
+  // 3) All providers exhausted: single vs multiple
+  const onlyCodexDiag = {
+    checkedAt: nowMs,
+    accountQuotas: {
+      fetchState: 'ok' as const,
+      hiddenUnconfiguredCount: 0,
+      checkedAt: nowMs,
+      providers: [codexExhausted]
+    },
+    hermesAccounts: [],
+    hermesPoolSummary: null,
+    hermesQuotaSummary: null
+  }
+  assert.equal(computeHeaderQuotaSummary(onlyCodexDiag, 'en', nowMs)?.label, '● Codex Exhausted')
+  assert.equal(computeHeaderQuotaSummary(onlyCodexDiag, 'zh', nowMs)?.label, '● Codex 已耗尽')
+
+  const allTwoExhaustedDiag = {
+    checkedAt: nowMs,
+    accountQuotas: {
+      fetchState: 'ok' as const,
+      hiddenUnconfiguredCount: 0,
+      checkedAt: nowMs,
+      providers: [codexExhausted, { ...claudeOkNoBreakdown, status: 'rate_limited' }]
+    },
+    hermesAccounts: [],
+    hermesPoolSummary: null,
+    hermesQuotaSummary: null
+  }
+  assert.equal(
+    computeHeaderQuotaSummary(allTwoExhaustedDiag, 'en', nowMs)?.label,
+    '● All 2 Exhausted'
+  )
+  assert.equal(
+    computeHeaderQuotaSummary(allTwoExhaustedDiag, 'zh', nowMs)?.label,
+    '● 2 项全部耗尽'
+  )
+
+  // 4) Per-model quota isolation via evaluateConfiguredModelQuota
+  assert.deepEqual(evaluateConfiguredModelQuota('codex/gpt-5', mixedDiag, 'en'), {
+    label: 'Exhausted',
+    tone: 'danger',
+    isExhausted: true,
+    remainingPercent: 0
+  })
+  assert.deepEqual(evaluateConfiguredModelQuota('codex/gpt-5', mixedDiag, 'zh'), {
+    label: '已耗尽',
+    tone: 'danger',
+    isExhausted: true,
+    remainingPercent: 0
+  })
+
+  // Antigravity Gemini stays green 56% left despite Codex & Antigravity Claude/GPT exhaustion
+  assert.deepEqual(evaluateConfiguredModelQuota('antigravity/gemini-2.5-pro', mixedDiag, 'en'), {
+    label: '56% left',
+    tone: 'success',
+    isExhausted: false,
+    remainingPercent: 56
+  })
+  assert.deepEqual(evaluateConfiguredModelQuota('antigravity/gemini-2.5-pro', mixedDiag, 'zh'), {
+    label: '余 56%',
+    tone: 'success',
+    isExhausted: false,
+    remainingPercent: 56
+  })
+
+  // Antigravity Claude/GPT matches its exhausted bucket
+  assert.deepEqual(evaluateConfiguredModelQuota('antigravity/claude-opus-4', mixedDiag, 'en'), {
+    label: 'Exhausted',
+    tone: 'danger',
+    isExhausted: true,
+    remainingPercent: 0
+  })
+
+  // OpenCode relay models NEVER inherit Codex/Antigravity exhaustion
+  assert.equal(evaluateConfiguredModelQuota('opencode/provider-alpha/glm-5', mixedDiag, 'en'), null)
+  assert.equal(evaluateConfiguredModelQuota('opencode/relay-beta/gpt-5', mixedDiag, 'en'), null)
+
+  // OpenCode Go maps strictly to opencode-go provider
+  assert.deepEqual(evaluateConfiguredModelQuota('opencode/opencode-go/model-x', mixedDiag, 'en'), {
+    label: '75% left',
+    tone: 'success',
+    isExhausted: false,
+    remainingPercent: 75
+  })
+
+  // Claude signed-in with no breakdown -> Available / 可用
+  assert.deepEqual(evaluateConfiguredModelQuota('claude/claude-opus-4', mixedDiag, 'en'), {
+    label: 'Available',
+    tone: 'success',
+    isExhausted: false,
+    remainingPercent: null
+  })
+  assert.deepEqual(evaluateConfiguredModelQuota('claude/claude-opus-4', mixedDiag, 'zh'), {
+    label: '可用',
+    tone: 'success',
+    isExhausted: false,
+    remainingPercent: null
+  })
+
+  // Hermes google-ai-ultra uses Hermes pool; other hermes relays return null
+  assert.deepEqual(
+    evaluateConfiguredModelQuota('hermes/google-ai-ultra/gemini-pro', mixedDiag, 'en'),
+    {
+      label: '85% left',
+      tone: 'success',
+      isExhausted: false,
+      remainingPercent: 85
+    }
+  )
+  assert.equal(evaluateConfiguredModelQuota('hermes/provider-alpha/glm-5', mixedDiag, 'en'), null)
+
+  // Unavailable provider returns null cleanly
+  assert.equal(
+    evaluateConfiguredModelQuota(
+      'codex/gpt-5',
+      {
+        ...mixedDiag,
+        accountQuotas: {
+          ...mixedDiag.accountQuotas,
+          providers: [{ ...codexExhausted, status: 'unavailable' }]
+        }
+      },
+      'en'
+    ),
+    null
+  )
 })

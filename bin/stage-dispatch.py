@@ -31,10 +31,14 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -76,7 +80,9 @@ _QUOTA_PHRASE_PAT = (
     r"|\btoo\s+many\s+requests\b"
     r"|\bquota[\s_-]?(?:exceeded|exhausted|depleted|reached|limit(?:\s+(?:exceeded|reached))?)\b"
     r"|\bexceeded\s+(?:your\s+)?(?:current\s+|monthly\s+|daily\s+|weekly\s+)?quota\b"
-    r"|\binsufficient[\s_-]?(?:quota|credits?|balance|funds)\b"
+    r"|\binsufficient[\s_-]+(?:(?:user|account|api)[\s_-]+)?(?:quota|credits?|balance|funds)\b"
+    r"|\binsufficient_(?:quota|credits?|balance|funds)\b"
+    r"|\btop\s+up\s+your\s+(?:user\s+)?balance\b"
     r"|\busage[\s_-]?limit(?:[\s_-]?(?:exceeded|reached|hit))?\b"
     r"|\busageLimitReached\b"
     r"|\b(?:monthly|weekly|daily)\s+(?:[\w-]+\s+){0,4}allowance(?:\s+(?:exceeded|exhausted|reached|depleted|used|limit))?\b"
@@ -92,6 +98,7 @@ _QUOTA_PHRASE_PAT = (
     r"|\boverloaded_error\b"
     r"|\b(?:model|server|service)\s+is\s+(?:currently\s+)?overloaded\b"
     r"|\bmodel\s+unavailable\b"
+    r"|\ball\s+accounts\s+are\s+temporarily\s+unavailable\b"
     r"|(?:额度|配额|余额|次数)(?:已用尽|已耗尽|不足|超限|已达上限)"
     r"|(?:触发限流|请求过于频繁|超出(?:调用|速率|配额|额度)限制|认证失败|无效的?\s*API\s*Key)"
     r")"
@@ -117,6 +124,7 @@ REALTIME_QUOTA_ERR_RE = re.compile(
     rf"|{_LINE_ERR_LEADER}(?:[A-Za-z_][\w]*\.)*(?:Error|APIError|APICallError|_ApiError|ProviderError|PermissionDeniedError|BadRequestError|AI_APICallError|AI_RetryError|fatal)\b(?:\s*\[[^\]]{{1,40}}\])?\s*[:\-]"
     rf"(?:[^\r\n]*(?:{_QUOTA_PHRASE_PAT}|{_ERR_STATUS_CODE_PAT})|\s*(?:HTTP(?:/\d(?:\.\d)?)?\s+)?(?:401|402|403|429)\s*$)"
     rf"|{_LINE_ERR_LEADER}HTTP(?:/\d(?:\.\d)?)?\s+(?:(?:error|status)\s+)?(?:401|402|403|429)\b[^\r\n]*{_HTTP_REASON_OR_QUOTA_PAT}"
+    rf"|^[ \t]*![ \t]+retrying\b[^\r\n]*[:\-][^\r\n]*(?:{_QUOTA_PHRASE_PAT}|{_ERR_STATUS_CODE_PAT})"
     rf'|^[ \t]*(?:data:[ \t]*)?\{{(?=[^\r\n]*(?:"error"\s*:\s*(?:\{{|"[^"]+")|"type"\s*:\s*"(?:error|session\.error)"))[^\r\n]*(?:{_QUOTA_PHRASE_PAT}|{_JSON_QUOTA_CODE_PAT})'
     r")",
     re.IGNORECASE | re.MULTILINE,
@@ -954,7 +962,11 @@ def _used_percent(obj: dict) -> float:
         return 0.0
 
 
-AGY_STALE_THRESHOLD_MS = 300_000
+ANTIGRAVITY_STALE_MS = 180_000
+AGY_STALE_THRESHOLD_MS = ANTIGRAVITY_STALE_MS
+CODEX_USAGE_TIMEOUT_SEC = 6.0
+CODEX_STALE_MS = 180_000
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _AGY_CLAUDE_GPT_TOKENS = ("claude", "opus", "sonnet", "haiku", "gpt")
 _AGY_GEMINI_TOKENS = ("gemini", "neon", "carbon", "helium", "hydrogen", "orchestrator")
 
@@ -973,13 +985,179 @@ def _find_agy_bin() -> str | None:
     return shutil.which("agy")
 
 
+def _parse_epoch_ms(raw: object) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val != val or val <= 0 or val == float("inf"):
+            return None
+        return val * 1000.0 if val < 1e11 else val
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            val = float(s)
+            if val != val or val <= 0 or val == float("inf"):
+                return None
+            return val * 1000.0 if val < 1e11 else val
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ms = dt.timestamp() * 1000.0
+            return ms if ms > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
 def _parse_updated_at_ms(raw: object) -> float | None:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    return _parse_epoch_ms(raw)
+
+
+def _is_codex_stale_or_exhausted(codex_obj: dict | None, now_ms: float | None = None) -> bool:
+    if not isinstance(codex_obj, dict):
+        return True
+    if str(codex_obj.get("status") or "").strip().lower() == "rate_limited":
+        return True
+    for key in ("session", "weekly", "monthly"):
+        w = codex_obj.get(key)
+        if isinstance(w, dict) and _used_percent(w) >= 100:
+            return True
+    updated_at = _parse_epoch_ms(codex_obj.get("updatedAt"))
+    if updated_at is None or updated_at <= 0:
+        return True
+    current_ms = (time.time() * 1000.0) if now_ms is None else now_ms
+    return (current_ms - updated_at) > CODEX_STALE_MS
+
+
+def _parse_codex_wham_usage(raw_text: str, now_ms: float | None = None) -> dict | None:
+    text = (raw_text or "").strip()
+    if not text:
         return None
-    val = float(raw)
-    if val != val or val <= 0 or val == float("inf"):
+    try:
+        parsed = json.loads(text)
+    except Exception:
         return None
-    return val * 1000.0 if val < 1e11 else val
+    if not isinstance(parsed, dict):
+        return None
+    rate_limit = parsed.get("rate_limit")
+    if not isinstance(rate_limit, dict):
+        return None
+
+    def _extract_pct(win: object) -> float | None:
+        if not isinstance(win, dict):
+            return None
+        raw = win.get("used_percent")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        return max(0.0, min(100.0, val))
+
+    session_pct = _extract_pct(rate_limit.get("primary_window"))
+    weekly_pct = _extract_pct(rate_limit.get("secondary_window"))
+    limit_reached = rate_limit.get("limit_reached")
+    allowed = rate_limit.get("allowed")
+
+    if (
+        session_pct is None
+        and weekly_pct is None
+        and not isinstance(limit_reached, bool)
+        and not isinstance(allowed, bool)
+    ):
+        return None
+
+    is_limited = (
+        limit_reached is True
+        or allowed is False
+        or (session_pct is not None and session_pct >= 100.0)
+        or (weekly_pct is not None and weekly_pct >= 100.0)
+    )
+    updated_at = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    out: dict = {
+        "status": "rate_limited" if is_limited else "ok",
+        "updatedAt": updated_at,
+    }
+    if session_pct is not None:
+        out["session"] = {"usedPercent": session_pct}
+    if weekly_pct is not None:
+        out["weekly"] = {"usedPercent": weekly_pct}
+    return out
+
+
+def _fetch_codex_live_limits() -> dict | None:
+    if (
+        os.environ.get("STAGE_DISPATCH_SKIP_CODEX_LIVE", "").strip() == "1"
+        or os.environ.get("ORCA_MODEL_ROUTER_SKIP_CLI", "").strip() == "1"
+    ):
+        return None
+    auth_path = HOME / ".codex" / "auth.json"
+    try:
+        if auth_path.is_symlink():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(auth_path), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 262144:
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                raw_auth = fh.read(262145)
+                fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_auth.encode("utf-8", errors="ignore")) > 262144:
+            return None
+        parsed_auth = json.loads(raw_auth)
+    except Exception:
+        return None
+
+    if not isinstance(parsed_auth, dict):
+        return None
+    tokens = parsed_auth.get("tokens")
+    access_token = ""
+    account_id = ""
+    if isinstance(tokens, dict):
+        raw_tok = tokens.get("access_token")
+        if isinstance(raw_tok, str):
+            access_token = raw_tok.strip()
+        raw_acc = tokens.get("account_id")
+        if isinstance(raw_acc, str):
+            account_id = raw_acc.strip()
+    if not access_token:
+        raw_tok = parsed_auth.get("access_token")
+        if isinstance(raw_tok, str):
+            access_token = raw_tok.strip()
+    if not account_id:
+        raw_acc = parsed_auth.get("account_id")
+        if isinstance(raw_acc, str):
+            account_id = raw_acc.strip()
+    if not access_token:
+        return None
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": "codex-cli",
+        "Accept": "application/json",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+
+    req = urllib.request.Request(CODEX_USAGE_URL, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=CODEX_USAGE_TIMEOUT_SEC) as resp:
+            raw_body = resp.read(262144).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    return _parse_codex_wham_usage(raw_body)
 
 
 def _is_rate_limits_stale(rl: dict | None, now_ms: float | None = None) -> bool:
@@ -1153,6 +1331,16 @@ def _preflight_block(
         provider_limits = limits.get(provider_key)
         if not isinstance(provider_limits, dict):
             return None
+        raw_status = str(provider_limits.get("status") or "").strip().lower()
+        if (
+            raw_status in {"rate_limited", "exhausted"}
+            or provider_limits.get("limitReached") is True
+            or provider_limits.get("allowed") is False
+        ):
+            status_label = raw_status or (
+                "limit_reached" if provider_limits.get("limitReached") is True else "not_allowed"
+            )
+            return f"{provider_key} status={status_label}"
         for key in ("session", "weekly", "monthly"):
             w = provider_limits.get(key)
             if isinstance(w, dict) and _used_percent(w) >= 100:
@@ -1227,7 +1415,13 @@ def _dotenv_value(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
-def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) -> list[str]:
+def _build_hermes_command(
+    target: dict,
+    spec: str,
+    *,
+    redact_key: bool = False,
+    readonly: bool = False,
+) -> list[str]:
     resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
     provider, model = _split_hermes_model(target["model"])
     if not provider:
@@ -1241,9 +1435,10 @@ def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) 
         if base_url:
             key = _dotenv_value(key_env) if key_env else ""
             if key:
+                cmd += ["--ignore-user-config"]
+                if not readonly:
+                    cmd.append("--yolo")
                 cmd += [
-                    "--ignore-user-config",
-                    "--yolo",
                     "--provider",
                     "custom",
                     "--base-url",
@@ -1254,7 +1449,10 @@ def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) 
                 isolated = True
         else:
             # Built-in / OAuth Hermes provider (no custom base_url in config.yaml)
-            cmd += ["--ignore-user-config", "--yolo", "--provider", provider]
+            cmd += ["--ignore-user-config"]
+            if not readonly:
+                cmd.append("--yolo")
+            cmd += ["--provider", provider]
             isolated = True
     if not isolated:
         cmd += ["--provider", provider]
@@ -1296,14 +1494,22 @@ def _opencode_env(opencode_bin: str) -> dict[str, str]:
     return env
 
 
-def _build_opencode_command(target: dict, spec: str, *, auto_approve: bool = True) -> list[str]:
+def _build_opencode_command(
+    target: dict,
+    spec: str,
+    *,
+    auto_approve: bool = True,
+    readonly: bool = False,
+) -> list[str]:
     resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
     provider, model = _split_opencode_model(target["model"])
     if not provider:
         provider, model = target.get("provider", ""), target.get("targetModel", "")
     model_arg = _opencode_model_arg(provider, model, str(target.get("effort") or ""))
     cmd = [_opencode_bin(), "run", "--archived"]
-    if auto_approve:
+    if readonly:
+        cmd += ["--agent", "plan"]
+    elif auto_approve:
         cmd.append("--auto")
     cmd += ["-m", model_arg, "--file", resolved_spec, OPENCODE_FILE_PROMPT]
     return cmd
@@ -1437,6 +1643,7 @@ def _resolve_cli_workdir(
     *,
     worktree: str,
     needs_named_worktree: bool,
+    readonly_ok: bool = False,
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """Resolve isolated working directory for non-Orca CLIs (OpenCode / Hermes).
 
@@ -1453,6 +1660,15 @@ def _resolve_cli_workdir(
         return os.path.realpath(cand), None, None, None
 
     if needs_named_worktree:
+        if readonly_ok and (repo or "").strip():
+            repo_dir = _resolve_repo_dir(repo)
+            if repo_dir:
+                return (
+                    repo_dir,
+                    f"{label} read-only review runs directly against --repo without creating a child worktree",
+                    None,
+                    None,
+                )
         return (
             None,
             None,
@@ -1505,8 +1721,9 @@ def _run_opencode_target(
     *,
     stall_timeout: float = 120.0,
     terminate_grace: float = 5.0,
+    readonly: bool = False,
 ) -> dict:
-    cmd = _build_opencode_command(target, spec, auto_approve=True)
+    cmd = _build_opencode_command(target, spec, auto_approve=not readonly, readonly=readonly)
     if not (shutil.which(cmd[0]) or (os.path.isfile(cmd[0]) and os.access(cmd[0], os.X_OK))):
         return {
             "ok": False,
@@ -1795,11 +2012,12 @@ def _run_hermes_target(
     workdir: str | None,
     *,
     terminate_grace: float = 5.0,
+    readonly: bool = False,
 ) -> dict:
     _, model = _split_hermes_model(target["model"])
     if not model:
         model = target.get("targetModel", "")
-    cmd = _build_hermes_command(target, spec, redact_key=False)
+    cmd = _build_hermes_command(target, spec, redact_key=False, readonly=readonly)
     started = time.time()
     try:
         returncode, stdout, stderr, timed_out, terminated = _run_hermes_process(
@@ -2443,9 +2661,9 @@ def main() -> int:
     )
     ap.add_argument(
         "--mode",
-        default="write",
+        default=None,
         choices=["readonly", "write", "deploy"],
-        help="Side-effect mode: readonly (0s direct failover), write (default, stop confirmation + dirty workspace warning), deploy (forbid auto-retry/failover after launch)",
+        help="Side-effect mode: readonly (default for review, 0s direct failover), write (default for other stages, stop confirmation + dirty workspace warning), deploy (forbid auto-retry/failover after launch)",
     )
     ap.add_argument(
         "--privacy",
@@ -2466,6 +2684,8 @@ def main() -> int:
     )
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args()
+    if args.mode is None:
+        args.mode = "readonly" if args.stage == "review" else "write"
 
     if args.worktree != "new-child" and (args.name or args.base_branch):
         print("[stage-dispatch] --name / --base-branch require --worktree new-child", file=sys.stderr)
@@ -2503,6 +2723,7 @@ def main() -> int:
         return 2
     pool = _order_pool(raw_pool, args.slot or 0)
     needs_named_worktree = bool(args.name or args.base_branch)
+    readonly_ok = args.mode == "readonly"
 
     if args.dry_run:
         ledger_preview: dict | None = None
@@ -2533,8 +2754,18 @@ def main() -> int:
                     args.repo,
                     worktree=args.worktree,
                     needs_named_worktree=needs_named_worktree,
+                    readonly_ok=readonly_ok,
                 )
-                cmd = [] if skipped_reason else _build_opencode_command(target, spec_file, auto_approve=True)
+                cmd = (
+                    []
+                    if skipped_reason
+                    else _build_opencode_command(
+                        target,
+                        spec_file,
+                        auto_approve=not readonly_ok,
+                        readonly=readonly_ok,
+                    )
+                )
             elif target.get("cli") == "hermes":
                 resolved_workdir, workdir_notice, _, skipped_reason = _resolve_cli_workdir(
                     "hermes",
@@ -2542,8 +2773,18 @@ def main() -> int:
                     args.repo,
                     worktree=args.worktree,
                     needs_named_worktree=needs_named_worktree,
+                    readonly_ok=readonly_ok,
                 )
-                cmd = [] if skipped_reason else _build_hermes_command(target, spec_file, redact_key=True)
+                cmd = (
+                    []
+                    if skipped_reason
+                    else _build_hermes_command(
+                        target,
+                        spec_file,
+                        redact_key=True,
+                        readonly=readonly_ok,
+                    )
+                )
             elif target.get("agent"):
                 cmd = _build_orca_command(
                     target,
@@ -2707,6 +2948,18 @@ def main() -> int:
                         "updatedAt": int(time.time() * 1000),
                     }
                     limits = merged_limits
+            has_codex_target = any(
+                t.get("agent") == "codex" and _privacy_block(t, args.privacy) is None
+                for t in pool
+            )
+            if has_codex_target and _is_codex_stale_or_exhausted(
+                (limits if isinstance(limits, dict) else {}).get("codex")
+            ):
+                live_codex = _fetch_codex_live_limits()
+                if isinstance(live_codex, dict):
+                    merged_limits = dict(limits) if isinstance(limits, dict) else {}
+                    merged_limits["codex"] = live_codex
+                    limits = merged_limits
 
         for target in pool:
             model = target["model"]
@@ -2767,6 +3020,7 @@ def main() -> int:
                     args.repo,
                     worktree=args.worktree,
                     needs_named_worktree=needs_named_worktree,
+                    readonly_ok=readonly_ok,
                 )
                 if skip_reason or not cli_workdir:
                     kind = skip_kind or f"unisolated_{cli_name}"
@@ -2811,11 +3065,18 @@ def main() -> int:
                         args.timeout,
                         cli_workdir,
                         stall_timeout=args.stall_timeout,
+                        readonly=readonly_ok,
                     )
                 elif target.get("cli") == "hermes":
                     if workdir_notice:
                         print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
-                    outcome = _run_hermes_target(target, spec_file, args.timeout, cli_workdir)
+                    outcome = _run_hermes_target(
+                        target,
+                        spec_file,
+                        args.timeout,
+                        cli_workdir,
+                        readonly=readonly_ok,
+                    )
                 elif target.get("agent"):
                     outcome = _run_orca_target(
                         target,

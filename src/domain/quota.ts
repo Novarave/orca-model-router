@@ -53,6 +53,13 @@ export interface ModelQuotaEvaluation {
   bucketScoped: boolean
 }
 
+export interface ConfiguredModelQuotaBadge {
+  label: string
+  tone: QuotaTone
+  isExhausted: boolean
+  remainingPercent: number | null
+}
+
 const EN_MONTH_ABBR = [
   'Jan',
   'Feb',
@@ -782,6 +789,129 @@ export function parseHermesQuotaRemainingPercent(summary: string | null | undefi
   return Math.min(100, Math.max(0, Math.round(num * 10) / 10))
 }
 
+/**
+ * Evaluates a compact per-model quota badge strictly for `modelId` with ZERO cross-provider
+ * or cross-bucket contagion (e.g. Codex exhaustion never leaks into Antigravity Gemini or OpenCode relays).
+ */
+export function evaluateConfiguredModelQuota(
+  modelId: string,
+  diagnostics: Pick<
+    EnvironmentDiagnostics,
+    'accountQuotas' | 'hermesAccounts' | 'hermesQuotaSummary'
+  >,
+  locale: UiLocale = DEFAULT_LOCALE
+): ConfiguredModelQuotaBadge | null {
+  const normalized = modelId.trim().toLowerCase()
+  if (!normalized) return null
+  const parts = normalized.split('/').filter(Boolean)
+  if (parts.length < 2) return null
+
+  const prefix = parts[0]!
+  const secondSegment = parts[1]!
+
+  if (prefix === 'hermes') {
+    if (secondSegment !== 'google-ai-ultra' || parts.length < 3) {
+      return null
+    }
+    const hasHermesData =
+      diagnostics.hermesAccounts.length > 0 || Boolean(diagnostics.hermesQuotaSummary?.trim())
+    if (!hasHermesData) {
+      return null
+    }
+    const okAccounts = diagnostics.hermesAccounts.filter((item) => item.status === 'ok').length
+    const parsedRemaining = parseHermesQuotaRemainingPercent(diagnostics.hermesQuotaSummary)
+    const isExhausted =
+      (diagnostics.hermesAccounts.length > 0 && okAccounts === 0) ||
+      (parsedRemaining !== null && parsedRemaining <= 0)
+    if (isExhausted) {
+      return {
+        label: pickText(locale, 'Exhausted', '已耗尽'),
+        tone: 'danger',
+        isExhausted: true,
+        remainingPercent: 0
+      }
+    }
+    const hasRateLimited = diagnostics.hermesAccounts.some((item) => item.status === 'rate_limited')
+    if (parsedRemaining !== null) {
+      const tone: QuotaTone = parsedRemaining < 20 || hasRateLimited ? 'warning' : 'success'
+      return {
+        label: pickText(
+          locale,
+          `${formatQuotaPercent(parsedRemaining)} left`,
+          `余 ${formatQuotaPercent(parsedRemaining)}`
+        ),
+        tone,
+        isExhausted: false,
+        remainingPercent: parsedRemaining
+      }
+    }
+    return {
+      label: pickText(locale, 'OK', '可用'),
+      tone: hasRateLimited ? 'warning' : 'success',
+      isExhausted: false,
+      remainingPercent: null
+    }
+  }
+
+  const providers = diagnostics.accountQuotas?.providers ?? []
+  if (providers.length === 0) {
+    return null
+  }
+
+  let matchedProvider: ProviderQuotaInfo | null = null
+  if (prefix === 'opencode' || prefix === 'opencode2') {
+    if (secondSegment !== 'opencode-go' && secondSegment !== 'opencodego') {
+      return null
+    }
+    matchedProvider =
+      providers.find(
+        (provider) =>
+          provider.providerKey.trim().toLowerCase().replace(/[-_]/g, '') === 'opencodego'
+      ) ?? null
+  } else {
+    matchedProvider =
+      providers.find((provider) => provider.providerKey.trim().toLowerCase() === prefix) ?? null
+  }
+
+  if (!matchedProvider) {
+    return null
+  }
+  if (matchedProvider.status === 'unavailable' || matchedProvider.status === 'unconfigured') {
+    return null
+  }
+
+  const evalRes = evaluateModelQuota(matchedProvider, modelId)
+  if (evalRes.isExhausted) {
+    return {
+      label: pickText(locale, 'Exhausted', '已耗尽'),
+      tone: 'danger',
+      isExhausted: true,
+      remainingPercent: 0
+    }
+  }
+  if (evalRes.remainingPercent !== null) {
+    return {
+      label: pickText(
+        locale,
+        `${formatQuotaPercent(evalRes.remainingPercent)} left`,
+        `余 ${formatQuotaPercent(evalRes.remainingPercent)}`
+      ),
+      tone: quotaRemainingTone(evalRes.remainingPercent),
+      isExhausted: false,
+      remainingPercent: evalRes.remainingPercent
+    }
+  }
+  if (matchedProvider.status === 'ok') {
+    return {
+      label: pickText(locale, 'Available', '可用'),
+      tone: 'success',
+      isExhausted: false,
+      remainingPercent: null
+    }
+  }
+  return null
+}
+
 function collectProviderRemainingPercents(provider: ProviderQuotaInfo): number[] {
   const out: number[] = []
   if (provider.buckets.length > 0 && provider.providerKey.toLowerCase() === 'antigravity') {
@@ -971,6 +1101,7 @@ export function computeHeaderQuotaSummary(
   let partialExhaustedCount = 0
   let lowCount = 0
   let healthyCount = 0
+  const exhaustedNames: string[] = []
   const tooltipLines: string[] = []
 
   const orcaProviders = diagnostics.accountQuotas?.providers ?? []
@@ -985,6 +1116,10 @@ export function computeHeaderQuotaSummary(
 
     if (exhaustion.state === 'all_exhausted') {
       exhaustedCount += 1
+      const displayName = provider.displayName.trim()
+      if (displayName) {
+        exhaustedNames.push(displayName)
+      }
     } else if (exhaustion.state === 'partial_exhausted') {
       partialExhaustedCount += 1
     } else if (minRemaining !== null && minRemaining < 20) {
@@ -1011,6 +1146,7 @@ export function computeHeaderQuotaSummary(
 
     if (isExhausted) {
       exhaustedCount += 1
+      exhaustedNames.push('Hermes')
     } else if (isLow) {
       lowCount += 1
     } else {
@@ -1065,7 +1201,35 @@ export function computeHeaderQuotaSummary(
   let label: string
   if (exhaustedCount > 0) {
     tone = 'danger'
-    label = pickText(locale, `● ${exhaustedCount} Exhausted`, `● ${exhaustedCount} 项耗尽`)
+    const availableOtherCount = totalActive - exhaustedCount
+    const primaryExhaustedName = exhaustedNames[0]?.trim() || ''
+    if (availableOtherCount > 0) {
+      if (exhaustedCount === 1) {
+        label = primaryExhaustedName
+          ? pickText(
+              locale,
+              `● ${primaryExhaustedName} Exhausted · Others OK`,
+              `● ${primaryExhaustedName} 耗尽 · 其余可用`
+            )
+          : pickText(locale, '● 1 Exhausted · Others OK', '● 1 项耗尽 · 其余可用')
+      } else {
+        label = pickText(
+          locale,
+          `● ${exhaustedCount} Exhausted · Others OK`,
+          `● ${exhaustedCount} 项耗尽 · 其余可用`
+        )
+      }
+    } else if (exhaustedCount === 1) {
+      label = primaryExhaustedName
+        ? pickText(locale, `● ${primaryExhaustedName} Exhausted`, `● ${primaryExhaustedName} 已耗尽`)
+        : pickText(locale, '● 1 Exhausted', '● 1 项已耗尽')
+    } else {
+      label = pickText(
+        locale,
+        `● All ${exhaustedCount} Exhausted`,
+        `● ${exhaustedCount} 项全部耗尽`
+      )
+    }
   } else if (partialExhaustedCount > 0) {
     tone = 'warning'
     label = pickText(

@@ -4,10 +4,13 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
 import type { LiveCommandRunner } from './live/collector'
 import {
+  QUOTA_AUTO_SYNC_INTERVAL_MS,
   handleExternalFileChange,
   registerWorkerHandlers,
+  runPeriodicQuotaSyncTick,
   setOpenPanelRunner,
   startDesktopStartupSync,
+  startPeriodicQuotaSync,
   type OpenPanelRunner
 } from './worker/handlers'
 import {
@@ -44,6 +47,12 @@ import {
   type WatcherClockHooks
 } from './worker/watcher'
 
+let lastActivatedContextForTest: { orca: OrcaWorkerApi; epoch: number } | null = null
+
+export function getLastActivatedContextForTest(): { orca: OrcaWorkerApi; epoch: number } | null {
+  return lastActivatedContextForTest
+}
+
 export {
   CONFLICT_CREATED_ERROR_MSG,
   CONFLICT_ERROR_MSG,
@@ -53,12 +62,15 @@ export {
   OPEN_PANEL_FAILED_MSG,
   OPEN_PANEL_SKIPPED_MSG,
   OPEN_PANEL_SUCCESS_MSG,
+  QUOTA_AUTO_SYNC_INTERVAL_MS,
   STALE_EPOCH_ERROR_MSG,
   STORAGE_CACHE_WRITE_WARNING,
+  runPeriodicQuotaSyncTick,
   setDiagnosticsCollectorForTest,
   setLiveCommandRunnerForTest,
   setOpenPanelRunner,
   setWatcherFactoryForTest,
+  startPeriodicQuotaSync,
   type DiagnosticsCollector,
   type FsWatcherFactory,
   type FsWatcherLike,
@@ -70,9 +82,13 @@ export {
 
 export default function activate(orca: OrcaWorkerApi): void {
   const { epoch } = beginActivation()
+  lastActivatedContextForTest = { orca, epoch }
   const liveController = createLiveMonitorController(orca, epoch)
   setActiveLiveController(liveController)
-  setActiveDisposables(registerWorkerHandlers(orca, epoch, liveController))
+  setActiveDisposables([
+    ...registerWorkerHandlers(orca, epoch, liveController),
+    startPeriodicQuotaSync(orca, epoch)
+  ])
 
   if (shouldStartExternalWatcher()) {
     setActiveWatcher(

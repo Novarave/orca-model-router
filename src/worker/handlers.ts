@@ -6,6 +6,9 @@ import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import '../protocol'
 import type { RemoveManagedBlocksOutcome } from '../protocol'
 import {
+  AUTO_QUOTA_SYNC_INTERVAL_MS
+} from '../storage/probes-accounts'
+import {
   ModelRouterError,
   findOrcaCliBinary,
   hasHermesEnvironment,
@@ -66,6 +69,9 @@ import type { LiveMonitorController } from './live-service'
 import { isAutomatedTestOrCheckRuntime } from './watcher'
 
 const execFileAsync = promisify(execFile)
+
+export const QUOTA_AUTO_SYNC_INTERVAL_MS = AUTO_QUOTA_SYNC_INTERVAL_MS
+const QUOTA_WARMUP_DELAY_MS = 1_500
 
 export type OpenPanelRunner = (
   bin: string,
@@ -251,6 +257,124 @@ function scheduleBackgroundSwrRefresh(
       }
     }
   })()
+}
+
+/**
+ * Single periodic 3-minute quota auto-sync tick.
+ * Refreshes account quotas (and optional Hermes health) and always broadcasts an updated
+ * snapshot when quota fetch succeeded so open panels keep fresh checkedAt/updatedAt timestamps.
+ */
+export async function runPeriodicQuotaSyncTick(
+  orca: OrcaWorkerApi,
+  epoch: number
+): Promise<boolean> {
+  if (!isEpochActive(epoch) || isIsolatedCheckOrTestHost() || getSwrInFlightEpoch() === epoch) {
+    return false
+  }
+  setSwrInFlightEpoch(epoch)
+  try {
+    const currentState = await loadCurrentState(orca)
+    if (!isEpochActive(epoch)) {
+      return false
+    }
+    const hasHermes = hasHermesEnvironment(resolvePaths(), currentState.config)
+    const [hermesChanged, accountQuotasChanged] = await Promise.all([
+      hasHermes
+        ? refreshHermesHealth({ config: currentState.config, forceRefresh: true })
+        : Promise.resolve(false),
+      refreshAccountQuotas({ forceRefresh: true })
+    ])
+    if (!isEpochActive(epoch)) {
+      return false
+    }
+    const quotaFetchOk = peekAccountQuotasCache()?.value.fetchState === 'ok'
+    if (!quotaFetchOk && !hermesChanged && !accountQuotasChanged) {
+      return false
+    }
+    let published = false
+    await enqueueWrite(epoch, async () => {
+      if (!isEpochActive(epoch)) {
+        return
+      }
+      const freshState = await loadAndVerifyState(orca)
+      if (!isEpochActive(epoch)) {
+        return
+      }
+      const syncRevision = nextRevision()
+      const syncSnapshot = await buildSnapshot(freshState.config, {
+        epoch,
+        revision: syncRevision,
+        trigger: 'refresh',
+        configSource: freshState.configSource,
+        probeMode: 'hermes_cached_only',
+        cliModelsOverride: freshState.cliModels,
+        diskReadResult: freshState.diskResult,
+        isolatedSeeded: freshState.source === 'storage',
+        isolatedStale: freshState.isolatedStale
+      })
+      if (!isEpochActive(epoch)) {
+        return
+      }
+      await pushStatusBar(orca, syncSnapshot, epoch)
+      publishPanelUpdate(orca, syncSnapshot, epoch)
+      await maybeNotifyDangerAlerts(orca, syncSnapshot, epoch)
+      published = true
+    })
+    return published
+  } catch {
+    return false
+  } finally {
+    if (getSwrInFlightEpoch() === epoch) {
+      setSwrInFlightEpoch(null)
+    }
+  }
+}
+
+/**
+ * Starts the 3-minute periodic background quota auto-sync timer plus a 1.5s non-blocking warm-up
+ * after desktop startup. Disabled in automated tests, plugin check, or when opt-out env var is set.
+ */
+export function startPeriodicQuotaSync(orca: OrcaWorkerApi, epoch: number): Disposable {
+  if (
+    isAutomatedTestOrCheckRuntime() ||
+    process.env.ORCA_MODEL_ROUTER_DISABLE_AUTO_QUOTA_SYNC?.trim() === '1'
+  ) {
+    return { dispose() {} }
+  }
+
+  let warmupTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    warmupTimer = null
+    if (!isEpochActive(epoch)) {
+      return
+    }
+    void runPeriodicQuotaSyncTick(orca, epoch)
+  }, QUOTA_WARMUP_DELAY_MS)
+  warmupTimer.unref?.()
+
+  let intervalTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    if (!isEpochActive(epoch)) {
+      if (intervalTimer !== null) {
+        clearInterval(intervalTimer)
+        intervalTimer = null
+      }
+      return
+    }
+    void runPeriodicQuotaSyncTick(orca, epoch)
+  }, QUOTA_AUTO_SYNC_INTERVAL_MS)
+  intervalTimer.unref?.()
+
+  return {
+    dispose() {
+      if (warmupTimer !== null) {
+        clearTimeout(warmupTimer)
+        warmupTimer = null
+      }
+      if (intervalTimer !== null) {
+        clearInterval(intervalTimer)
+        intervalTimer = null
+      }
+    }
+  }
 }
 
 /**

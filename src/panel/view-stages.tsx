@@ -28,6 +28,7 @@ import {
   STAGE_ORDER,
   coerceEffortForModel,
   computeHeaderQuotaSummary,
+  evaluateConfiguredModelQuota,
   evaluateCrossFamilyWarnings,
   evaluateModelQuota,
   generateStageNote,
@@ -39,6 +40,7 @@ import {
   pickText,
   type ModelOption,
   type ProviderQuotaInfo,
+  type QuotaTone,
   type RouterSnapshot,
   type RoutingConfig,
   type StageId,
@@ -825,6 +827,20 @@ export function renderStagesTab(params: {
             : null
         const addBtnColWidth = getStageAddBtnColWidth(locale)
         const effortColWidth = getModelEffortColWidth(locale)
+        const modelQuotaBadges = stage.models
+          .map((entry, index) => {
+            const quota = evaluateConfiguredModelQuota(entry.model, diagnostics, locale)
+            if (!quota) return null
+            const shortLabel = formatModelOptionLabel({ value: entry.model, label: entry.model })
+            return {
+              key: `${stageId}-quota-${index}`,
+              text: `#${index + 1} ${shortLabel} · ${quota.label}`,
+              tone: quota.tone
+            }
+          })
+          .filter(
+            (item): item is { key: string; text: string; tone: QuotaTone } => item !== null
+          )
 
         return (
           <Card key={stageId}>
@@ -890,6 +906,16 @@ export function renderStagesTab(params: {
                 <Text size="xs" muted={true}>
                   {generateStageNote(stage.models, locale, { stageId, strategy: stage.strategy })}
                 </Text>
+              ) : null}
+
+              {modelQuotaBadges.length > 0 ? (
+                <Row gap="xs" align="center" wrap={true}>
+                  {modelQuotaBadges.map((item) => (
+                    <Badge key={item.key} tone={item.tone}>
+                      {item.text}
+                    </Badge>
+                  ))}
+                </Row>
               ) : null}
 
               {stage.models.map((entry, index) => {

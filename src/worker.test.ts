@@ -7,10 +7,13 @@ import {
   MANAGED_BLOCK_KNOWN_HEADER_EN,
   MANAGED_BLOCK_KNOWN_HEADER_ZH,
   MANAGED_BLOCK_START,
+  clearAccountQuotaCache,
   clearCliModelsCache,
+  setAccountQuotaRunnerForTest,
   setCliModelsRunnerForTest,
   setHermesCliRunnerForTest
 } from './storage-sync'
+import { setCodexUsageRunnerForTest } from './storage/probes-accounts'
 import { createEmptyConfig, type RouterSnapshot } from './types'
 import * as worker from './worker'
 
@@ -28,8 +31,11 @@ function createIsolatedEnv(): { homeDir: string; cleanup: () => void } {
       worker.setOpenPanelRunner(null)
       worker.setWatcherFactoryForTest(null)
       worker.setDiagnosticsCollectorForTest(null)
+      setAccountQuotaRunnerForTest(null)
+      setCodexUsageRunnerForTest(null)
       setCliModelsRunnerForTest(null)
       setHermesCliRunnerForTest(null)
+      clearAccountQuotaCache()
       clearCliModelsCache()
       if (prevHome === undefined) {
         delete process.env.ORCA_MODEL_ROUTER_HOME
@@ -532,6 +538,120 @@ test('v2.4.3 worker save writes bilingual elastic >=2 concurrency rules (no 2-wa
     } finally {
       await mounted.deactivate()
     }
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('3-minute periodic quota auto-sync refreshes quotas, broadcasts fresh checkedAt/updatedAt, and no-ops after deactivate', async () => {
+  assert.equal(worker.QUOTA_AUTO_SYNC_INTERVAL_MS, 180_000)
+
+  const env = createIsolatedEnv()
+  try {
+    let codexUsedPercent = 12
+    setAccountQuotaRunnerForTest(async () =>
+      JSON.stringify({
+        ok: true,
+        result: {
+          rateLimits: {
+            codex: {
+              provider: 'codex',
+              status: 'rate_limited',
+              session: { usedPercent: 100, windowMinutes: 300 },
+              updatedAt: Date.now() - 600_000
+            }
+          }
+        }
+      })
+    )
+    setCodexUsageRunnerForTest(async () =>
+      JSON.stringify({
+        plan_type: 'plus',
+        rate_limit: {
+          allowed: true,
+          limit_reached: false,
+          primary_window: {
+            used_percent: codexUsedPercent,
+            limit_window_seconds: 18000,
+            reset_after_seconds: 18000
+          }
+        },
+        rate_limit_reset_credits: {
+          available_count: 0,
+          next_expires_at: null
+        }
+      })
+    )
+
+    const host = mockHost({ capabilities: ['storage:own', 'notifications:show'] })
+    const mounted = await mountWorker(worker, { host })
+    const ctx = worker.getLastActivatedContextForTest()
+    assert.ok(ctx, 'Expected activated worker context')
+
+    try {
+      await mounted.request('routing.save', {
+        locale: 'en',
+        syncGlobalRules: false,
+        stages: {
+          plan: { strategy: 'primary_fallback', models: [], note: '' },
+          build: {
+            strategy: 'primary_fallback',
+            models: [{ model: 'codex/gpt-5', effort: 'high' }],
+            note: ''
+          },
+          review: { strategy: 'risk_tiered', models: [], note: '' },
+          ops: { strategy: 'primary_fallback', models: [], note: '' }
+        },
+        expectedUpdatedAt: null
+      })
+
+      const postsBeforeTick = mounted.posts.filter((p) => p.event === 'routing.updated').length
+      const firstTick = await worker.runPeriodicQuotaSyncTick(ctx.orca, ctx.epoch)
+      assert.equal(firstTick, true)
+
+      const postsAfterFirst = mounted.posts.filter((p) => p.event === 'routing.updated')
+      assert.equal(postsAfterFirst.length, postsBeforeTick + 1)
+      const firstSnap = postsAfterFirst[postsAfterFirst.length - 1]!.payload as RouterSnapshot
+      assert.equal(firstSnap.trigger, 'refresh')
+      const firstCodex = firstSnap.diagnostics.accountQuotas.providers.find(
+        (p) => p.providerKey === 'codex'
+      )
+      assert.ok(firstCodex)
+      assert.equal(firstCodex.status, 'ok')
+      assert.equal(firstCodex.session?.usedPercent, 12)
+      assert.ok(typeof firstSnap.diagnostics.accountQuotas.checkedAt === 'number')
+      assert.ok(typeof firstCodex.updatedAt === 'number')
+
+      // Even when usage percent stays identical on next 3-minute tick, it still broadcasts fresh timestamps
+      await new Promise((r) => setTimeout(r, 10))
+      const secondTick = await worker.runPeriodicQuotaSyncTick(ctx.orca, ctx.epoch)
+      assert.equal(secondTick, true)
+      const postsAfterSecond = mounted.posts.filter((p) => p.event === 'routing.updated')
+      assert.equal(postsAfterSecond.length, postsBeforeTick + 2)
+      const secondSnap = postsAfterSecond[postsAfterSecond.length - 1]!.payload as RouterSnapshot
+      const secondCodex = secondSnap.diagnostics.accountQuotas.providers.find(
+        (p) => p.providerKey === 'codex'
+      )
+      assert.ok(secondCodex && secondCodex.updatedAt! > firstCodex.updatedAt!)
+      assert.ok(
+        secondSnap.diagnostics.accountQuotas.checkedAt! >
+          firstSnap.diagnostics.accountQuotas.checkedAt!
+      )
+
+      // Update usage to ensure variable is used cleanly
+      codexUsedPercent = 0
+    } finally {
+      await mounted.deactivate()
+    }
+
+    // After deactivate(), runPeriodicQuotaSyncTick must no-op cleanly
+    const postsAfterDeactivate = mounted.posts.filter((p) => p.event === 'routing.updated').length
+    const tickAfterDeactivate = await worker.runPeriodicQuotaSyncTick(ctx.orca, ctx.epoch)
+    assert.equal(tickAfterDeactivate, false)
+    assert.equal(
+      mounted.posts.filter((p) => p.event === 'routing.updated').length,
+      postsAfterDeactivate
+    )
   } finally {
     env.cleanup()
   }

@@ -20,17 +20,28 @@ import {
   type RoutingConfig,
   type UiLocale
 } from '../types'
-import { isAutomatedTestRuntime, isPluginCheckEnvironment, isRecord } from './fs-safe'
+import {
+  isAutomatedTestRuntime,
+  isPluginCheckEnvironment,
+  isRecord,
+  resolvePaths
+} from './fs-safe'
 import { createSingleFlightCache, findOrcaCliBinary } from './probes-cli'
 
 const execFileAsync = promisify(execFile)
 
 export const ACCOUNT_QUOTA_CACHE_TTL_MS = 60_000
 export const ACCOUNT_QUOTA_TIMEOUT_MS = 7_000
+export const AUTO_QUOTA_SYNC_INTERVAL_MS = 3 * 60 * 1000
 export const AGY_USAGE_TIMEOUT_MS = 10_000
-export const AGY_STALE_THRESHOLD_MS = 5 * 60 * 1000
+export const AGY_STALE_THRESHOLD_MS = 3 * 60 * 1000
+export const CODEX_USAGE_TIMEOUT_MS = 8_000
+export const CODEX_STALE_THRESHOLD_MS = 3 * 60 * 1000
 export const MAX_ACCOUNT_QUOTA_PROVIDERS = 24
 export const MAX_BUCKETS_PER_PROVIDER = 12
+
+const CODEX_AUTH_MAX_BYTES = 256 * 1024
+const CODEX_WHAM_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 
 const PROVIDER_KEY_RE = /^[A-Za-z0-9._-]{1,48}$/
 const NON_PROVIDER_KEY_SUFFIX_RE = /(?:Target|Accounts|Reads|Configured)$/
@@ -98,17 +109,22 @@ interface ParsedAccountEntry {
   normalizedAliases: readonly string[]
 }
 
+export type CodexUsageRunner = () => Promise<string>
+
 interface CachedAccountQuotaProbe {
   fetchState: OrcaAccountQuotaFetchState
   entries: ParsedAccountEntry[]
   checkedAt: number | null
   agyAttemptedAt?: number | null
+  codexAttemptedAt?: number | null
 }
 
 let customAccountQuotaRunnerForTest: (() => Promise<string>) | null = null
 let customAgyUsageRunnerForTest: (() => Promise<string>) | null = null
+let customCodexUsageRunnerForTest: CodexUsageRunner | null = null
 let pendingProbeNow: number | null = null
 let agyUsageInFlight: Promise<string | null> | null = null
+let codexUsageInFlight: Promise<string | null> | null = null
 
 function containsSensitivePattern(text: string): boolean {
   EMAIL_RE.lastIndex = 0
@@ -936,16 +952,201 @@ export function parseAgyUsageOutput(
   }
 }
 
+function parseCodexWhamWindow(raw: unknown, now: number): ProviderQuotaWindow | null {
+  if (!isRecord(raw)) return null
+  const rawUsed = raw.used_percent
+  if (typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) return null
+  const usedPercent = Math.round(Math.min(100, Math.max(0, rawUsed)) * 10) / 10
+  const remainingPercent = Math.round(Math.min(100, Math.max(0, 100 - usedPercent)) * 10) / 10
+  const windowMinutes =
+    typeof raw.limit_window_seconds === 'number' &&
+    Number.isFinite(raw.limit_window_seconds) &&
+    raw.limit_window_seconds > 0 &&
+    raw.limit_window_seconds <= 525600 * 60
+      ? Math.round(raw.limit_window_seconds / 60)
+      : null
+  let resetsAt = parsePositiveEpochMs(raw.reset_at)
+  if (
+    resetsAt === null &&
+    typeof raw.reset_after_seconds === 'number' &&
+    Number.isFinite(raw.reset_after_seconds) &&
+    raw.reset_after_seconds > 0
+  ) {
+    resetsAt = Math.round(now + raw.reset_after_seconds * 1000)
+  }
+  return {
+    usedPercent,
+    remainingPercent,
+    windowMinutes,
+    resetsAt,
+    resetDescription: null
+  }
+}
+
+/**
+ * Pure parser for ChatGPT/Codex wham/usage JSON output.
+ * Strictly ignores/strips user_id, account_id, email, and any PII/tokens.
+ */
+export function parseCodexWhamUsageOutput(
+  stdout: string,
+  locale: UiLocale = DEFAULT_LOCALE,
+  now = Date.now(),
+  existing?: ProviderQuotaInfo
+): ProviderQuotaInfo | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+
+  if (!isRecord(parsed) || !isRecord(parsed.rate_limit)) {
+    return null
+  }
+
+  const rateLimit = parsed.rate_limit
+  const session = parseCodexWhamWindow(rateLimit.primary_window, now)
+  const weekly = parseCodexWhamWindow(rateLimit.secondary_window, now)
+
+  if (
+    !session &&
+    !weekly &&
+    rateLimit.limit_reached !== true &&
+    rateLimit.allowed !== false
+  ) {
+    return null
+  }
+
+  const planType = sanitizePlanType(parsed.plan_type) ?? existing?.planType ?? null
+
+  let resetCreditsAvailable: number | null = existing?.resetCreditsAvailable ?? null
+  let resetCreditsNextExpiresAt: number | null = existing?.resetCreditsNextExpiresAt ?? null
+  if (isRecord(parsed.rate_limit_reset_credits)) {
+    const count = parsed.rate_limit_reset_credits.available_count
+    if (typeof count === 'number' && Number.isFinite(count)) {
+      if (count > 0) {
+        resetCreditsAvailable = Math.floor(count)
+        resetCreditsNextExpiresAt = parsePositiveEpochMs(
+          parsed.rate_limit_reset_credits.next_expires_at ??
+            parsed.rate_limit_reset_credits.nextExpiresAt
+        )
+      } else {
+        resetCreditsAvailable = null
+        resetCreditsNextExpiresAt = null
+      }
+    }
+  }
+
+  const anyExhausted =
+    (session !== null && session.usedPercent >= 100) ||
+    (weekly !== null && weekly.usedPercent >= 100)
+  const rawStatus =
+    rateLimit.limit_reached === true || rateLimit.allowed === false || anyExhausted
+      ? 'rate_limited'
+      : 'ok'
+  const status = classifyProviderStatus(rawStatus, true, anyExhausted, false)
+  const providerKey = existing?.providerKey ?? 'codex'
+
+  return {
+    providerKey,
+    displayName: existing?.displayName ?? formatProviderDisplayName(providerKey, 'codex'),
+    status,
+    statusLabel: getProviderQuotaStatusLabel(status, locale),
+    planType,
+    session,
+    weekly,
+    monthly: existing?.monthly ?? null,
+    prepaidBalance: existing?.prepaidBalance ?? null,
+    resetCreditsAvailable,
+    resetCreditsNextExpiresAt,
+    buckets: [],
+    updatedAt: now
+  }
+}
+
+function readCodexAuthCredentials(): { accessToken: string; accountId: string | null } | null {
+  try {
+    const authPath = path.join(resolvePaths().homeDir, '.codex', 'auth.json')
+    const stat = fs.lstatSync(authPath)
+    if (
+      !stat.isFile() ||
+      stat.isSymbolicLink() ||
+      stat.size <= 0 ||
+      stat.size > CODEX_AUTH_MAX_BYTES
+    ) {
+      return null
+    }
+    const raw = fs.readFileSync(authPath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed)) return null
+    const tokens = isRecord(parsed.tokens) ? parsed.tokens : null
+    const rawToken =
+      (tokens && typeof tokens.access_token === 'string' ? tokens.access_token : null) ??
+      (typeof parsed.access_token === 'string' ? parsed.access_token : null)
+    const accessToken = rawToken?.trim() ?? ''
+    if (!accessToken) return null
+    const rawAccountId =
+      (tokens && typeof tokens.account_id === 'string' ? tokens.account_id : null) ??
+      (typeof parsed.account_id === 'string' ? parsed.account_id : null)
+    const accountId = rawAccountId?.trim() || null
+    return { accessToken, accountId }
+  } catch {
+    return null
+  }
+}
+
+export function shouldSkipAgyUsageProbe(options?: {
+  skipCliDiscovery?: boolean
+  agyUsageRunner?: () => Promise<string>
+}): boolean {
+  if (options?.skipCliDiscovery === true) return true
+  if (isPluginCheckEnvironment()) return true
+  if (customAgyUsageRunnerForTest !== null || options?.agyUsageRunner !== undefined) {
+    return false
+  }
+  if (customAccountQuotaRunnerForTest !== null) {
+    return true
+  }
+  const skipEnv = process.env.ORCA_MODEL_ROUTER_SKIP_CLI?.trim().toLowerCase()
+  if (skipEnv === '1' || skipEnv === 'true') return true
+  if (isAutomatedTestRuntime()) return true
+  return false
+}
+
+export function shouldSkipCodexUsageProbe(options?: {
+  skipCliDiscovery?: boolean
+  codexUsageRunner?: CodexUsageRunner
+}): boolean {
+  if (options?.skipCliDiscovery === true) return true
+  if (isPluginCheckEnvironment()) return true
+  if (customCodexUsageRunnerForTest !== null || options?.codexUsageRunner !== undefined) {
+    return false
+  }
+  if (customAccountQuotaRunnerForTest !== null) {
+    return true
+  }
+  const skipEnv = process.env.ORCA_MODEL_ROUTER_SKIP_CLI?.trim().toLowerCase()
+  if (skipEnv === '1' || skipEnv === 'true') return true
+  if (isAutomatedTestRuntime()) return true
+  return false
+}
+
 export function shouldSkipAccountQuotaProbe(options?: {
   skipCliDiscovery?: boolean
   agyUsageRunner?: () => Promise<string>
+  codexUsageRunner?: CodexUsageRunner
 }): boolean {
   if (options?.skipCliDiscovery === true) return true
   if (isPluginCheckEnvironment()) return true
   if (
     customAccountQuotaRunnerForTest !== null ||
     customAgyUsageRunnerForTest !== null ||
-    options?.agyUsageRunner !== undefined
+    customCodexUsageRunnerForTest !== null ||
+    options?.agyUsageRunner !== undefined ||
+    options?.codexUsageRunner !== undefined
   ) {
     return false
   }
@@ -972,14 +1173,16 @@ const accountQuotaCache = createSingleFlightCache<CachedAccountQuotaProbe>(
       }
       return {
         ...parseAccountListToEntries(stdout, now, 'en'),
-        agyAttemptedAt: null
+        agyAttemptedAt: null,
+        codexAttemptedAt: null
       }
     } catch {
       return {
         fetchState: 'unavailable',
         entries: [],
         checkedAt: now,
-        agyAttemptedAt: null
+        agyAttemptedAt: null,
+        codexAttemptedAt: null
       }
     }
   },
@@ -1019,7 +1222,25 @@ function shouldProbeAgyUsage(
     agyEntry.info.weekly !== null
   if (!hasBucketsOrWindows) return true
   const updatedAt = agyEntry.info.updatedAt
-  if (updatedAt === null || updatedAt <= 0 || now - updatedAt > AGY_STALE_THRESHOLD_MS) {
+  if (updatedAt === null || updatedAt <= 0 || now - updatedAt >= AGY_STALE_THRESHOLD_MS) {
+    return true
+  }
+  return false
+}
+
+export function shouldTriggerCodexUsageFallback(
+  probe: CachedAccountQuotaProbe,
+  options: { forceRefresh: boolean; now: number }
+): boolean {
+  if (options.forceRefresh) return true
+  const codexEntry = probe.entries.find(
+    (entry) => entry.info.providerKey.toLowerCase() === 'codex'
+  )
+  if (!codexEntry) return true
+  if (codexEntry.info.status !== 'ok') return true
+  if (!codexEntry.info.session && !codexEntry.info.weekly) return true
+  const updatedAt = codexEntry.info.updatedAt
+  if (updatedAt === null || updatedAt <= 0 || options.now - updatedAt >= CODEX_STALE_THRESHOLD_MS) {
     return true
   }
   return false
@@ -1043,7 +1264,9 @@ async function invokeAgyUsageCli(runner?: () => Promise<string>): Promise<string
   if (agyUsageInFlight !== null) {
     return agyUsageInFlight
   }
-  const pending = (async () => {
+  let pending: Promise<string | null> | null = null
+  pending = (async () => {
+    await Promise.resolve()
     try {
       const agyBin = findAgyCliBinary()
       const res = await execFileAsync(agyBin, ['usage', '--json'], {
@@ -1055,12 +1278,62 @@ async function invokeAgyUsageCli(runner?: () => Promise<string>): Promise<string
     } catch {
       return null
     } finally {
-      if (agyUsageInFlight === pending) {
+      if (pending !== null && agyUsageInFlight === pending) {
         agyUsageInFlight = null
       }
     }
   })()
   agyUsageInFlight = pending
+  return pending
+}
+
+export async function invokeCodexUsageProbe(runner?: CodexUsageRunner): Promise<string | null> {
+  if (runner) {
+    try {
+      return await runner()
+    } catch {
+      return null
+    }
+  }
+  if (customCodexUsageRunnerForTest !== null) {
+    try {
+      return await customCodexUsageRunnerForTest()
+    } catch {
+      return null
+    }
+  }
+  if (codexUsageInFlight !== null) {
+    return codexUsageInFlight
+  }
+  let pending: Promise<string | null> | null = null
+  pending = (async () => {
+    await Promise.resolve()
+    try {
+      const creds = readCodexAuthCredentials()
+      if (!creds) return null
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${creds.accessToken}`,
+        'User-Agent': 'codex-cli'
+      }
+      if (creds.accountId) {
+        headers['ChatGPT-Account-Id'] = creds.accountId
+      }
+      const res = await fetch(CODEX_WHAM_USAGE_URL, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(CODEX_USAGE_TIMEOUT_MS)
+      })
+      if (!res.ok) return null
+      return await res.text()
+    } catch {
+      return null
+    } finally {
+      if (pending !== null && codexUsageInFlight === pending) {
+        codexUsageInFlight = null
+      }
+    }
+  })()
+  codexUsageInFlight = pending
   return pending
 }
 
@@ -1074,6 +1347,9 @@ async function maybeEnrichWithAgyUsage(
   }
 ): Promise<CachedAccountQuotaProbe> {
   const { now, forceRefresh, referencedProviders, agyUsageRunner } = options
+  if (shouldSkipAgyUsageProbe({ agyUsageRunner })) {
+    return probe
+  }
   if (referencedProviders && !referencedProviders.has('antigravity')) {
     return probe
   }
@@ -1128,13 +1404,81 @@ async function maybeEnrichWithAgyUsage(
 
   probe.fetchState = 'ok'
   probe.entries = nextEntries
-  probe.checkedAt = probe.checkedAt ?? now
+  probe.checkedAt = Math.max(probe.checkedAt ?? 0, now)
+  return probe
+}
+
+async function maybeEnrichWithCodexUsage(
+  probe: CachedAccountQuotaProbe,
+  options: {
+    now: number
+    forceRefresh: boolean
+    referencedProviders?: ReadonlySet<string>
+    codexUsageRunner?: CodexUsageRunner
+  }
+): Promise<CachedAccountQuotaProbe> {
+  const { now, forceRefresh, referencedProviders, codexUsageRunner } = options
+  if (shouldSkipCodexUsageProbe({ codexUsageRunner })) {
+    return probe
+  }
+  if (referencedProviders && !referencedProviders.has('codex')) {
+    return probe
+  }
+  if (
+    !forceRefresh &&
+    probe.codexAttemptedAt != null &&
+    now - probe.codexAttemptedAt < ACCOUNT_QUOTA_CACHE_TTL_MS
+  ) {
+    return probe
+  }
+  if (!shouldTriggerCodexUsageFallback(probe, { forceRefresh, now })) {
+    return probe
+  }
+
+  const existingIdx = probe.entries.findIndex(
+    (entry) => entry.info.providerKey.toLowerCase() === 'codex'
+  )
+  const existingInfo = existingIdx >= 0 ? probe.entries[existingIdx]!.info : undefined
+
+  const stdout = await invokeCodexUsageProbe(codexUsageRunner)
+  probe.codexAttemptedAt = now
+
+  if (!stdout) {
+    return probe
+  }
+
+  const codexInfo = parseCodexWhamUsageOutput(stdout, 'en', now, existingInfo)
+  if (!codexInfo) {
+    return probe
+  }
+
+  const codexEntry: ParsedAccountEntry = {
+    info: codexInfo,
+    rawStatus: codexInfo.status === 'rate_limited' ? 'rate_limited' : 'ok',
+    hasQuotaData: true,
+    normalizedAliases: buildProviderAliases(codexInfo.providerKey, 'codex')
+  }
+
+  const nextEntries = [...probe.entries]
+  const currentIdx = nextEntries.findIndex(
+    (entry) => entry.info.providerKey.toLowerCase() === 'codex'
+  )
+  if (currentIdx >= 0) {
+    nextEntries[currentIdx] = codexEntry
+  } else {
+    nextEntries.push(codexEntry)
+  }
+
+  probe.fetchState = 'ok'
+  probe.entries = nextEntries
+  probe.checkedAt = Math.max(probe.checkedAt ?? 0, now)
   return probe
 }
 
 export function clearAccountQuotaCache(): void {
   accountQuotaCache.clear()
   agyUsageInFlight = null
+  codexUsageInFlight = null
 }
 
 export function setAccountQuotaRunnerForTest(runner: (() => Promise<string>) | null): void {
@@ -1146,6 +1490,12 @@ export function setAgyUsageRunnerForTest(runner: (() => Promise<string>) | null)
   customAgyUsageRunnerForTest = runner
   accountQuotaCache.clear()
   agyUsageInFlight = null
+}
+
+export function setCodexUsageRunnerForTest(runner: CodexUsageRunner | null): void {
+  customCodexUsageRunnerForTest = runner
+  accountQuotaCache.clear()
+  codexUsageInFlight = null
 }
 
 export function peekAccountQuotasCache(
@@ -1162,6 +1512,7 @@ export async function collectAccountQuotas(
     probeMode?: 'full' | 'cached_only' | 'hermes_cached_only'
     now?: number
     agyUsageRunner?: () => Promise<string>
+    codexUsageRunner?: CodexUsageRunner
   }
 ): Promise<OrcaAccountQuotaSnapshot> {
   const now = options?.now ?? Date.now()
@@ -1195,13 +1546,21 @@ export async function collectAccountQuotas(
     forceRefresh: options?.forceRefresh,
     now
   })
-  const enrichedProbe = await maybeEnrichWithAgyUsage(baseProbe, {
-    now,
-    forceRefresh: options?.forceRefresh === true,
-    referencedProviders: referenced,
-    agyUsageRunner: options?.agyUsageRunner
-  })
-  return filterCachedEntries(enrichedProbe, referenced, locale)
+  await Promise.all([
+    maybeEnrichWithAgyUsage(baseProbe, {
+      now,
+      forceRefresh: options?.forceRefresh === true,
+      referencedProviders: referenced,
+      agyUsageRunner: options?.agyUsageRunner
+    }),
+    maybeEnrichWithCodexUsage(baseProbe, {
+      now,
+      forceRefresh: options?.forceRefresh === true,
+      referencedProviders: referenced,
+      codexUsageRunner: options?.codexUsageRunner
+    })
+  ])
+  return filterCachedEntries(baseProbe, referenced, locale)
 }
 
 function stableEntriesDigest(probe: CachedAccountQuotaProbe | null): string {
@@ -1220,6 +1579,7 @@ export async function refreshAccountQuotas(options?: {
   now?: number
   referencedProviders?: ReadonlySet<string>
   agyUsageRunner?: () => Promise<string>
+  codexUsageRunner?: CodexUsageRunner
 }): Promise<boolean> {
   if (shouldSkipAccountQuotaProbe(options)) {
     return false
@@ -1231,11 +1591,19 @@ export async function refreshAccountQuotas(options?: {
     forceRefresh: options?.forceRefresh ?? true,
     now
   })
-  const after = await maybeEnrichWithAgyUsage(afterBase, {
-    now,
-    forceRefresh: options?.forceRefresh === true,
-    referencedProviders: options?.referencedProviders,
-    agyUsageRunner: options?.agyUsageRunner
-  })
-  return beforeDigest !== stableEntriesDigest(after)
+  await Promise.all([
+    maybeEnrichWithAgyUsage(afterBase, {
+      now,
+      forceRefresh: options?.forceRefresh === true,
+      referencedProviders: options?.referencedProviders,
+      agyUsageRunner: options?.agyUsageRunner
+    }),
+    maybeEnrichWithCodexUsage(afterBase, {
+      now,
+      forceRefresh: options?.forceRefresh === true,
+      referencedProviders: options?.referencedProviders,
+      codexUsageRunner: options?.codexUsageRunner
+    })
+  ])
+  return beforeDigest !== stableEntriesDigest(afterBase)
 }

@@ -1707,7 +1707,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.4')
+  assert.equal(PLUGIN_VERSION, '2.4.5')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1955,7 +1955,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.4' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.5' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -2104,7 +2104,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiFull.settled()
-    const headerDanger = uiFull.find({ type: 'Button', text: /1 Exhausted/ })
+    const headerDanger = uiFull.find({ type: 'Button', text: '● Antigravity Exhausted' })
     assert.ok(headerDanger)
     assert.equal(headerDanger.props.tone, 'danger')
     await uiFull.select({ label: 'Navigation' }, 'status')
@@ -2115,5 +2115,227 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
     assert.deepEqual(uiFull.errors, [])
   } finally {
     await uiFull.unmount()
+  }
+})
+
+test('v2.4.5 non-contagious header summary, Stages per-model quota badges, and Status 3m auto-sync hint (EN & ZH)', async () => {
+  const nowMs = new Date(2026, 11, 22, 19, 15, 0, 0).getTime()
+
+  const cfg = createEmptyConfig('en', nowMs)
+  cfg.stages.plan.models = [
+    { model: 'opencode/provider-alpha/glm-5', effort: 'high' },
+    { model: 'antigravity/claude-opus-4', effort: 'high' }
+  ]
+  cfg.stages.build.models = [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }]
+  cfg.stages.review.models = [{ model: 'codex/gpt-5', effort: 'high' }]
+
+  const quotas: OrcaAccountQuotaSnapshot = {
+    fetchState: 'ok',
+    checkedAt: nowMs,
+    hiddenUnconfiguredCount: 0,
+    providers: [
+      {
+        providerKey: 'codex',
+        displayName: 'Codex',
+        status: 'rate_limited',
+        statusLabel: 'Rate Limited',
+        planType: 'Plus',
+        session: {
+          usedPercent: 100,
+          remainingPercent: 0,
+          windowMinutes: 300,
+          resetsAt: nowMs + 3_600_000,
+          resetDescription: null
+        },
+        weekly: null,
+        monthly: null,
+        prepaidBalance: null,
+        resetCreditsAvailable: null,
+        resetCreditsNextExpiresAt: null,
+        buckets: [],
+        updatedAt: nowMs
+      },
+      {
+        providerKey: 'antigravity',
+        displayName: 'Antigravity',
+        status: 'ok',
+        statusLabel: 'OK',
+        planType: 'Pro',
+        session: null,
+        weekly: null,
+        monthly: null,
+        prepaidBalance: null,
+        resetCreditsAvailable: null,
+        resetCreditsNextExpiresAt: null,
+        buckets: [
+          {
+            label: 'Claude and GPT models · 5h',
+            group: 'Claude and GPT models',
+            windowName: '5h',
+            usedPercent: 100,
+            remainingPercent: 0,
+            windowMinutes: 300,
+            resetsAt: nowMs + 7_200_000,
+            resetDescription: null
+          },
+          {
+            label: 'Gemini Models · 5h',
+            group: 'Gemini Models',
+            windowName: '5h',
+            usedPercent: 44,
+            remainingPercent: 56,
+            windowMinutes: 300,
+            resetsAt: nowMs + 7_200_000,
+            resetDescription: null
+          }
+        ],
+        updatedAt: nowMs
+      }
+    ]
+  }
+
+  const ui = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () => {
+          const snap = makeSnapshot({
+            config: cfg,
+            syncState: 'synced_global',
+            discoveredModels: SAMPLE_DISCOVERED,
+            accountQuotas: quotas
+          })
+          snap.diagnostics.checkedAt = nowMs
+          return snap
+        }
+      }
+    })
+  })
+
+  try {
+    await ui.settled()
+
+    // 1) Header pill specifies Codex is exhausted while others remain OK
+    const headerPillEn = ui.find({ type: 'Button', text: '● Codex Exhausted · Others OK' })
+    assert.ok(headerPillEn)
+    assert.equal(headerPillEn.props.tone, 'danger')
+
+    // 2) Stages tab renders independent per-model quota badges without contaminating OpenCode relay or Gemini
+    const buildQuotaBadgeEn = ui.find({
+      type: 'Badge',
+      text: '#1 agy/gemini-2.5-pro · 56% left'
+    })
+    assert.ok(buildQuotaBadgeEn)
+    assert.equal(buildQuotaBadgeEn.props.tone, 'success')
+
+    const reviewQuotaBadgeEn = ui.find({
+      type: 'Badge',
+      text: '#1 codex/gpt-5 · Exhausted'
+    })
+    assert.ok(reviewQuotaBadgeEn)
+    assert.equal(reviewQuotaBadgeEn.props.tone, 'danger')
+
+    const planClaudeQuotaBadgeEn = ui.find({
+      type: 'Badge',
+      text: '#2 agy/claude-opus-4 · Exhausted'
+    })
+    assert.ok(planClaudeQuotaBadgeEn)
+    assert.equal(planClaudeQuotaBadgeEn.props.tone, 'danger')
+
+    // OpenCode relay must NOT get any quota badge
+    assert.equal(ui.find({ type: 'Badge', text: /glm-5/ }), null)
+
+    // Fixed column widths in Stages tab stay intact
+    const stagesTreeEn = findTabSubtree(ui.tree(), 'stages')
+    assert.equal(
+      findParentBoxOf(stagesTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === '#1')
+        ?.props?.width,
+      34
+    )
+    assert.equal(
+      findParentBoxOf(
+        stagesTreeEn,
+        (el) => el.type === 'Select' && el.props?.label === '2. Build & Fix #1 effort'
+      )?.props?.width,
+      84
+    )
+    assert.equal(
+      findParentBoxOf(
+        stagesTreeEn,
+        (el) => el.type === 'Select' && el.props?.label === '2. Build & Fix strategy'
+      )?.props?.width,
+      132
+    )
+
+    // 3) Status tab shows 3m auto-sync hint and preserves fixed quota column widths
+    await ui.select({ label: 'Navigation' }, 'status')
+    assert.ok(ui.find({ text: 'Auto-synced every 3m · Last synced' }))
+    const statusTreeEn = findTabSubtree(ui.tree(), 'status')
+    assert.equal(
+      findParentBoxOf(statusTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Plus')
+        ?.props?.width,
+      60
+    )
+    assert.equal(
+      findParentBoxOf(
+        statusTreeEn,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Rate Limited'
+      )?.props?.width,
+      92
+    )
+    assert.equal(
+      findParentBoxOf(
+        statusTreeEn,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '0% left · 100% used'
+      )?.props?.width,
+      156
+    )
+
+    // 4) Switch live to ZH and confirm localized header pill, 3m auto-sync hint, per-model badges, and ZH widths
+    await ui.press({ type: 'Button', text: '中文' })
+    const headerPillZh = ui.find({ type: 'Button', text: '● Codex 耗尽 · 其余可用' })
+    assert.ok(headerPillZh)
+    assert.equal(headerPillZh.props.tone, 'danger')
+
+    assert.ok(ui.find({ text: '每 3 分钟自动同步 · 上次同步' }))
+    const statusTreeZh = findTabSubtree(ui.tree(), 'status')
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Plus')
+        ?.props?.width,
+      56
+    )
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === '限流')
+        ?.props?.width,
+      76
+    )
+
+    await ui.select({ label: '导航标签' }, 'stages')
+    const buildQuotaBadgeZh = ui.find({
+      type: 'Badge',
+      text: '#1 agy/gemini-2.5-pro · 余 56%'
+    })
+    assert.ok(buildQuotaBadgeZh)
+    assert.equal(buildQuotaBadgeZh.props.tone, 'success')
+    const reviewQuotaBadgeZh = ui.find({
+      type: 'Badge',
+      text: '#1 codex/gpt-5 · 已耗尽'
+    })
+    assert.ok(reviewQuotaBadgeZh)
+    assert.equal(reviewQuotaBadgeZh.props.tone, 'danger')
+
+    const stagesTreeZh = findTabSubtree(ui.tree(), 'stages')
+    assert.equal(
+      findParentBoxOf(
+        stagesTreeZh,
+        (el) => el.type === 'Select' && el.props?.label === '② 开发与修复 #1 推理强度'
+      )?.props?.width,
+      80
+    )
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
   }
 })
