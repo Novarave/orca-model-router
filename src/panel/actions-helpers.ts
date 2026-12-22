@@ -309,7 +309,7 @@ function mutateDraftStage(
     if (!prev) return prev
     const nextStages: Record<StageId, StageConfig> = {
       ...prev.stages,
-      [stageId]: withAutoStageNote(updater(prev.stages[stageId]), prev.locale)
+      [stageId]: withAutoStageNote(updater(prev.stages[stageId]), prev.locale, stageId)
     }
     return {
       ...prev,
@@ -948,7 +948,7 @@ export async function handleSave(options?: { forceOverwrite?: boolean }): Promis
     normalizedStages[stageId] = {
       strategy,
       models: normalizedModels,
-      note: generateStageNote(normalizedModels, locale)
+      note: generateStageNote(normalizedModels, locale, { stageId, strategy })
     }
   }
 

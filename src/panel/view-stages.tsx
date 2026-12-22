@@ -818,7 +818,7 @@ export function renderStagesTab(params: {
                 </Text>
               ) : stage.models.length > 0 ? (
                 <Text size="xs" muted={true}>
-                  {generateStageNote(stage.models, locale)}
+                  {generateStageNote(stage.models, locale, { stageId, strategy: stage.strategy })}
                 </Text>
               ) : null}
 
@@ -1127,7 +1127,10 @@ export function renderStagesTab(params: {
             {STAGE_ORDER.map((stageId, idx) => {
               const stageTitle = getStageTitle(stageId, locale)
               const stage = draft.stages[stageId]
-              const autoNote = generateStageNote(stage.models, locale)
+              const autoNote = generateStageNote(stage.models, locale, {
+                stageId,
+                strategy: stage.strategy
+              })
               return (
                 <Stack key={`note-${stageId}`} gap="xs">
                   {idx > 0 ? <Separator /> : null}

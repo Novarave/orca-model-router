@@ -1167,3 +1167,96 @@ test('v2.4.0 getModelSortGroup orders native Orca agents before OpenCode and Her
     'custom/my-model'
   ])
 })
+
+test('v2.4.0 P2 follow-through: live plan cross-collab/parallel stage notes render in UI and persist via handleSave', async () => {
+  const savedPayloads: RoutingSaveInput[] = []
+  const cfg = createEmptyConfig('en', 1766121600000)
+  cfg.stages.plan = {
+    strategy: 'risk_tiered',
+    models: [
+      { model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' },
+      { model: 'claude/claude-opus-4', effort: 'high' }
+    ],
+    note: ''
+  }
+  cfg.stages.build = {
+    strategy: 'parallel_split',
+    models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }],
+    note: ''
+  }
+  cfg.stages.review = {
+    strategy: 'risk_tiered',
+    models: [{ model: 'codex/gpt-5', effort: 'high' }],
+    note: ''
+  }
+
+  const discovered: ModelOption[] = [
+    ...SAMPLE_DISCOVERED,
+    {
+      value: 'opencode/provider-a/kimi-k3-pro',
+      label: 'opencode / provider-a / kimi-k3-pro',
+      family: 'kimi',
+      shortName: 'kimi-k3-pro',
+      supportedEfforts: ['low', 'high', 'max']
+    }
+  ]
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({
+          config: cfg,
+          syncState: 'synced_global',
+          configSha256: 'sha-plan-note',
+          discoveredModels: discovered
+        }),
+      'routing.save': (payload) => {
+        savedPayloads.push(payload)
+        return makeSnapshot({
+          revision: 2,
+          syncState: 'synced_global',
+          configSha256: 'sha-plan-note-2',
+          discoveredModels: discovered,
+          config: {
+            schemaVersion: 3,
+            locale: payload.locale,
+            syncGlobalRules: payload.syncGlobalRules,
+            updatedAt: 1766121600500,
+            stages: payload.stages
+          }
+        })
+      }
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    assert.deepEqual(ui.errors, [])
+    // 1. Live EN cross-collab plan note renders in Stage 1 card & Advanced notes
+    assert.ok(
+      ui.find({
+        text: 'Cross-collab (risk-tiered): oc/provider-a/kimi-k3-pro (max) ⇄ claude/claude-opus-4 (high)'
+      })
+    )
+
+    // 2. Switch plan strategy to parallel_split -> note updates immediately to Parallel collab
+    await ui.select({ label: '1. Plan & Architect strategy' }, 'parallel_split')
+    assert.ok(
+      ui.find({
+        text: 'Parallel collab: oc/provider-a/kimi-k3-pro (max) ∥ claude/claude-opus-4 (high)'
+      })
+    )
+
+    // 3. Switch to ZH -> localized parallel collab note renders and Save persists exact note
+    await ui.press({ type: 'Button', text: '中文' })
+    const expectedZhNote =
+      '并行协作：oc/provider-a/kimi-k3-pro（max） ∥ claude/claude-opus-4（high）'
+    assert.ok(ui.find({ text: expectedZhNote }))
+    await ui.press({ type: 'Button', text: '保存并全局生效' })
+    assert.equal(savedPayloads.length, 1)
+    assert.equal(savedPayloads[0]!.stages.plan.strategy, 'parallel_split')
+    assert.equal(savedPayloads[0]!.stages.plan.note, expectedZhNote)
+  } finally {
+    await ui.unmount()
+  }
+})

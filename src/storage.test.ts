@@ -932,6 +932,163 @@ with mock.patch.object(mod, "_orca_json", side_effect=fake_orca_stop_unknown):
     ok_stop, note_stop = mod._stop_and_confirm_orca_worker("disp_unknown_1", confirm_timeout=0.1, poll=0.05)
 assert ok_stop is False
 assert "stop_unknown" in note_stop
+
+# 12. P1 regression: relative --spec-file resolves against caller cwd (never reads stale same-named spec in --in / target subdir)
+with tempfile.TemporaryDirectory() as td:
+    caller_dir = os.path.join(td, "caller")
+    sub_dir = os.path.join(td, "target-subdir")
+    os.makedirs(caller_dir)
+    os.makedirs(sub_dir)
+    caller_spec = os.path.join(caller_dir, "spec.md")
+    stale_spec = os.path.join(sub_dir, "spec.md")
+    with open(caller_spec, "w", encoding="utf-8") as fh:
+        fh.write("CALLER_SPEC_CONTENT\\n")
+    with open(stale_spec, "w", encoding="utf-8") as fh:
+        fh.write("STALE_SUBDIR_SPEC_CONTENT\\n")
+    expected_abs_spec = os.path.realpath(caller_spec)
+    expected_sub_dir = os.path.realpath(sub_dir)
+    cfg_path = os.path.join(td, "rel-spec-routing.json")
+    log_path = os.path.join(td, "rel-spec-dispatch.log")
+    runs_dir = os.path.join(td, "rel-spec-runs")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "build": {
+                    "models": [
+                        {"model": "opencode/provider-a/model-1", "effort": "max"},
+                        {"model": "hermes/provider-b/model-2", "effort": "high"},
+                        {"model": "codex/gpt-5", "effort": "high"},
+                    ]
+                }
+            },
+            "dispatch": {}
+        }, fh)
+
+    # (a) --dry-run resolves relative spec.md to absolute caller path across OpenCode, Hermes, and Orca
+    dry_proc = mod.subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "build", "--spec-file", "spec.md", "--in", sub_dir, "--dry-run", "--json"],
+        cwd=caller_dir,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "ORCA_MODEL_ROUTING_JSON": cfg_path,
+            "STAGE_DISPATCH_RUNS_DIR": runs_dir,
+            "STAGE_DISPATCH_LOG": log_path,
+        },
+        check=True,
+    )
+    dry_plan = json.loads(dry_proc.stdout)["plan"]
+    assert len(dry_plan) == 3
+    oc_cmd = dry_plan[0]["command"]
+    hm_cmd = dry_plan[1]["command"]
+    orca_cmd = dry_plan[2]["command"]
+    assert oc_cmd[oc_cmd.index("--file") + 1] == expected_abs_spec
+    assert "--auto" in oc_cmd
+    assert hm_cmd[hm_cmd.index("--query-file") + 1] == expected_abs_spec
+    assert orca_cmd[orca_cmd.index("--spec-file") + 1] == expected_abs_spec
+    assert "spec.md" not in oc_cmd and "spec.md" not in hm_cmd and "spec.md" not in orca_cmd
+
+    fake_orca = os.path.join(td, "fake-orca-rel.py")
+    with open(fake_orca, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\n"
+            "import json\\n"
+            "print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))\\n"
+        )
+    os.chmod(fake_orca, 0o755)
+
+    # (b) Live OpenCode execution (--auto) in cwd=sub_dir reads caller's absolute spec.md (not sub_dir/spec.md)
+    capture_oc = os.path.join(td, "captured-opencode.json")
+    fake_oc = os.path.join(td, "fake-opencode-rel.py")
+    with open(fake_oc, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\n"
+            "import json, os, sys\\n"
+            "argv = sys.argv[1:]\\n"
+            "spec_arg = argv[argv.index('--file') + 1]\\n"
+            "content = open(spec_arg, encoding='utf-8').read().strip()\\n"
+            f"open({capture_oc!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.path.realpath(os.getcwd()), 'auto': '--auto' in argv, 'spec': spec_arg, 'content': content}}))\\n"
+        )
+    os.chmod(fake_oc, 0o755)
+    live_oc = mod.subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "build", "--spec-file", "spec.md", "--in", sub_dir, "--json"],
+        cwd=caller_dir,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "ORCA_CLI_COMMAND": fake_orca,
+            "ORCA_MODEL_ROUTING_JSON": cfg_path,
+            "OPENCODE_CLI_COMMAND": fake_oc,
+            "STAGE_DISPATCH_RUNS_DIR": runs_dir,
+            "STAGE_DISPATCH_LOG": log_path,
+        },
+        check=True,
+    )
+    assert json.loads(live_oc.stdout)["ok"] is True
+    oc_rec = json.loads(open(capture_oc, encoding="utf-8").read())
+    assert oc_rec["cwd"] == expected_sub_dir
+    assert oc_rec["auto"] is True
+    assert oc_rec["spec"] == expected_abs_spec
+    assert oc_rec["content"] == "CALLER_SPEC_CONTENT"
+
+    # (c) Live Hermes execution in cwd=sub_dir also receives caller's absolute spec.md (not sub_dir/spec.md)
+    capture_hm = os.path.join(td, "captured-hermes.json")
+    fake_bin_dir = os.path.join(td, "fake-bin")
+    os.makedirs(fake_bin_dir)
+    fake_hm = os.path.join(fake_bin_dir, "hermes")
+    with open(fake_hm, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\n"
+            "import json, os, sys\\n"
+            "argv = sys.argv[1:]\\n"
+            "spec_arg = argv[argv.index('--query-file') + 1]\\n"
+            "content = open(spec_arg, encoding='utf-8').read().strip()\\n"
+            f"open({capture_hm!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.path.realpath(os.getcwd()), 'spec': spec_arg, 'content': content}}))\\n"
+        )
+    os.chmod(fake_hm, 0o755)
+    live_hm = mod.subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "build", "--slot", "2", "--spec-file", "spec.md", "--in", sub_dir, "--json"],
+        cwd=caller_dir,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "ORCA_CLI_COMMAND": fake_orca,
+            "ORCA_MODEL_ROUTING_JSON": cfg_path,
+            "STAGE_DISPATCH_RUNS_DIR": runs_dir,
+            "STAGE_DISPATCH_LOG": log_path,
+        },
+        check=True,
+    )
+    assert json.loads(live_hm.stdout)["ok"] is True
+    hm_rec = json.loads(open(capture_hm, encoding="utf-8").read())
+    assert hm_rec["cwd"] == expected_sub_dir
+    assert hm_rec["spec"] == expected_abs_spec
+    assert hm_rec["content"] == "CALLER_SPEC_CONTENT"
+
+    # (d) Missing --spec-file and directory --spec-file fail fast with exit code 2 before backend launch
+    missing_proc = mod.subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "build", "--spec-file", "does-not-exist.md", "--in", sub_dir, "--dry-run"],
+        cwd=caller_dir,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ORCA_MODEL_ROUTING_JSON": cfg_path},
+    )
+    assert missing_proc.returncode == 2
+    assert "spec file not found" in missing_proc.stderr
+
+    dir_proc = mod.subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "build", "--spec-file", sub_dir, "--in", sub_dir, "--dry-run"],
+        cwd=caller_dir,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ORCA_MODEL_ROUTING_JSON": cfg_path},
+    )
+    assert dir_proc.returncode == 2
+    assert "not a regular file" in dir_proc.stderr
 print("PY_STAGE_DISPATCH_OK")
 `
   const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {

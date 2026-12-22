@@ -663,6 +663,7 @@ def _dotenv_value(name: str) -> str:
 
 
 def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) -> list[str]:
+    resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
     provider, model = _split_hermes_model(target["model"])
     if not provider:
         provider, model = target.get("provider", ""), target.get("targetModel", "")
@@ -696,7 +697,7 @@ def _build_hermes_command(target: dict, spec: str, *, redact_key: bool = False) 
     effort = str(target.get("effort") or "").strip().lower()
     if effort and effort != "default":
         cmd += ["--reasoning", effort]
-    cmd += ["--query-file", spec]
+    cmd += ["--query-file", resolved_spec]
     return cmd
 
 
@@ -731,6 +732,7 @@ def _opencode_env(opencode_bin: str) -> dict[str, str]:
 
 
 def _build_opencode_command(target: dict, spec: str, *, auto_approve: bool = True) -> list[str]:
+    resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
     provider, model = _split_opencode_model(target["model"])
     if not provider:
         provider, model = target.get("provider", ""), target.get("targetModel", "")
@@ -738,8 +740,24 @@ def _build_opencode_command(target: dict, spec: str, *, auto_approve: bool = Tru
     cmd = [_opencode_bin(), "run", "--archived"]
     if auto_approve:
         cmd.append("--auto")
-    cmd += ["-m", model_arg, "--file", spec, OPENCODE_FILE_PROMPT]
+    cmd += ["-m", model_arg, "--file", resolved_spec, OPENCODE_FILE_PROMPT]
     return cmd
+
+
+def _resolve_spec_file(raw_spec: str) -> tuple[str | None, str | None]:
+    """Resolve --spec-file against the caller's cwd and verify it is an existing regular file."""
+    raw = (raw_spec or "").strip()
+    if not raw:
+        return None, "spec file path is empty"
+    try:
+        resolved = Path(raw).expanduser().resolve(strict=False)
+        if not resolved.exists():
+            return None, "spec file not found"
+        if not resolved.is_file():
+            return None, "spec file path is not a regular file"
+    except (OSError, RuntimeError):
+        return None, "spec file path could not be resolved"
+    return str(resolved), None
 
 
 def _terminate_process(proc: subprocess.Popen, *, grace: float = 5.0) -> bool:
@@ -1448,7 +1466,8 @@ def _build_orca_command(
     else:
         cmd += ["--worktree", worktree or "current"]
     title = task_title.strip() if task_title else f"stage-dispatch {agent}/{model}"
-    cmd += ["--spec-file", spec, "--task-title", title]
+    resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
+    cmd += ["--spec-file", resolved_spec, "--task-title", title]
     return cmd
 
 
@@ -1876,6 +1895,11 @@ def main() -> int:
         print("[stage-dispatch] --name / --base-branch require --worktree new-child", file=sys.stderr)
         return 2
 
+    spec_file, spec_err = _resolve_spec_file(args.spec_file)
+    if not spec_file:
+        print(f"[stage-dispatch] invalid --spec-file: {spec_err}", file=sys.stderr)
+        return 2
+
     if not ROUTING_PATH.exists():
         print(f"[stage-dispatch] routing config not found: {ROUTING_PATH}", file=sys.stderr)
         return 1
@@ -1908,7 +1932,7 @@ def main() -> int:
                     worktree=args.worktree,
                     needs_named_worktree=needs_named_worktree,
                 )
-                cmd = [] if skipped_reason else _build_opencode_command(target, args.spec_file, auto_approve=True)
+                cmd = [] if skipped_reason else _build_opencode_command(target, spec_file, auto_approve=True)
             elif target.get("cli") == "hermes":
                 resolved_workdir, workdir_notice, _, skipped_reason = _resolve_cli_workdir(
                     "hermes",
@@ -1917,11 +1941,11 @@ def main() -> int:
                     worktree=args.worktree,
                     needs_named_worktree=needs_named_worktree,
                 )
-                cmd = [] if skipped_reason else _build_hermes_command(target, args.spec_file, redact_key=True)
+                cmd = [] if skipped_reason else _build_hermes_command(target, spec_file, redact_key=True)
             elif target.get("agent"):
                 cmd = _build_orca_command(
                     target,
-                    args.spec_file,
+                    spec_file,
                     args.repo,
                     args.worktree,
                     name=args.name,
@@ -2036,7 +2060,7 @@ def main() -> int:
                 print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
             outcome = _run_opencode_target(
                 target,
-                args.spec_file,
+                spec_file,
                 args.timeout,
                 cli_workdir,
                 stall_timeout=args.stall_timeout,
@@ -2063,11 +2087,11 @@ def main() -> int:
                 continue
             if workdir_notice:
                 print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
-            outcome = _run_hermes_target(target, args.spec_file, args.timeout, cli_workdir)
+            outcome = _run_hermes_target(target, spec_file, args.timeout, cli_workdir)
         elif target.get("agent"):
             outcome = _run_orca_target(
                 target,
-                args.spec_file,
+                spec_file,
                 args.repo,
                 args.worktree,
                 args.poll,
