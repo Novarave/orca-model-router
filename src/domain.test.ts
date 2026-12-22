@@ -28,23 +28,31 @@ import {
   configsEqual,
   createEmptyConfig,
   evaluateCrossFamilyWarnings,
+  evaluateModelQuota,
+  formatAbsoluteDateTime,
   formatModelOptionLabel,
+  formatQuotaResetText,
   formatQuotaWindowLabel,
   formatRelativeCountdown,
   generateStageNote,
   getSupportedEffortsForModel,
+  inferAntigravityModelGroupKind,
   inferHermesNativeEfforts,
   inferModelFamily,
   inferOpenCodeNativeEfforts,
   isConfigAllEmpty,
   isOpenCodeModel,
   isSameModelFamily,
+  matchAntigravityModelBuckets,
+  parseFallbackResetTimestamp,
   resolveAntigravityOrcaLaunch,
   resolveL3PlanModel,
   resolveStageRoute,
+  summarizeProviderQuotaExhaustion,
   validateModelId,
   withAutoStageNotes,
   type ModelOption,
+  type ProviderQuotaInfo,
   type RoutingConfig
 } from './types'
 
@@ -657,9 +665,248 @@ test('v2.4.1 version single source of truth: PLUGIN_VERSION dynamically matches 
     version: string
   }
   assert.equal(PLUGIN_VERSION, manifest.version)
+  assert.equal(PLUGIN_VERSION, '2.4.4')
   assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
   const versionSource = fs.readFileSync(path.join(repoRoot, 'src', 'version.ts'), 'utf8')
   assert.ok(versionSource.includes('orca-plugin.json'))
   assert.equal(versionSource.includes(`'${manifest.version}'`), false)
   assert.equal(versionSource.includes(`"${manifest.version}"`), false)
+})
+
+test('v2.4.4 concrete local date+time quota reset formatting and fallback parsing (timezone-safe)', () => {
+  // Reference local time: Tue 2026-12-22 17:11:00
+  const now = new Date(2026, 11, 22, 17, 11, 0, 0)
+  const nowMs = now.getTime()
+  const sameYearTarget = new Date(2026, 11, 28, 7, 36, 0, 0).getTime()
+  const sameDayTarget = new Date(2026, 11, 22, 21, 10, 0, 0).getTime()
+  const crossYearTarget = new Date(2027, 0, 2, 7, 36, 0, 0).getTime()
+
+  // 1) formatAbsoluteDateTime: same year & cross year in zh / zh-CN / en
+  assert.equal(formatAbsoluteDateTime(sameDayTarget, nowMs, 'zh'), '12月22日 21:10')
+  assert.equal(formatAbsoluteDateTime(sameYearTarget, nowMs, 'zh'), '12月28日 07:36')
+  assert.equal(formatAbsoluteDateTime(sameYearTarget, nowMs, 'zh-CN'), '12月28日 07:36')
+  assert.equal(formatAbsoluteDateTime(crossYearTarget, nowMs, 'zh'), '2027年1月2日 07:36')
+  assert.equal(formatAbsoluteDateTime(crossYearTarget, nowMs, 'zh-CN'), '2027年1月2日 07:36')
+
+  assert.equal(formatAbsoluteDateTime(sameYearTarget, nowMs, 'en'), 'Dec 28, 07:36')
+  assert.equal(formatAbsoluteDateTime(crossYearTarget, nowMs, 'en'), '2027-01-02 07:36')
+
+  // 2) formatQuotaResetText strictly prioritizes resetsAt over English resetDescription
+  assert.equal(
+    formatQuotaResetText(sameYearTarget, 'Sun 7:36 AM', nowMs, 'zh'),
+    '12月28日 07:36 重置'
+  )
+  assert.equal(
+    formatQuotaResetText(sameYearTarget, 'Sun 7:36 AM', nowMs, 'en'),
+    'Resets Dec 28, 07:36'
+  )
+  assert.equal(
+    formatQuotaResetText(crossYearTarget, null, nowMs, 'zh', 'expire'),
+    '2027年1月2日 07:36 过期'
+  )
+  assert.equal(
+    formatQuotaResetText(crossYearTarget, null, nowMs, 'en', 'expire'),
+    'Expires 2027-01-02 07:36'
+  )
+
+  // 3) parseFallbackResetTimestamp (a) ISO / 4-digit year
+  const isoStr = '2027-01-02T07:36:00Z'
+  const parsedIso = parseFallbackResetTimestamp(isoStr, nowMs)
+  assert.equal(parsedIso, Date.parse(isoStr))
+  const localIsoDate = new Date(parsedIso!)
+  const expectedIsoZh = `${localIsoDate.getFullYear()}年${localIsoDate.getMonth() + 1}月${localIsoDate.getDate()}日 ${String(localIsoDate.getHours()).padStart(2, '0')}:${String(localIsoDate.getMinutes()).padStart(2, '0')} 重置`
+  assert.equal(formatQuotaResetText(null, isoStr, nowMs, 'zh'), expectedIsoZh)
+
+  // 4) parseFallbackResetTimestamp (b) English relative countdowns
+  assert.equal(
+    parseFallbackResetTimestamp('in 4d 22h', nowMs),
+    nowMs + (4 * 24 + 22) * 3_600_000
+  )
+  assert.equal(formatQuotaResetText(null, 'in 4d 22h', nowMs, 'zh'), '12月27日 15:11 重置')
+  assert.equal(formatQuotaResetText(null, 'in 4d 22h', nowMs, 'en'), 'Resets Dec 27, 15:11')
+  assert.equal(formatQuotaResetText(null, '4 days, 23 hours', nowMs, 'zh'), '12月27日 16:11 重置')
+  assert.equal(formatQuotaResetText(null, '5h 12m', nowMs, 'zh'), '12月22日 22:23 重置')
+  assert.equal(formatQuotaResetText(null, '45m', nowMs, 'zh'), '12月22日 17:56 重置')
+  assert.equal(formatQuotaResetText(null, '~6d', nowMs, 'zh'), '12月28日 17:11 重置')
+
+  // 5) parseFallbackResetTimestamp (c) English weekday + 12/24h time & bare time
+  assert.equal(formatQuotaResetText(null, '9:10 PM', nowMs, 'zh'), '12月22日 21:10 重置')
+  assert.equal(formatQuotaResetText(null, '9:10 PM', nowMs, 'en'), 'Resets Dec 22, 21:10')
+  // Already-passed time today rolls over to tomorrow
+  assert.equal(formatQuotaResetText(null, '5:00 PM', nowMs, 'zh'), '12月23日 17:00 重置')
+  // Tue Dec 22 -> next Sun is Dec 27; next Monday is Dec 28
+  assert.equal(formatQuotaResetText(null, 'Sun 7:36 AM', nowMs, 'zh'), '12月27日 07:36 重置')
+  assert.equal(formatQuotaResetText(null, 'Sun 7:36 AM', nowMs, 'en'), 'Resets Dec 27, 07:36')
+  assert.equal(formatQuotaResetText(null, 'Monday 14:00', nowMs, 'zh'), '12月28日 14:00 重置')
+
+  // Cross-year weekday rollover: Wed 2026-12-30 10:00 -> Sat 7:36 AM is 2027-01-02 07:36
+  const lateDecNow = new Date(2026, 11, 30, 10, 0, 0, 0).getTime()
+  assert.equal(formatQuotaResetText(null, 'Sat 7:36 AM', lateDecNow, 'zh'), '2027年1月2日 07:36 重置')
+  assert.equal(
+    formatQuotaResetText(null, 'Sat 7:36 AM', lateDecNow, 'en'),
+    'Resets 2027-01-02 07:36'
+  )
+
+  // Invalid inputs return null cleanly
+  assert.equal(parseFallbackResetTimestamp('', nowMs), null)
+  assert.equal(parseFallbackResetTimestamp('unrecognized status', nowMs), null)
+  assert.equal(parseFallbackResetTimestamp('42', nowMs), null)
+  assert.equal(parseFallbackResetTimestamp('25:00', nowMs), null)
+  assert.equal(parseFallbackResetTimestamp('13:00 PM', nowMs), null)
+})
+
+test('v2.4.4 Antigravity model-family bucket matching isolates Gemini from exhausted Claude/GPT buckets and distinguishes partial vs full exhaustion', () => {
+  assert.equal(inferAntigravityModelGroupKind('antigravity/claude-opus-5-5'), 'claude_gpt')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/claude-sonnet-5-5'), 'claude_gpt')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/claude-haiku-4'), 'claude_gpt')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/gpt-5'), 'claude_gpt')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/gemini-4-neon'), 'gemini')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/gemini-4-carbon'), 'gemini')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/gemini-helium'), 'gemini')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/gemini-hydrogen'), 'gemini')
+  assert.equal(inferAntigravityModelGroupKind('antigravity/orchestrator'), 'gemini')
+
+  const nowMs = new Date(2026, 11, 22, 17, 11, 0, 0).getTime()
+  const resetMs = new Date(2026, 11, 28, 7, 36, 0, 0).getTime()
+
+  const agyPartial: ProviderQuotaInfo = {
+    providerKey: 'antigravity',
+    displayName: 'Antigravity',
+    status: 'ok',
+    statusLabel: 'OK',
+    planType: 'Pro',
+    // Even if a polluted top-level window reports 100%, matched model buckets must stay isolated
+    session: {
+      usedPercent: 100,
+      remainingPercent: 0,
+      windowMinutes: 300,
+      resetsAt: resetMs,
+      resetDescription: 'Sun 7:36 AM'
+    },
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [
+      {
+        label: 'Claude / GPT 模型 · 5h',
+        group: 'Claude and GPT models',
+        windowName: '5h',
+        usedPercent: 100,
+        remainingPercent: 0,
+        windowMinutes: 300,
+        resetsAt: resetMs,
+        resetDescription: 'Sun 7:36 AM'
+      },
+      {
+        label: 'Gemini 模型 · 5h',
+        group: 'Gemini Models',
+        windowName: '5h',
+        usedPercent: 34,
+        remainingPercent: 66,
+        windowMinutes: 300,
+        resetsAt: resetMs,
+        resetDescription: 'Sun 7:36 AM'
+      }
+    ],
+    updatedAt: nowMs
+  }
+
+  // Gemini models match ONLY Gemini Models bucket (66% left, healthy, zero pollution!)
+  assert.equal(matchAntigravityModelBuckets(agyPartial.buckets, 'antigravity/gemini-4-neon').length, 1)
+  for (const geminiModel of [
+    'antigravity/gemini-4-neon',
+    'antigravity/gemini-4-carbon',
+    'antigravity/gemini-helium',
+    'antigravity/gemini-hydrogen',
+    'antigravity/orchestrator'
+  ]) {
+    const evalGemini = evaluateModelQuota(agyPartial, geminiModel)
+    assert.equal(evalGemini.bucketScoped, true)
+    assert.equal(evalGemini.remainingPercent, 66)
+    assert.equal(evalGemini.usedPercent, 34)
+    assert.equal(evalGemini.isExhausted, false)
+    assert.equal(evalGemini.isLow, false)
+    assert.equal(evalGemini.tone, 'success')
+  }
+
+  // Claude / GPT models match ONLY Claude and GPT models bucket (0% left, exhausted)
+  for (const claudeModel of [
+    'antigravity/claude-sonnet-5-5',
+    'antigravity/claude-opus-5-5',
+    'antigravity/claude-haiku-4',
+    'antigravity/gpt-5'
+  ]) {
+    const evalClaude = evaluateModelQuota(agyPartial, claudeModel)
+    assert.equal(evalClaude.bucketScoped, true)
+    assert.equal(evalClaude.remainingPercent, 0)
+    assert.equal(evalClaude.usedPercent, 100)
+    assert.equal(evalClaude.isExhausted, true)
+    assert.equal(evalClaude.tone, 'danger')
+  }
+
+  // Channel-level partial exhaustion vs full exhaustion
+  const partialSummary = summarizeProviderQuotaExhaustion(agyPartial)
+  assert.equal(partialSummary.state, 'partial_exhausted')
+  assert.deepEqual(partialSummary.exhaustedGroupNames, ['Claude and GPT models'])
+  assert.equal(partialSummary.targetLabel, 'Antigravity (Claude and GPT models)')
+
+  const headerPartialZh = computeHeaderQuotaSummary(
+    {
+      checkedAt: nowMs,
+      accountQuotas: {
+        fetchState: 'ok',
+        hiddenUnconfiguredCount: 0,
+        checkedAt: nowMs,
+        providers: [agyPartial]
+      },
+      hermesAccounts: [],
+      hermesPoolSummary: null,
+      hermesQuotaSummary: null
+    },
+    'zh',
+    nowMs
+  )
+  assert.ok(headerPartialZh)
+  assert.equal(headerPartialZh.tone, 'warning')
+  assert.equal(headerPartialZh.exhaustedCount, 0)
+  assert.equal(headerPartialZh.partialExhaustedCount, 1)
+  assert.ok(headerPartialZh.tooltip.includes('Antigravity (Claude and GPT models)'))
+  assert.ok(headerPartialZh.tooltip.includes('12月28日 07:36 重置'))
+  assert.equal(headerPartialZh.tooltip.includes('Sun 7:36 AM'), false)
+
+  // Full exhaustion (all buckets 100%)
+  const agyFull: ProviderQuotaInfo = {
+    ...agyPartial,
+    status: 'rate_limited',
+    buckets: agyPartial.buckets.map((bucket) => ({
+      ...bucket,
+      usedPercent: 100,
+      remainingPercent: 0
+    }))
+  }
+  const fullSummary = summarizeProviderQuotaExhaustion(agyFull)
+  assert.equal(fullSummary.state, 'all_exhausted')
+  assert.equal(fullSummary.targetLabel, 'Antigravity (Claude and GPT models, Gemini Models)')
+
+  const headerFullEn = computeHeaderQuotaSummary(
+    {
+      checkedAt: nowMs,
+      accountQuotas: {
+        fetchState: 'ok',
+        hiddenUnconfiguredCount: 0,
+        checkedAt: nowMs,
+        providers: [agyFull]
+      },
+      hermesAccounts: [],
+      hermesPoolSummary: null,
+      hermesQuotaSummary: null
+    },
+    'en',
+    nowMs
+  )
+  assert.ok(headerFullEn)
+  assert.equal(headerFullEn.tone, 'danger')
+  assert.equal(headerFullEn.exhaustedCount, 1)
 })
