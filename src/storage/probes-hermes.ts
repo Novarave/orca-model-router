@@ -2,6 +2,7 @@
 // for novarave.model-router (v1.0.0). Spawns ZERO subprocesses when Hermes is not present or configured.
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import path from 'node:path'
 import { promisify } from 'node:util'
 import {
   DEFAULT_LOCALE,
@@ -585,6 +586,44 @@ function shouldSkipHermesCli(options?: { skipCliDiscovery?: boolean }): boolean 
   return false
 }
 
+function findHermesCliBinary(): string | null {
+  const pathEnv = process.env.PATH ?? ''
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+  for (const dir of dirs) {
+    const candidate = path.join(dir, 'hermes')
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate
+      }
+    } catch {
+      // ignore inaccessible PATH entries
+    }
+  }
+  for (const fallback of ['/opt/homebrew/bin/hermes', '/usr/local/bin/hermes']) {
+    try {
+      if (fs.existsSync(fallback)) {
+        return fallback
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null
+}
+
+export function isHermesInstalled(homeDirInput?: string): boolean {
+  if (findHermesCliBinary() !== null) {
+    return true
+  }
+  const paths = resolvePaths(homeDirInput)
+  const hermesDir = path.dirname(paths.hermesAuthPath)
+  try {
+    return fs.statSync(hermesDir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 async function runHermesCliCommand(
   args: readonly string[]
 ): Promise<{ ok: true; stdout: string } | { ok: false }> {
@@ -593,7 +632,11 @@ async function runHermesCliCommand(
       const res = await customHermesCliRunnerForTest(args, { timeout: HERMES_CLI_TIMEOUT_MS })
       return { ok: true, stdout: res.stdout ?? '' }
     }
-    const res = await execFileAsync('hermes', [...args], {
+    const hermesBin = findHermesCliBinary()
+    if (!hermesBin) {
+      return { ok: false }
+    }
+    const res = await execFileAsync(hermesBin, [...args], {
       timeout: HERMES_CLI_TIMEOUT_MS,
       maxBuffer: 256 * 1024
     })

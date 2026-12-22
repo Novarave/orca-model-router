@@ -16,6 +16,7 @@ import {
   collectDiagnostics,
   createSingleFlightCache,
   discoverHermesConfigModels,
+  extractReferencedOrcaProviders,
   hasStrictSignedBlock,
   inspectMarkers,
   normalizeRoutingInput,
@@ -25,6 +26,7 @@ import {
   removeManagedBlockFromText,
   removeManagedBlocksFromDisk,
   renderManagedRuleBlock,
+  renderRoutingJson,
   renderRoutingMarkdown,
   setBeforeBackupPublishHookForTest,
   syncToDisk,
@@ -33,6 +35,7 @@ import {
   writeBackupExclusive
 } from './storage-sync'
 import {
+  OPENCODE_GPT_EFFORTS,
   buildDispatchMap,
   createEmptyConfig,
   type RoutingConfig
@@ -773,6 +776,162 @@ assert out_rej["ok"] is False
 assert out_rej["kind"] == "quota"
 assert out_rej["terminated"] is True
 assert out_rej["abortFailover"] is False
+
+# 8. Managed antigravityAccounts quota preflight fallback (active > selected > first)
+managed_limits = {
+    "antigravity": {"status": "unavailable", "buckets": []},
+    "antigravityAccounts": [
+        {"active": False, "selected": True, "rateLimits": {"buckets": [{"group": "Gemini Models", "usedPercent": 10}]}},
+        {"active": True, "selected": False, "rateLimits": {"buckets": [{"group": "Gemini Models", "usedPercent": 100}]}},
+    ],
+}
+assert mod._preflight_block("antigravity", "gemini-2.5-pro", managed_limits) is not None
+assert mod._preflight_block("antigravity", "claude-opus-4", managed_limits) is None
+
+# 9. _opencode_env preserves user proxy if set and NEVER injects any hardcoded local proxy port when unset
+clean_env = {"PATH": "/usr/bin"}
+with mock.patch.dict(os.environ, clean_env, clear=True):
+    oc_env_none = mod._opencode_env("/opt/bin/opencode")
+assert "HTTPS_PROXY" not in oc_env_none and "HTTP_PROXY" not in oc_env_none
+assert "/opt/bin" in oc_env_none["PATH"].split(os.pathsep)
+
+with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "HTTPS_PROXY": "http://proxy.example.internal:8080"}, clear=True):
+    oc_env_proxy = mod._opencode_env("opencode")
+assert oc_env_proxy["HTTP_PROXY"] == "http://proxy.example.internal:8080"
+assert oc_env_proxy["HTTPS_PROXY"] == "http://proxy.example.internal:8080"
+
+# 10. OpenCode streaming 0s quota circuit breaker, prose non-false-positive, stall kill, workdir isolation, and fixed-enum log sanitization
+with tempfile.TemporaryDirectory() as td:
+    caller_dir = os.path.join(td, "caller")
+    repo_dir = os.path.join(td, "repo")
+    in_dir = os.path.join(td, "explicit-in")
+    os.makedirs(caller_dir)
+    os.makedirs(repo_dir)
+    os.makedirs(in_dir)
+    spec_file = os.path.join(td, "spec.md")
+    with open(spec_file, "w", encoding="utf-8") as fh:
+        fh.write("demo opencode spec\\n")
+    cfg_path = os.path.join(td, "routing.json")
+    log_path = os.path.join(td, "dispatch.log")
+    runs_dir = os.path.join(td, "runs")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "ops": {
+                    "models": [
+                        {"model": "opencode/provider-a/model-1", "effort": "max"},
+                        {"model": "opencode/provider-a/model-2", "effort": "high"},
+                    ]
+                }
+            },
+            "dispatch": {}
+        }, fh)
+
+    # Workdir isolation: --in beats --repo; unresolved --repo & named new-child skip cleanly
+    d_in, _, sk_in, _ = mod._resolve_cli_workdir("opencode", in_dir, repo_dir, worktree="new-child", needs_named_worktree=False)
+    assert d_in == os.path.realpath(in_dir) and sk_in is None
+    d_repo, notice_repo, sk_repo, _ = mod._resolve_cli_workdir("opencode", None, repo_dir, worktree="new-child", needs_named_worktree=False)
+    assert d_repo == os.path.realpath(repo_dir) and sk_repo is None and notice_repo is not None
+    d_named, _, sk_named, _ = mod._resolve_cli_workdir("opencode", None, repo_dir, worktree="new-child", needs_named_worktree=True)
+    assert d_named is None and sk_named == "unisolated_opencode"
+    d_bad, _, sk_bad, _ = mod._resolve_cli_workdir("opencode", None, "/nonexistent-dir-v240-check", worktree="new-child", needs_named_worktree=False)
+    assert d_bad is None and sk_bad == "unisolated_opencode"
+
+    # Prose mentioning HTTP 429 must NOT trigger streaming circuit breaker and suppresses verbatim output
+    prose_secret = "VERBATIM_OPENCODE_PROSE_SECRET"
+    with mock.patch.object(
+        mod,
+        "_build_opencode_command",
+        return_value=[sys.executable, "-c", f"print('Test summary: HTTP 429 handled {prose_secret}'); print('- case: HTTP 429 passed')"],
+    ):
+        out_prose = mod._run_opencode_target(
+            {"model": "opencode/provider-a/model-1", "effort": "max"},
+            spec_file, timeout=5.0, workdir=repo_dir, stall_timeout=5.0
+        )
+    assert out_prose["ok"] is True
+    assert out_prose["kind"] == "ok"
+    assert prose_secret not in json.dumps(out_prose)
+
+    # Real streaming Error: HTTP 429 Too Many Requests + sleep 30 aborts immediately (< 2s) and suppresses verbatim output
+    import time as _time
+    fake_email = "@".join(["leak", "example.test"])
+    fake_sk = "-".join(["sk", "syntheticsecret99999"])
+    t0 = _time.monotonic()
+    with mock.patch.object(
+        mod,
+        "_build_opencode_command",
+        return_value=[
+            sys.executable,
+            "-c",
+            f"import sys, time; print('Error: HTTP 429 Too Many Requests user={fake_email} key={fake_sk} {prose_secret}', file=sys.stderr, flush=True); time.sleep(30)",
+        ],
+    ):
+        out_cb = mod._run_opencode_target(
+            {"model": "opencode/provider-a/model-1", "effort": "max"},
+            spec_file, timeout=15.0, workdir=repo_dir, stall_timeout=15.0, terminate_grace=0.5
+        )
+    assert (_time.monotonic() - t0) < 3.0
+    assert out_cb["ok"] is False
+    assert out_cb["kind"] == "quota"
+    assert out_cb.get("httpCode") == "429"
+    assert out_cb["terminated"] is True
+    assert out_cb["abortFailover"] is False
+    serialized_cb = json.dumps(out_cb)
+    assert prose_secret not in serialized_cb
+    assert fake_email not in serialized_cb
+    assert fake_sk not in serialized_cb
+
+    # OpenCode stall timeout kills hung process group cleanly
+    with mock.patch.object(
+        mod,
+        "_build_opencode_command",
+        return_value=[sys.executable, "-c", "import time; time.sleep(30)"],
+    ):
+        out_stall = mod._run_opencode_target(
+            {"model": "opencode/provider-a/model-1", "effort": "max"},
+            spec_file, timeout=15.0, workdir=repo_dir, stall_timeout=0.25, terminate_grace=0.5
+        )
+    assert out_stall["ok"] is False
+    assert out_stall["kind"] == "stall"
+    assert out_stall["terminated"] is True
+    assert out_stall["abortFailover"] is False
+
+    # Fixed-enum sanitized stage-dispatch.log with 0o600 permissions
+    with mock.patch.object(mod, "LOG_PATH", mod.Path(log_path)):
+        mod._log({
+            "stage": "ops",
+            "ok": False,
+            "usedModel": None,
+            "dispatchId": None,
+            "attempts": [{
+                "index": 1,
+                "model": "opencode/provider-a/model-1",
+                "ok": False,
+                "kind": "quota",
+                "httpCode": "429",
+                "detail": f"raw {fake_email} {fake_sk} 123e4567-e89b-12d3-a456-426614174000",
+            }],
+        })
+    assert (os.stat(log_path).st_mode & 0o777) == 0o600
+    log_raw = open(log_path, encoding="utf-8").read()
+    assert fake_email not in log_raw
+    assert fake_sk not in log_raw
+    assert "123e4567-e89b-12d3-a456-426614174000" not in log_raw
+    log_obj = json.loads(log_raw.strip())
+    assert log_obj["attempts"][0]["detail"] == "quota_or_auth http=429"
+
+# 11. Orca worker-stop stop_unknown + live liveness blocks failover cleanly
+def fake_orca_stop_unknown(args, timeout=120):
+    if args[:2] == ["orchestration", "worker-stop"]:
+        return {"ok": False, "error": {"code": "stop_unknown", "message": "exit not proven"}}
+    if args[:2] == ["orchestration", "worker-show"]:
+        return {"ok": True, "result": {"state": "ready", "liveness": "live", "terminalState": "active"}}
+    return {"ok": True, "result": {}}
+
+with mock.patch.object(mod, "_orca_json", side_effect=fake_orca_stop_unknown):
+    ok_stop, note_stop = mod._stop_and_confirm_orca_worker("disp_unknown_1", confirm_timeout=0.1, poll=0.05)
+assert ok_stop is False
+assert "stop_unknown" in note_stop
 print("PY_STAGE_DISPATCH_OK")
 `
   const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {
@@ -780,4 +939,238 @@ print("PY_STAGE_DISPATCH_OK")
     timeout: 15_000
   })
   assert.ok(out.includes('PY_STAGE_DISPATCH_OK'))
+})
+
+test('v2.4.0 managed antigravityAccounts quota fallback picks active/selected/first usable entry with zero PII and preserves top-level data', () => {
+  const now = 1797842400000
+  const fakeEmailA = ['managed-active', 'example.test'].join('@')
+  const fakeEmailB = ['managed-selected', 'example.test'].join('@')
+
+  // 1) Empty top-level antigravity unavailable -> falls back to active managed account with zero PII
+  const managedPayload = JSON.stringify({
+    ok: true,
+    result: {
+      rateLimits: {
+        antigravity: {
+          provider: 'antigravity',
+          status: 'unavailable',
+          session: null,
+          weekly: null
+        },
+        antigravityAccounts: [
+          {
+            accountId: '11111111-1111-4111-8111-111111111111',
+            email: fakeEmailB,
+            active: false,
+            selected: true,
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              session: { usedPercent: 40, windowMinutes: 300, resetsAt: 1797853584000 }
+            }
+          },
+          {
+            accountId: '22222222-2222-4222-8222-222222222222',
+            email: fakeEmailA,
+            subject: 'sub-secret-001',
+            authProvenance: 'managed-oauth',
+            active: true,
+            selected: false,
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              session: { usedPercent: 10, windowMinutes: 300, resetsAt: 1797853584000 },
+              buckets: [
+                { group: 'Gemini Models', windowMinutes: 300, usedPercent: 10 },
+                { group: 'Claude and GPT models', windowMinutes: 10080, usedPercent: 100 }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  })
+
+  const parsed = parseOrcaAccountListOutput(managedPayload, { now, locale: 'en' })
+  assert.equal(parsed.fetchState, 'ok')
+  assert.equal(parsed.providers.length, 1)
+  assert.equal(parsed.providers[0]!.providerKey, 'antigravity')
+  assert.equal(parsed.providers[0]!.status, 'rate_limited')
+  assert.equal(parsed.providers[0]!.session?.usedPercent, 10)
+  assert.equal(parsed.providers[0]!.buckets.length, 2)
+  const serialized = JSON.stringify(parsed)
+  for (const leak of [fakeEmailA, fakeEmailB, '22222222-2222-4222-8222-222222222222', 'sub-secret-001', 'antigravityAccounts']) {
+    assert.equal(serialized.includes(leak), false)
+  }
+
+  // 2) Top-level antigravity with valid data is NEVER overwritten by antigravityAccounts
+  const topWins = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            session: { usedPercent: 12, windowMinutes: 300 }
+          },
+          antigravityAccounts: [
+            {
+              active: true,
+              rateLimits: {
+                provider: 'antigravity',
+                status: 'ok',
+                session: { usedPercent: 95, windowMinutes: 300 }
+              }
+            }
+          ]
+        }
+      }
+    }),
+    { now, locale: 'en' }
+  )
+  assert.equal(topWins.providers[0]!.session?.usedPercent, 12)
+
+  // 3) Unusable active entry falls back to usable selected entry
+  const fallbackSelected = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: { provider: 'antigravity', status: 'unavailable' },
+          antigravityAccounts: [
+            { active: true, rateLimits: { provider: 'antigravity', status: 'unavailable' } },
+            {
+              active: false,
+              selected: true,
+              rateLimits: {
+                provider: 'antigravity',
+                status: 'ok',
+                session: { usedPercent: 25, windowMinutes: 300 }
+              }
+            }
+          ]
+        }
+      }
+    }),
+    { now, locale: 'zh' }
+  )
+  assert.equal(fallbackSelected.providers.length, 1)
+  assert.equal(fallbackSelected.providers[0]!.session?.usedPercent, 25)
+  assert.equal(fallbackSelected.providers[0]!.statusLabel, '正常')
+})
+
+test('v2.4.0 OpenCode CLI discovery, AGENTS.md sync/cleanup, conditional Hermes hiding, and bilingual rule templates', async () => {
+  await withTempHome(async (homeDir) => {
+    const parsedCli = parseOrcaAgentModelsOutput(
+      JSON.stringify({
+        ok: true,
+        result: [
+          {
+            agent: 'opencode',
+            models: [
+              { id: 'opencode/big-pickle', efforts: [] },
+              { id: 'opencode/demo-model-free', efforts: [] },
+              { id: 'relay-a/gpt-5', efforts: [] },
+              { id: 'provider-a/kimi-k3-pro', efforts: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] }
+            ]
+          }
+        ]
+      })
+    )
+    const vals = parsedCli.map((m) => m.value)
+    assert.equal(vals.includes('opencode/opencode/big-pickle'), false)
+    assert.equal(vals.includes('opencode/opencode/demo-model-free'), false)
+    assert.equal(vals.includes('opencode/relay-a/gpt-5'), true)
+    assert.deepEqual(
+      parsedCli.find((m) => m.value === 'opencode/relay-a/gpt-5')?.supportedEfforts,
+      OPENCODE_GPT_EFFORTS
+    )
+
+    fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.config', 'opencode'), { recursive: true })
+    const ocAgentsPath = path.join(homeDir, '.config', 'opencode', 'AGENTS.md')
+    fs.writeFileSync(ocAgentsPath, '# Custom OpenCode Rules\n', 'utf8')
+
+    const ocConfig = normalizeRoutingInput(
+      {
+        locale: 'en',
+        syncGlobalRules: true,
+        stages: {
+          plan: {
+            strategy: 'risk_tiered',
+            models: [
+              { model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' },
+              { model: 'claude/claude-opus-4', effort: 'high' }
+            ],
+            note: ''
+          },
+          build: {
+            strategy: 'primary_fallback',
+            models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }],
+            note: ''
+          },
+          review: {
+            strategy: 'risk_tiered',
+            models: [
+              { model: 'codex/gpt-5', effort: 'high' },
+              { model: 'opencode/relay-a/gpt-5', effort: 'high' }
+            ],
+            note: ''
+          },
+          ops: {
+            strategy: 'primary_fallback',
+            models: [{ model: 'opencode/provider-a/deepseek-v4-flash', effort: 'medium' }],
+            note: ''
+          }
+        }
+      },
+      1797900000000,
+      parsedCli,
+      { authoritativeModels: parsedCli }
+    )
+
+    // Custom opencode/<provider>/* must NOT reference unconfigured opencode-go quota card
+    const refs = extractReferencedOrcaProviders(ocConfig)
+    assert.equal(refs.has('opencode'), false)
+    assert.equal(refs.has('opencodego'), false)
+    assert.equal(refs.has('codex'), true)
+    assert.equal(refs.has('antigravity'), true)
+
+    const syncRes = syncToDisk(ocConfig, { homeDir, cliModelsOverride: parsedCli })
+    assert.equal(syncRes.written, true)
+    assert.equal(syncRes.warnings.length, 0)
+    assert.equal(syncRes.targets.some((t) => t.path.endsWith('SOUL.md')), false)
+    assert.equal(syncRes.targets.some((t) => t.path === ocAgentsPath && t.synced), true)
+
+    const ocAgentsContent = fs.readFileSync(ocAgentsPath, 'utf8')
+    assert.ok(ocAgentsContent.includes('# Custom OpenCode Rules'))
+    assert.ok(ocAgentsContent.includes('opencode run --archived'))
+    assert.ok(ocAgentsContent.includes('at least 2 concurrent sub-agents'))
+    assert.equal(/hermes/i.test(ocAgentsContent), false)
+
+    const diag = await collectDiagnostics(ocConfig, { homeDir, cliModelsOverride: parsedCli })
+    assert.equal(diag.syncState, 'synced_global')
+    assert.equal(diag.hermesDetected, false)
+    assert.deepEqual(diag.openCodeProviders, ['provider-a', 'relay-a'])
+
+    // Verify rendered EN & ZH blocks stay <= 20 lines and omit Hermes when unused
+    for (const locale of ['en', 'zh'] as const) {
+      const localized = { ...ocConfig, locale }
+      const block = renderManagedRuleBlock(localized)
+      const md = renderRoutingMarkdown(localized)
+      assert.ok(block.split('\n').length <= 20)
+      assert.ok(block.includes('opencode run --archived'))
+      assert.ok(md.includes('opencode run --archived'))
+      assert.equal(/hermes/i.test(block), false)
+      assert.equal(/hermes/i.test(md), false)
+      assert.ok(renderRoutingJson(localized).includes('"cli": "opencode"'))
+    }
+
+    const removed = removeManagedBlocksFromDisk({ homeDir, locale: 'en' })
+    assert.equal(removed.outcome.ok, true)
+    assert.equal(removed.outcome.removedCount, 2)
+    assert.equal(fs.readFileSync(ocAgentsPath, 'utf8').includes(MANAGED_BLOCK_START), false)
+    assert.ok(fs.readFileSync(ocAgentsPath, 'utf8').includes('# Custom OpenCode Rules'))
+  })
 })

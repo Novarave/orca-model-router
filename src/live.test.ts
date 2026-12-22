@@ -982,3 +982,185 @@ test('live privacy regression: redacts raw email addresses and hides short promp
     clearLiveCollectorCache()
   }
 })
+
+test('v2.4.0 live OpenCode support: recognizes opencode/opencode2 agents, strips #variant suffixes, and formats status bar cleanly', async () => {
+  clearLiveCollectorCache()
+  const now = 1_797_900_000_000
+  const stages = withAutoStageNotes(
+    {
+      plan: {
+        strategy: 'risk_tiered',
+        models: [
+          { model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' },
+          { model: 'claude/claude-opus-4', effort: 'high' }
+        ]
+      },
+      build: {
+        strategy: 'parallel_split',
+        models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }]
+      },
+      review: {
+        strategy: 'risk_tiered',
+        models: [
+          { model: 'codex/gpt-5', effort: 'high' },
+          { model: 'opencode/relay-a/gpt-5', effort: 'high' }
+        ]
+      },
+      ops: {
+        strategy: 'primary_fallback',
+        models: [{ model: 'opencode/provider-a/deepseek-v4-flash', effort: 'max' }]
+      }
+    },
+    'en'
+  )
+
+  assert.equal(plainAgentTypeLabel('opencode', 'en'), 'OpenCode')
+  assert.equal(plainAgentTypeLabel('opencode2', 'zh'), 'OpenCode')
+
+  const kimiPlan = classifyStageFromModelAndText({
+    agentType: 'opencode',
+    model: 'provider-a/kimi-k3-pro#max',
+    effort: 'max',
+    stages,
+    locale: 'en'
+  })
+  assert.equal(kimiPlan.stage, 'plan')
+  assert.equal(kimiPlan.confidence, 'exact')
+
+  const gptReview = classifyStageFromModelAndText({
+    agentType: 'opencode2',
+    model: 'relay-a/gpt-5#high',
+    effort: 'high',
+    stages,
+    locale: 'en'
+  })
+  assert.equal(gptReview.stage, 'review')
+  assert.equal(gptReview.confidence, 'exact')
+
+  const ocRunner: LiveCommandRunner = {
+    async exec(bin, args) {
+      if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  worktreeId: 'ws-oc-1',
+                  repo: 'demo-oc',
+                  displayName: 'demo-oc',
+                  path: '/tmp/demo-oc',
+                  branch: 'main',
+                  status: 'working',
+                  isActive: true,
+                  isMainWorktree: true,
+                  agents: [
+                    {
+                      paneKey: 'pane-oc-1',
+                      orcaSessionId: 'sess-oc-1',
+                      agentType: 'opencode',
+                      state: 'working',
+                      updatedAt: now - 5000
+                    }
+                  ]
+                }
+              ]
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              workers: [
+                {
+                  dispatchId: 'disp_oc_1',
+                  taskId: 'task_oc_1',
+                  state: 'running',
+                  liveness: 'live',
+                  agent: 'opencode',
+                  sessionId: 'sess-oc-1',
+                  workspace: 'ws-oc-1'
+                }
+              ]
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              dispatchId: 'disp_oc_1',
+              taskId: 'task_oc_1',
+              state: 'running',
+              liveness: 'live',
+              sessionId: 'sess-oc-1',
+              workspace: 'ws-oc-1',
+              settings: {
+                runtime: {
+                  model: 'provider-a/deepseek-v4-flash',
+                  effort: 'max',
+                  source: 'runtime'
+                }
+              }
+            }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+      }
+      throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+    }
+  }
+
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-oc-runs-'))
+  try {
+    const snap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'ws-oc-1',
+      stages,
+      locale: 'en',
+      runner: ocRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      hermesHomeDir: '/tmp/nonexistent-hermes-dir-for-test-999999',
+      stageRunsDir: runsDir
+    })
+    assert.equal(snap.cliAvailable, true)
+    const ws = snap.workspaces[0]
+    assert.ok(ws)
+    assert.equal(ws.dispatches[0]?.model, 'opencode/provider-a/deepseek-v4-flash')
+    assert.equal(ws.dispatches[0]?.stageAssessment.stage, 'ops')
+    assert.equal(ws.dispatches[0]?.stageAssessment.confidence, 'exact')
+    assert.equal(ws.activeStageAssessment.stage, 'ops')
+    assert.match(snap.statusBarText, /4\.Ops/)
+
+    // Unmatched opencode agent falls back to OpenCode label in status bar
+    const fallbackBar = formatLiveStatusBar(
+      {
+        ...snap,
+        workspaces: [
+          {
+            ...ws,
+            activeStageAssessment: { stage: null, confidence: 'unknown', reason: 'unknown' },
+            agents: ws.agents.map((a) => ({
+              ...a,
+              model: null,
+              stageAssessment: { stage: null, confidence: 'unknown', reason: 'unknown' }
+            }))
+          }
+        ]
+      },
+      'en'
+    )
+    assert.ok(fallbackBar.text.includes('OpenCode'))
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})

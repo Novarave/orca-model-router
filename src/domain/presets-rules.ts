@@ -95,6 +95,15 @@ export function anyStageUsesHermes(stages: Record<StageId, StageConfig>): boolea
   )
 }
 
+export function anyStageUsesOpenCode(stages: Record<StageId, StageConfig>): boolean {
+  return STAGE_ORDER.some((stageId) =>
+    stages[stageId].models.some((entry) => {
+      const lower = entry.model.toLowerCase()
+      return lower.startsWith('opencode/') || lower.startsWith('opencode2/')
+    })
+  )
+}
+
 export function stagesEqual(
   a: Record<StageId, StageConfig>,
   b: Record<StageId, StageConfig>,
@@ -238,36 +247,36 @@ export function buildStrategyCopy(
     return {
       blockSummary: pickText(
         locale,
-        'Build runs primary-with-fallback (#1 first, fail over on quota/error; never edit the same file concurrently)',
-        '② 按「主用+兜底」顺序执行，默认只用 #1、限流再顺延备选（绝不重复写同文件）'
+        'Build runs primary-with-fallback with at least 2 concurrent sub-agents for conflict-free splittable tasks (`--slot 1`/`--slot 2`, non-overlapping file boundaries, never editing the same file concurrently); fallback models follow the same min-2 concurrency rule (single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
+        '② 按「主用+兜底」顺序执行，凡可无冲突拆分任务最低并发 2 路子 Agent（`--slot 1`/`--slot 2` 等，互不重叠文件边界、绝不重复写同文件），限流/熔断顺延备选后兜底同样遵循最低并发 2 路，仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
       ),
       l2BuildCell: pickText(
         locale,
-        'Build #1 sequential primary-fallback',
-        '② #1 顺序主备开发（限流顺延备选）'
+        'Build #1 primary-fallback · min 2 concurrent sub-agents (conflict-free split; fallback follows same rule)',
+        '② #1 顺序主备 · 最低并发 2 路子 Agent（无冲突拆分，兜底同样遵循）'
       ),
       l3BuildCell: pickText(
         locale,
-        'Build #1 primary-fallback + full tests',
-        '② #1 顺序主备 + 完整自测（限流顺延备选）'
+        'Build #1 primary-fallback · min 2 concurrent sub-agents + full tests (fallback follows same rule)',
+        '② #1 顺序主备 · 最低并发 2 路子 Agent + 完整自测（兜底同样遵循）'
       )
     }
   }
   return {
     blockSummary: pickText(
       locale,
-      'Build splits multi-module tasks across isolated worktrees and uses #1 with fallback for single tasks (never edit the same file concurrently)',
-      '② 多模块横向并行分流、单任务按序兜底不重复写同文件（并行前由 ① 冻结契约并划分独立 worktree）'
+      'Build splits multi-module tasks with at least 2 concurrent sub-agents on conflict-free splittable tasks (Plan freezes shared contracts and partitions isolated worktrees & non-overlapping file boundaries first; never edit the same file concurrently); fallback models follow the same min-2 concurrency rule (single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
+      '② 多模块横向并行分流，凡可无冲突拆分任务最低并发 2 路子 Agent（并行前由 ① 冻结契约并划分独立 worktree 与互不重叠文件边界、绝不重复写同文件），限流/熔断顺延备选后兜底同样遵循最低并发 2 路，仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
     ),
     l2BuildCell: pickText(
       locale,
-      'Parallel split across modules; single task uses #1 + fallback',
-      '多模块并行分流，单任务按序兜底（绝不重复写同文件）'
+      'Parallel split · min 2 concurrent sub-agents (conflict-free split; fallback follows same rule; never edit same file)',
+      '多模块并行分流 · 最低并发 2 路子 Agent（无冲突拆分，兜底同样遵循，绝不重复写同文件）'
     ),
     l3BuildCell: pickText(
       locale,
-      'Parallel split + full test suite',
-      '② 并行分流 + 完整自测'
+      'Parallel split · min 2 concurrent sub-agents + full test suite (fallback follows same rule)',
+      '② 并行分流 · 最低并发 2 路子 Agent + 完整自测（兜底同样遵循）'
     )
   }
 }

@@ -389,9 +389,6 @@ function buildProviderAliases(providerKey: string, rawProvider: unknown): string
   if (typeof rawProvider === 'string') {
     add(rawProvider)
   }
-  if (aliases.has('opencodego') || aliases.has('opencode-go')) {
-    aliases.add('opencode')
-  }
   return Array.from(aliases)
 }
 
@@ -400,10 +397,17 @@ export function extractReferencedOrcaProviders(config: RoutingConfig): Set<strin
   for (const stageId of STAGE_ORDER) {
     for (const entry of config.stages[stageId].models) {
       const model = entry.model.trim().toLowerCase()
-      const slashIdx = model.indexOf('/')
-      if (slashIdx <= 0) continue
-      const prefix = model.slice(0, slashIdx)
+      const parts = model.split('/').filter(Boolean)
+      if (parts.length < 2) continue
+      const prefix = parts[0]!
       if (!prefix || prefix === 'hermes') continue
+      if (prefix === 'opencode' || prefix === 'opencode2') {
+        if (parts[1] === 'opencode-go' || parts[1] === 'opencodego') {
+          referenced.add('opencode-go')
+          referenced.add('opencodego')
+        }
+        continue
+      }
       referenced.add(prefix)
       referenced.add(prefix.replace(/[-_]/g, ''))
     }
@@ -436,6 +440,117 @@ function localizeProviderInfo(info: ProviderQuotaInfo, locale: UiLocale): Provid
       return { ...bucket, label }
     })
   }
+}
+
+function parseRateLimitProviderEntry(
+  key: string,
+  value: Record<string, unknown>,
+  locale: UiLocale
+): ParsedAccountEntry {
+  const rawStatus = typeof value.status === 'string' ? value.status.trim().toLowerCase() : ''
+  const session = parseQuotaWindow(value.session)
+  const weekly = parseQuotaWindow(value.weekly)
+  const monthly = parseQuotaWindow(value.monthly)
+  const buckets = parseQuotaBuckets(value.buckets, locale)
+  const planType = sanitizePlanType(value.planType)
+  const prepaidBalance = sanitizePrepaidBalance(value.prepaidBalance)
+  const updatedAt = parsePositiveEpochMs(value.updatedAt)
+
+  let resetCreditsAvailable: number | null = null
+  let resetCreditsNextExpiresAt: number | null = null
+  if (isRecord(value.rateLimitResetCredits)) {
+    const count = value.rateLimitResetCredits.availableCount
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+      resetCreditsAvailable = Math.floor(count)
+      resetCreditsNextExpiresAt = parsePositiveEpochMs(value.rateLimitResetCredits.nextExpiresAt)
+    }
+  }
+
+  const hasQuotaData = Boolean(
+    session ||
+      weekly ||
+      monthly ||
+      buckets.length > 0 ||
+      planType ||
+      prepaidBalance ||
+      resetCreditsAvailable !== null
+  )
+
+  const anyExhausted =
+    (session !== null && session.usedPercent >= 100) ||
+    (weekly !== null && weekly.usedPercent >= 100) ||
+    (monthly !== null && monthly.usedPercent >= 100) ||
+    buckets.some((bucket) => bucket.usedPercent >= 100)
+
+  const status = classifyProviderStatus(rawStatus, hasQuotaData, anyExhausted)
+
+  return {
+    info: {
+      providerKey: key,
+      displayName: formatProviderDisplayName(key, value.provider),
+      status,
+      statusLabel: getProviderQuotaStatusLabel(status, locale),
+      planType,
+      session,
+      weekly,
+      monthly,
+      prepaidBalance,
+      resetCreditsAvailable,
+      resetCreditsNextExpiresAt,
+      buckets,
+      updatedAt
+    },
+    rawStatus,
+    hasQuotaData,
+    normalizedAliases: buildProviderAliases(key, value.provider)
+  }
+}
+
+function isUsableManagedAntigravityEntry(entry: ParsedAccountEntry): boolean {
+  return (
+    entry.hasQuotaData ||
+    entry.rawStatus === 'ok' ||
+    entry.rawStatus === 'rate_limited' ||
+    entry.rawStatus === 'exhausted'
+  )
+}
+
+function selectManagedAntigravityEntry(
+  providerKey: string,
+  rawAccounts: unknown,
+  locale: UiLocale
+): ParsedAccountEntry | null {
+  if (!Array.isArray(rawAccounts) || rawAccounts.length === 0) return null
+
+  const candidates: Array<{
+    active: boolean
+    selected: boolean
+    entry: ParsedAccountEntry
+  }> = []
+
+  for (const item of rawAccounts) {
+    if (!isRecord(item) || !isRateLimitProviderRecord('antigravity', item.rateLimits)) {
+      continue
+    }
+    const entry = parseRateLimitProviderEntry(providerKey, item.rateLimits, locale)
+    if (!isUsableManagedAntigravityEntry(entry)) {
+      continue
+    }
+    candidates.push({
+      active: item.active === true,
+      selected: item.selected === true,
+      entry
+    })
+  }
+
+  if (candidates.length === 0) return null
+
+  const chosen =
+    candidates.find((candidate) => candidate.active) ??
+    candidates.find((candidate) => candidate.selected) ??
+    candidates[0]
+
+  return chosen ? chosen.entry : null
 }
 
 function parseAccountListToEntries(
@@ -479,64 +594,33 @@ function parseAccountListToEntries(
     if (!isRateLimitProviderRecord(key, value)) {
       continue
     }
+    entries.push(parseRateLimitProviderEntry(key, value, locale))
+  }
 
-    const rawStatus = typeof value.status === 'string' ? value.status.trim().toLowerCase() : ''
-    const session = parseQuotaWindow(value.session)
-    const weekly = parseQuotaWindow(value.weekly)
-    const monthly = parseQuotaWindow(value.monthly)
-    const buckets = parseQuotaBuckets(value.buckets, locale)
-    const planType = sanitizePlanType(value.planType)
-    const prepaidBalance = sanitizePrepaidBalance(value.prepaidBalance)
-    const updatedAt = parsePositiveEpochMs(value.updatedAt)
+  // Managed Antigravity accounts populate quota details under rateLimits.antigravityAccounts[*].rateLimits
+  // while leaving top-level rateLimits.antigravity as an empty `unavailable` placeholder.
+  const existingAntigravityIdx = entries.findIndex(
+    (entry) => entry.info.providerKey.toLowerCase() === 'antigravity'
+  )
+  const existingAntigravity =
+    existingAntigravityIdx >= 0 ? entries[existingAntigravityIdx] : undefined
+  const shouldFallbackAntigravity =
+    !existingAntigravity ||
+    (!existingAntigravity.hasQuotaData && existingAntigravity.rawStatus !== 'ok')
 
-    let resetCreditsAvailable: number | null = null
-    let resetCreditsNextExpiresAt: number | null = null
-    if (isRecord(value.rateLimitResetCredits)) {
-      const count = value.rateLimitResetCredits.availableCount
-      if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
-        resetCreditsAvailable = Math.floor(count)
-        resetCreditsNextExpiresAt = parsePositiveEpochMs(value.rateLimitResetCredits.nextExpiresAt)
+  if (shouldFallbackAntigravity) {
+    const managedEntry = selectManagedAntigravityEntry(
+      existingAntigravity?.info.providerKey ?? 'antigravity',
+      rateLimits.antigravityAccounts,
+      locale
+    )
+    if (managedEntry) {
+      if (existingAntigravityIdx >= 0) {
+        entries[existingAntigravityIdx] = managedEntry
+      } else {
+        entries.push(managedEntry)
       }
     }
-
-    const hasQuotaData = Boolean(
-      session ||
-        weekly ||
-        monthly ||
-        buckets.length > 0 ||
-        planType ||
-        prepaidBalance ||
-        resetCreditsAvailable !== null
-    )
-
-    const anyExhausted =
-      (session !== null && session.usedPercent >= 100) ||
-      (weekly !== null && weekly.usedPercent >= 100) ||
-      (monthly !== null && monthly.usedPercent >= 100) ||
-      buckets.some((bucket) => bucket.usedPercent >= 100)
-
-    const status = classifyProviderStatus(rawStatus, hasQuotaData, anyExhausted)
-
-    entries.push({
-      info: {
-        providerKey: key,
-        displayName: formatProviderDisplayName(key, value.provider),
-        status,
-        statusLabel: getProviderQuotaStatusLabel(status, locale),
-        planType,
-        session,
-        weekly,
-        monthly,
-        prepaidBalance,
-        resetCreditsAvailable,
-        resetCreditsNextExpiresAt,
-        buckets,
-        updatedAt
-      },
-      rawStatus,
-      hasQuotaData,
-      normalizedAliases: buildProviderAliases(key, value.provider)
-    })
   }
 
   return {

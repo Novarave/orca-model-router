@@ -46,6 +46,7 @@ function shortAgentLabel(agentType: string, locale: UiLocale): string {
   const lower = agentType.trim().toLowerCase()
   if (lower === 'antigravity') return 'AGY'
   if (lower === 'codex') return 'Codex'
+  if (lower === 'opencode' || lower === 'opencode2') return 'OpenCode'
   if (lower === 'hermes') return 'Hermes'
   if (lower === 'claude' || lower === 'claude-code') return 'Claude'
   if (lower === 'gemini') return 'Gemini'

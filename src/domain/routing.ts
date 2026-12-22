@@ -232,6 +232,41 @@ export function resolveStageRoute(
 
     const primary = available[0]!
     const fallbacks = available.slice(1).map((e) => toResolvedTarget(e, 'fallback'))
+    if (strategy === 'parallel_split' && parallelTasks >= 2 && available.length >= 2) {
+      const count = Math.min(parallelTasks, available.length)
+      const dispatchNow = available
+        .slice(0, count)
+        .map((e, idx) => toResolvedTarget(e, idx === 0 ? 'primary' : 'parallel'))
+      const remainingFallbacks = available
+        .slice(count)
+        .map((e) => toResolvedTarget(e, 'fallback'))
+      notes.push(
+        pickText(
+          locale,
+          `Plan parallel collaboration active (${count} independent scoping tracks); send finalized design to Stage 3 review before coding.`,
+          `需求与架构启用并行协作（${count} 路拆分定界），定稿后先送 ③ 审核把关`
+        )
+      )
+      return {
+        stage: 'plan',
+        risk: input.risk,
+        strategy,
+        dispatchNow,
+        fallbacks: remainingFallbacks,
+        skipped,
+        notes,
+        blocked: null
+      }
+    }
+    if (strategy === 'risk_tiered' && available.length >= 2) {
+      notes.push(
+        pickText(
+          locale,
+          `Risk-tiered dual-model planning: ${shortModelLabel(primary.model)} handles routine scoping; high-risk changes promote to highest-tier model and pass Stage 3 review first.`,
+          `双模型按风险分级交叉配合：常规由 ${shortModelLabel(primary.model)} 起草，高风险升级高阶模型定案并先送 ③ 审方案`
+        )
+      )
+    }
     return {
       stage: 'plan',
       risk: input.risk,

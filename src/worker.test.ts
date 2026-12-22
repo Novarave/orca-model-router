@@ -393,3 +393,71 @@ test('P1-3: removeManagedBlocks with expectedSha256=null rejects when disk recov
     env.cleanup()
   }
 })
+
+test('v2.4.0 worker OpenCode integration: accepts native efforts on empty CLI efforts[], surfaces openCodeProviders, and syncs OpenCode AGENTS.md', async () => {
+  const env = createIsolatedEnv()
+  try {
+    const ocDir = path.join(env.homeDir, '.config', 'opencode')
+    fs.mkdirSync(ocDir, { recursive: true })
+    const ocAgentsPath = path.join(ocDir, 'AGENTS.md')
+    fs.writeFileSync(ocAgentsPath, '# User OpenCode Policy\n', 'utf8')
+
+    setCliModelsRunnerForTest(async () =>
+      JSON.stringify({
+        ok: true,
+        result: [
+          {
+            agent: 'opencode',
+            models: [
+              { id: 'opencode/big-pickle', efforts: [] },
+              { id: 'relay-a/gpt-5', efforts: [] },
+              { id: 'provider-a/kimi-k3-pro', efforts: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] }
+            ]
+          }
+        ]
+      })
+    )
+
+    const host = mockHost({ capabilities: ['storage:own', 'notifications:show'] })
+    const mounted = await mountWorker(worker, { host })
+    try {
+      const initial = await mounted.request('routing.get')
+      assert.deepEqual(initial.diagnostics.openCodeProviders, ['provider-a', 'relay-a'])
+      assert.equal(initial.diagnostics.hermesDetected, false)
+
+      const saved = await mounted.request('routing.save', {
+        locale: 'en',
+        syncGlobalRules: true,
+        stages: {
+          plan: {
+            strategy: 'risk_tiered',
+            models: [{ model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' }],
+            note: ''
+          },
+          build: {
+            strategy: 'primary_fallback',
+            models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }],
+            note: ''
+          },
+          review: {
+            strategy: 'risk_tiered',
+            models: [{ model: 'opencode/relay-a/gpt-5', effort: 'high' }],
+            note: ''
+          },
+          ops: { strategy: 'primary_fallback', models: [], note: '' }
+        },
+        expectedUpdatedAt: null
+      })
+
+      assert.equal(saved.diagnostics.syncState, 'synced_global')
+      assert.deepEqual(saved.diagnostics.openCodeProviders, ['provider-a', 'relay-a'])
+      assert.ok(fs.readFileSync(ocAgentsPath, 'utf8').includes(MANAGED_BLOCK_START))
+      assert.ok(fs.readFileSync(ocAgentsPath, 'utf8').includes('opencode run --archived'))
+      assert.ok(fs.readFileSync(ocAgentsPath, 'utf8').includes('# User OpenCode Policy'))
+    } finally {
+      await mounted.deactivate()
+    }
+  } finally {
+    env.cleanup()
+  }
+})

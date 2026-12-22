@@ -55,7 +55,7 @@ export type SnapshotTrigger =
   | 'startup'
 
 export interface StageModelEntry {
-  /** Canonical model target, e.g. "codex/gpt-5", "claude/claude-sonnet", "hermes/provider/model". */
+  /** Canonical model target, e.g. "codex/gpt-5", "claude/claude-sonnet", "opencode/provider/model", "hermes/provider/model". */
   model: string
   /** Reasoning effort level ("default" omits the effort flag and lets the target tool decide). */
   effort: EffortLevel
@@ -71,7 +71,7 @@ export interface StageConfig {
 }
 
 export interface DispatchTarget {
-  cli: 'orca' | 'hermes' | 'custom'
+  cli: 'orca' | 'opencode' | 'hermes' | 'custom'
   executable: boolean
   agent?: string
   provider?: string
@@ -324,6 +324,8 @@ export interface EnvironmentDiagnostics {
   hermesPoolSummary: string | null
   /** Concise sanitized quota summary if available, else null. */
   hermesQuotaSummary: string | null
+  /** Configured OpenCode provider channels discovered via CLI (generic names only, zero secrets). */
+  openCodeProviders?: string[]
   /** Sanitized multi-provider quota overview fetched from `orca account list --json`. */
   accountQuotas?: OrcaAccountQuotaSnapshot
   syncTargets: SyncTargetStatus[]
@@ -374,17 +376,17 @@ export const VALID_STRATEGY_SET: ReadonlySet<string> = new Set([
 ])
 
 export const ALLOWED_STRATEGIES_BY_STAGE: Record<StageId, readonly StageStrategy[]> = {
-  plan: ['primary_fallback'],
-  build: ['parallel_split', 'primary_fallback'],
-  review: ['risk_tiered', 'parallel_all', 'primary_fallback'],
-  ops: ['primary_fallback', 'parallel_split']
+  plan: ['risk_tiered', 'parallel_split', 'primary_fallback'],
+  build: ['parallel_split', 'risk_tiered', 'primary_fallback'],
+  review: ['risk_tiered', 'parallel_all', 'parallel_split', 'primary_fallback'],
+  ops: ['parallel_split', 'risk_tiered', 'primary_fallback']
 } as const
 
 export const STAGE_META: Record<StageId, StageMeta> = {
   plan: {
     id: 'plan',
     order: 1,
-    defaultStrategy: 'primary_fallback',
+    defaultStrategy: 'risk_tiered',
     allowedStrategies: ALLOWED_STRATEGIES_BY_STAGE.plan
   },
   build: {
@@ -490,10 +492,32 @@ export const GLM53_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [
   'max'
 ] as const
 
+export const OPENCODE_GPT_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+] as const
+
+export const OPENCODE_SUPPORTED_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+] as const
+
 const HERMES_NAMESPACE_PREFIX_RE = /^(?:cn|global):/
 const HERMES_GEMINI_XHIGH_RE =
   /^(?:gemini-4-(?:neon|hydrogen|helium)|gemini-helium|gemini-2\.5|gemini-3)(?=$|[^a-z0-9])/
+const OPENCODE_GEMINI_XHIGH_RE =
+  /^(?:gemini-4-(?:neon|carbon|hydrogen|helium)|gemini-helium|gemini-2\.5|gemini-3)(?=$|[^a-z0-9])/
 const HERMES_CLAUDE_OR_CARBON_RE = /^(?:gemini-4-(?:carbon|argon)(?=$|[^a-z0-9])|claude-)/
+const OPENCODE_CLAUDE_RE = /^claude-/
+const OPENCODE_GPT_RE = /^(?:gpt-|astra(?=$|[^a-z0-9])|o[134](?=$|[^a-z0-9]))/
 const HERMES_DEEPSEEK_V4_RE = /^deepseek-v4(?=$|[^0-9])/
 const HERMES_KIMI_K2_RE = /^kimi-k2(?=$|[^0-9])/
 const HERMES_KIMI_K3_RE = /^(?:kimi-)?k3(?=$|[^0-9])/
@@ -533,6 +557,45 @@ export function getAllEffortOptions(
     value,
     label: EFFORT_LABELS[locale][value]
   }))
+}
+
+export function isOpenCodeModel(model: string): boolean {
+  const lower = model.trim().toLowerCase()
+  return lower.startsWith('opencode/') || lower.startsWith('opencode2/')
+}
+
+/** Infer native supported reasoning effort levels for an OpenCode model. */
+export function inferOpenCodeNativeEfforts(
+  model: string
+): readonly Exclude<EffortLevel, 'default'>[] {
+  const slug = model.trim().toLowerCase().split('/').pop() ?? ''
+  const bare = slug.replace(HERMES_NAMESPACE_PREFIX_RE, '')
+
+  if (OPENCODE_GEMINI_XHIGH_RE.test(bare)) {
+    return GEMINI_XHIGH_EFFORTS
+  }
+  if (OPENCODE_CLAUDE_RE.test(bare)) {
+    return CLAUDE_SUPPORTED_EFFORTS
+  }
+  if (HERMES_DEEPSEEK_V4_RE.test(bare)) {
+    return DEEPSEEK_V4_EFFORTS
+  }
+  if (HERMES_KIMI_K2_RE.test(bare)) {
+    return KIMI_K2_EFFORTS
+  }
+  if (HERMES_KIMI_K3_RE.test(bare)) {
+    return KIMI_K3_EFFORTS
+  }
+  if (HERMES_GLM52_RE.test(bare)) {
+    return GLM52_EFFORTS
+  }
+  if (HERMES_GLM53_RE.test(bare)) {
+    return GLM53_EFFORTS
+  }
+  if (OPENCODE_GPT_RE.test(bare)) {
+    return OPENCODE_GPT_EFFORTS
+  }
+  return OPENCODE_SUPPORTED_EFFORTS
 }
 
 /** Infer native supported reasoning effort levels for a Hermes model. */
@@ -654,6 +717,12 @@ export function getSupportedEffortsForModel(
   const matched =
     knownModels.find((item) => item.value === model) ??
     BUILTIN_MODEL_OPTIONS.find((item) => item.value === model)
+  if (isOpenCodeModel(model)) {
+    if (matched?.supportedEfforts !== undefined && matched.supportedEfforts.length > 0) {
+      return matched.supportedEfforts
+    }
+    return inferOpenCodeNativeEfforts(model)
+  }
   if (matched?.supportedEfforts !== undefined) {
     return matched.supportedEfforts
   }
@@ -769,6 +838,22 @@ export function buildDispatchTarget(entry: StageModelEntry): DispatchTarget {
   const rawModel = entry.model.trim()
   const parts = rawModel.split('/').filter(Boolean)
   const effort = entry.effort
+
+  if ((parts[0] === 'opencode' || parts[0] === 'opencode2') && parts.length >= 3) {
+    const provider = parts[1]!
+    const modelId = parts.slice(2).join('/')
+    const effortFlag = effort !== 'default' ? `#${effort}` : null
+    const variantSuffix = effortFlag ?? ''
+    return {
+      cli: 'opencode',
+      executable: true,
+      provider,
+      model: modelId,
+      effortFlag,
+      supervised: false,
+      commandTemplate: `opencode run --archived -m ${provider}/${modelId}${variantSuffix} --file '/path/to/spec.md' 'Execute the task described in the attached file.'`
+    }
+  }
 
   if (parts[0] === 'hermes' && parts.length >= 3) {
     const provider = parts[1]!
@@ -952,10 +1037,10 @@ export function autoFillDraftFromDiscoveredModels(
   )
   if (valid.length === 0) {
     return {
-      plan: { strategy: 'primary_fallback', models: [], note: '' },
-      build: { strategy: 'parallel_split', models: [], note: '' },
-      review: { strategy: 'risk_tiered', models: [], note: '' },
-      ops: { strategy: 'primary_fallback', models: [], note: '' }
+      plan: { strategy: STAGE_META.plan.defaultStrategy, models: [], note: '' },
+      build: { strategy: STAGE_META.build.defaultStrategy, models: [], note: '' },
+      review: { strategy: STAGE_META.review.defaultStrategy, models: [], note: '' },
+      ops: { strategy: STAGE_META.ops.defaultStrategy, models: [], note: '' }
     }
   }
 
@@ -1039,7 +1124,7 @@ export function autoFillDraftFromDiscoveredModels(
 
   return {
     plan: {
-      strategy: 'primary_fallback',
+      strategy: planModels.length >= 2 ? 'risk_tiered' : 'primary_fallback',
       models: planModels,
       note: ''
     },

@@ -19,6 +19,8 @@ import {
   getStageTitle,
   getSupportedEffortsForModel,
   inferHermesNativeEfforts,
+  inferOpenCodeNativeEfforts,
+  isOpenCodeModel,
   pickText,
   validateModelId,
   withAutoStageNotes,
@@ -386,6 +388,13 @@ export function resolveExplicitDiskEfforts(
   if (model.startsWith('hermes/')) {
     return { verified: true, supported: inferHermesNativeEfforts(model) }
   }
+  if (isOpenCodeModel(model)) {
+    const matched = authoritativeModels?.find((item) => item.value === model)
+    if (matched?.supportedEfforts !== undefined && matched.supportedEfforts.length > 0) {
+      return { verified: true, supported: matched.supportedEfforts }
+    }
+    return { verified: true, supported: inferOpenCodeNativeEfforts(model) }
+  }
   if (!authoritativeModels || authoritativeModels.length === 0) {
     return { verified: false }
   }
@@ -562,7 +571,7 @@ export function normalizeRoutingInput(
     normalizedStages[stageId] = {
       strategy,
       models: normalizedModels,
-      note: generateStageNote(normalizedModels, locale)
+      note: generateStageNote(normalizedModels, locale, { stageId, strategy })
     }
   }
 
@@ -759,7 +768,7 @@ function validateStoredV3Stage(
     stage: {
       strategy: rawStage.strategy as StageStrategy,
       models,
-      note: generateStageNote(models, locale)
+      note: generateStageNote(models, locale, { stageId, strategy: rawStage.strategy as StageStrategy })
     },
     capabilityUnverified,
     effortCoerced

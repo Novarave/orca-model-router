@@ -523,6 +523,7 @@ export function computeSnapshotSemanticDigest(snapshot: RouterSnapshot): string 
       hermesAccounts: snapshot.diagnostics.hermesAccounts,
       hermesPoolSummary: snapshot.diagnostics.hermesPoolSummary,
       hermesQuotaSummary: snapshot.diagnostics.hermesQuotaSummary,
+      openCodeProviders: snapshot.diagnostics.openCodeProviders ?? [],
       accountQuotas: snapshot.diagnostics.accountQuotas
         ? {
             fetchState: snapshot.diagnostics.accountQuotas.fetchState,

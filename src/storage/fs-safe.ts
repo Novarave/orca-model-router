@@ -50,6 +50,8 @@ export const MAX_READ_FILE_BYTES = 1024 * 1024
 export interface GlobalRuleTarget {
   label: string
   path: string
+  /** When true, omit from syncTargets when its parent directory does not exist (optional/uninstalled tool). */
+  hideWhenParentMissing?: boolean
 }
 
 export interface RouterPaths {
@@ -305,8 +307,14 @@ export function resolvePaths(homeDirInput?: string, locale: UiLocale = DEFAULT_L
         path: path.join(homeDir, '.codex', 'AGENTS.md')
       },
       {
+        label: pickText(locale, 'OpenCode Global Rules', 'OpenCode 全局规则'),
+        path: path.join(homeDir, '.config', 'opencode', 'AGENTS.md'),
+        hideWhenParentMissing: true
+      },
+      {
         label: pickText(locale, 'Hermes Global Rules', 'Hermes 全局规则'),
-        path: path.join(homeDir, '.hermes', 'SOUL.md')
+        path: path.join(homeDir, '.hermes', 'SOUL.md'),
+        hideWhenParentMissing: true
       }
     ]
   }

@@ -3,16 +3,23 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  ALLOWED_STRATEGIES_BY_STAGE,
   BUILTIN_MODEL_OPTIONS,
   CLAUDE_SUPPORTED_EFFORTS,
   DEEPSEEK_V4_EFFORTS,
   GEMINI_XHIGH_EFFORTS,
   GLM52_EFFORTS,
+  GLM53_EFFORTS,
   KIMI_K3_EFFORTS,
+  OPENCODE_GPT_EFFORTS,
+  OPENCODE_SUPPORTED_EFFORTS,
+  STAGE_META,
+  STAGE_ORDER,
   autoFillDraftFromDiscoveredModels,
   buildDecisionTable,
   buildDispatchMap,
   buildDispatchTarget,
+  buildStrategyCopy,
   coerceEffortForModel,
   computeHeaderQuotaSummary,
   computeRouteAlerts,
@@ -20,13 +27,16 @@ import {
   configsEqual,
   createEmptyConfig,
   evaluateCrossFamilyWarnings,
+  formatModelOptionLabel,
   formatQuotaWindowLabel,
   formatRelativeCountdown,
   generateStageNote,
   getSupportedEffortsForModel,
   inferHermesNativeEfforts,
   inferModelFamily,
+  inferOpenCodeNativeEfforts,
   isConfigAllEmpty,
+  isOpenCodeModel,
   isSameModelFamily,
   resolveAntigravityOrcaLaunch,
   resolveL3PlanModel,
@@ -484,4 +494,129 @@ test('public repository hygiene scan: zero hardcoded home paths, LAN IPs, emails
     hits.push(...scanTextForHygieneViolations(relPath, content))
   }
   assert.deepEqual(hits, [])
+})
+
+test('v2.4.0 OpenCode domain support: prefix detection, native effort fallback, dispatch templates, and compact labels', () => {
+  assert.equal(isOpenCodeModel('opencode/provider-a/kimi-k3-pro'), true)
+  assert.equal(isOpenCodeModel('opencode2/relay-a/gpt-5'), true)
+  assert.equal(isOpenCodeModel('hermes/provider-a/kimi-k3-pro'), false)
+
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/provider-a/cn:kimi-k3-pro'), KIMI_K3_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/provider-a/glm-5.4'), GLM53_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/provider-a/deepseek-v4-flash'), DEEPSEEK_V4_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/relay-a/gpt-5'), OPENCODE_GPT_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/cloud-a/gemini-2.5-pro'), GEMINI_XHIGH_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/provider-a/claude-sonnet-4'), CLAUDE_SUPPORTED_EFFORTS)
+  assert.deepEqual(inferOpenCodeNativeEfforts('opencode/custom/unknown-model'), OPENCODE_SUPPORTED_EFFORTS)
+
+  // Empty CLI supportedEfforts[] on OpenCode falls back to native inferred efforts
+  const emptyCliOc: ModelOption[] = [
+    {
+      value: 'opencode/relay-a/gpt-5',
+      label: 'opencode / relay-a / gpt-5',
+      family: 'openai',
+      shortName: 'gpt-5',
+      supportedEfforts: []
+    }
+  ]
+  assert.deepEqual(getSupportedEffortsForModel('opencode/relay-a/gpt-5', emptyCliOc), OPENCODE_GPT_EFFORTS)
+  assert.equal(coerceEffortForModel('high', 'opencode/relay-a/gpt-5', emptyCliOc), 'high')
+
+  const ocMax = buildDispatchTarget({ model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' })
+  assert.equal(ocMax.cli, 'opencode')
+  assert.equal(ocMax.executable, true)
+  assert.equal(ocMax.provider, 'provider-a')
+  assert.equal(ocMax.model, 'kimi-k3-pro')
+  assert.equal(ocMax.effortFlag, '#max')
+  assert.equal(ocMax.supervised, false)
+  assert.equal(
+    ocMax.commandTemplate,
+    "opencode run --archived -m provider-a/kimi-k3-pro#max --file '/path/to/spec.md' 'Execute the task described in the attached file.'"
+  )
+
+  const oc2Default = buildDispatchTarget({ model: 'opencode2/relay-a/gpt-5', effort: 'default' })
+  assert.equal(oc2Default.cli, 'opencode')
+  assert.equal(oc2Default.effortFlag, null)
+  assert.equal(
+    oc2Default.commandTemplate,
+    "opencode run --archived -m relay-a/gpt-5 --file '/path/to/spec.md' 'Execute the task described in the attached file.'"
+  )
+
+  assert.equal(
+    formatModelOptionLabel({ value: 'opencode/provider-a/kimi-k3-pro', label: '' }),
+    'oc/provider-a/kimi-k3-pro'
+  )
+  assert.equal(
+    formatModelOptionLabel({ value: 'opencode2/relay-a/gpt-5', label: '' }),
+    'oc2/relay-a/gpt-5'
+  )
+})
+
+test('v2.4.0 strategies & min-2 concurrency rule: all 4 stages unlock risk_tiered/parallel_split, plan notes & bilingual buildStrategyCopy', () => {
+  for (const stageId of STAGE_ORDER) {
+    assert.equal(ALLOWED_STRATEGIES_BY_STAGE[stageId].includes('risk_tiered'), true)
+    assert.equal(ALLOWED_STRATEGIES_BY_STAGE[stageId].includes('parallel_split'), true)
+    assert.equal(ALLOWED_STRATEGIES_BY_STAGE[stageId].includes('primary_fallback'), true)
+  }
+  assert.equal(STAGE_META.plan.defaultStrategy, 'risk_tiered')
+
+  const planModels = [
+    { model: 'opencode/provider-a/kimi-k3-pro', effort: 'max' as const },
+    { model: 'claude/claude-opus-4', effort: 'high' as const }
+  ]
+  assert.equal(
+    generateStageNote(planModels, 'zh', { stageId: 'plan', strategy: 'risk_tiered' }),
+    '交叉配合（按风险分级）：oc/provider-a/kimi-k3-pro（max） ⇄ claude/claude-opus-4（high）'
+  )
+  assert.equal(
+    generateStageNote(planModels, 'en', { stageId: 'plan', strategy: 'risk_tiered' }),
+    'Cross-collab (risk-tiered): oc/provider-a/kimi-k3-pro (max) ⇄ claude/claude-opus-4 (high)'
+  )
+  assert.equal(
+    generateStageNote(planModels, 'en', { stageId: 'plan', strategy: 'parallel_split' }),
+    'Parallel collab: oc/provider-a/kimi-k3-pro (max) ∥ claude/claude-opus-4 (high)'
+  )
+  assert.equal(
+    generateStageNote([planModels[0]!], 'zh', { stageId: 'plan', strategy: 'risk_tiered' }),
+    '按风险分级：oc/provider-a/kimi-k3-pro（max）'
+  )
+
+  const planCfg: RoutingConfig = {
+    schemaVersion: 3,
+    locale: 'en',
+    syncGlobalRules: true,
+    updatedAt: 1766121600000,
+    stages: {
+      plan: { strategy: 'parallel_split', models: planModels, note: '' },
+      build: { strategy: 'primary_fallback', models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }], note: '' },
+      review: { strategy: 'risk_tiered', models: [{ model: 'codex/gpt-5', effort: 'high' }], note: '' },
+      ops: { strategy: 'primary_fallback', models: [{ model: 'opencode/provider-a/deepseek-v4-flash', effort: 'medium' }], note: '' }
+    }
+  }
+  const planParallel = resolveStageRoute(planCfg, { stage: 'plan', risk: 'L2', parallelTasks: 2 })
+  assert.equal(planParallel.dispatchNow.length, 2)
+  assert.equal(planParallel.dispatchNow[1]!.role, 'parallel')
+
+  for (const strategy of ['primary_fallback', 'parallel_split'] as const) {
+    const enCopy = buildStrategyCopy(strategy, 'en')
+    const zhCopy = buildStrategyCopy(strategy, 'zh')
+    assert.ok(enCopy.blockSummary.includes('at least 2 concurrent sub-agents'))
+    assert.ok(enCopy.blockSummary.includes('fallback models follow the same min-2 concurrency rule'))
+    assert.ok(enCopy.l2BuildCell.includes('min 2 concurrent sub-agents'))
+    assert.ok(enCopy.l3BuildCell.includes('min 2 concurrent sub-agents'))
+    assert.ok(zhCopy.blockSummary.includes('最低并发 2 路'))
+    assert.ok(zhCopy.blockSummary.includes('兜底同样遵循'))
+    assert.ok(zhCopy.l2BuildCell.includes('最低并发 2 路'))
+    assert.ok(zhCopy.l3BuildCell.includes('最低并发 2 路'))
+    for (const field of [
+      enCopy.blockSummary,
+      enCopy.l2BuildCell,
+      enCopy.l3BuildCell,
+      zhCopy.blockSummary,
+      zhCopy.l2BuildCell,
+      zhCopy.l3BuildCell
+    ]) {
+      assert.equal(/hermes/i.test(field), false)
+    }
+  }
 })

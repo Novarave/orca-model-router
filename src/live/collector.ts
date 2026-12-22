@@ -557,7 +557,14 @@ function inferRepoFromWorkspaceKey(workspace: string | null): string | null {
   return segments[segments.length - 1] ?? null
 }
 
-const KNOWN_AGENT_PREFIXES = new Set(['antigravity', 'codex', 'claude', 'hermes'])
+const KNOWN_AGENT_PREFIXES = new Set([
+  'antigravity',
+  'codex',
+  'claude',
+  'hermes',
+  'opencode',
+  'opencode2'
+])
 
 function combineAgentAndModel(
   agentField: string | null,

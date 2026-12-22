@@ -13,6 +13,7 @@ import {
   evaluateCrossFamilyWarnings,
   getSupportedEffortsForModel,
   inferModelFamily,
+  isOpenCodeModel,
   pickText,
   shortModelLabel,
   validateModelId,
@@ -850,14 +851,16 @@ export function syncToDisk(config: RoutingConfig, options?: StorageSyncOptions):
   if (config.syncGlobalRules) {
     for (const staged of stagedGlobals) {
       if (staged.kind === 'skip_no_dir') {
-        targets.push({
-          label: staged.target.label,
-          path: staged.target.path,
-          synced: false,
-          exists: false,
-          required: false,
-          detail: pickText(locale, 'Directory not found; skipped', '目录不存在，已跳过')
-        })
+        if (!staged.target.hideWhenParentMissing) {
+          targets.push({
+            label: staged.target.label,
+            path: staged.target.path,
+            synced: false,
+            exists: false,
+            required: false,
+            detail: pickText(locale, 'Directory not found; skipped', '目录不存在，已跳过')
+          })
+        }
         continue
       }
 
@@ -923,6 +926,9 @@ export function syncToDisk(config: RoutingConfig, options?: StorageSyncOptions):
     }
   } else {
     for (const ruleTarget of paths.globalRuleTargets) {
+      if (ruleTarget.hideWhenParentMissing && !parentDirectoryExists(ruleTarget.path)) {
+        continue
+      }
       targets.push(inspectSingleGlobalRuleTarget(ruleTarget, config, managedBlock, homeReal, locale))
     }
   }
@@ -1026,13 +1032,15 @@ export function removeManagedBlocksFromDisk(
     const { ruleTarget, isSymlinked } = entry
 
     if (entry.state === 'no_dir' || entry.identity === null) {
-      unchangedCount += 1
-      results.push({
-        label: ruleTarget.label,
-        path: ruleTarget.path,
-        removed: false,
-        detail: pickText(locale, 'Directory not found; nothing to remove', '目录不存在，无需清理')
-      })
+      if (!ruleTarget.hideWhenParentMissing) {
+        unchangedCount += 1
+        results.push({
+          label: ruleTarget.label,
+          path: ruleTarget.path,
+          removed: false,
+          detail: pickText(locale, 'Directory not found; nothing to remove', '目录不存在，无需清理')
+        })
+      }
       continue
     }
 
@@ -1607,9 +1615,12 @@ export function inspectSyncTargets(
     }
   }
 
-  // 3-5. Global rule files
+  // 3-6. Global rule files
   const expectedBlock = renderManagedRuleBlock(config)
   for (const ruleTarget of paths.globalRuleTargets) {
+    if (ruleTarget.hideWhenParentMissing && !parentDirectoryExists(ruleTarget.path)) {
+      continue
+    }
     targets.push(inspectSingleGlobalRuleTarget(ruleTarget, config, expectedBlock, homeReal, locale))
   }
 
@@ -1664,7 +1675,7 @@ async function discoverModels(
   config: RoutingConfig,
   hermesConfigModels: readonly ModelOption[],
   options?: StorageSyncOptions
-): Promise<ModelOption[]> {
+): Promise<{ models: ModelOption[]; openCodeProviders: string[] }> {
   const requiredByValue = new Map<string, ModelOption>()
 
   for (const stageId of STAGE_ORDER) {
@@ -1711,22 +1722,39 @@ async function discoverModels(
     cliModels = await discoverCliModelsSnapshot(options)
   }
 
+  const openCodeProviderSet = new Set<string>()
   for (const item of cliModels) {
+    const parts = item.value.toLowerCase().split('/').filter(Boolean)
+    if (
+      (parts[0] === 'opencode' || parts[0] === 'opencode2') &&
+      parts.length >= 3 &&
+      parts[1] &&
+      parts[1] !== 'opencode'
+    ) {
+      openCodeProviderSet.add(parts[1])
+    }
     const existingRequired = requiredByValue.get(item.value)
     if (existingRequired) {
       const { fromConfigFallback: _dropped, ...rest } = existingRequired
+      const keepEfforts =
+        item.supportedEfforts !== undefined &&
+        (!isOpenCodeModel(item.value) || item.supportedEfforts.length > 0)
       requiredByValue.set(item.value, {
         ...rest,
-        ...(item.supportedEfforts !== undefined ? { supportedEfforts: item.supportedEfforts } : {})
+        ...(keepEfforts ? { supportedEfforts: item.supportedEfforts } : {})
       })
     } else if (!extraModels.has(item.value)) {
       extraModels.set(item.value, item)
     }
   }
 
+  const openCodeProviders = Array.from(openCodeProviderSet).sort((a, b) => a.localeCompare(b, 'en'))
   const extraBudget = Math.max(0, MAX_DISCOVERED_MODELS - requiredByValue.size)
   const keptExtras = sortModelOptions(Array.from(extraModels.values())).slice(0, extraBudget)
-  return sortModelOptions([...requiredByValue.values(), ...keptExtras])
+  return {
+    models: sortModelOptions([...requiredByValue.values(), ...keptExtras]),
+    openCodeProviders
+  }
 }
 
 function mergeSyncTargets(
@@ -1898,7 +1926,9 @@ export async function collectDiagnostics(
     ? buildIsolatedSyncTargets(paths, config, options?.isolatedStale)
     : inspectSyncTargets(config, paths, diskReadResult)
   const syncTargets = mergeSyncTargets(rawSyncTargets, options?.syncTargetsOverride)
-  const discoveredModels = await discoverModels(config, hermesConfigDiscovery.models, options)
+  const discovered = await discoverModels(config, hermesConfigDiscovery.models, options)
+  const discoveredModels = discovered.models
+  const openCodeProviders = isolated ? [] : discovered.openCodeProviders
   const syncState = computeSyncState({
     config,
     syncTargets,
@@ -1933,6 +1963,7 @@ export async function collectDiagnostics(
     hermesAccounts,
     hermesPoolSummary,
     hermesQuotaSummary,
+    ...(openCodeProviders.length > 0 ? { openCodeProviders } : {}),
     accountQuotas,
     syncTargets,
     discoveredModels,

@@ -3,6 +3,7 @@
 import {
   BUILTIN_MODEL_OPTIONS,
   STAGE_ORDER,
+  anyStageUsesHermes,
   buildDecisionTable,
   buildDispatchTarget,
   buildStrategyCopy,
@@ -36,6 +37,7 @@ const MAX_HERMES_ACCOUNTS_CAP = 20
 export interface RenderRoutingOptions {
   knownModels?: readonly ModelOption[]
   unavailablePrefixes?: readonly string[]
+  includeHermesChannel?: boolean
 }
 
 function escapeMarkdownCell(text: string): string {
@@ -128,6 +130,7 @@ export function renderRoutingMarkdown(
     locale,
     reviewUnassigned
   )
+  const showHermesCopy = options?.includeHermesChannel ?? anyStageUsesHermes(config.stages)
 
   const stageRows = STAGE_ORDER.map((stageId) => {
     const title = getStageTitle(stageId, locale)
@@ -139,7 +142,8 @@ export function renderRoutingMarkdown(
             .map((entry, idx) => `#${idx + 1} \`${escapeMarkdownCell(entry.model)}\` (${entry.effort})`)
             .join('<br>')
         : pickText(locale, '_Unassigned_', '_未分配_')
-    const effectiveNote = generateStageNote(stage.models, locale) || '-'
+    const effectiveNote =
+      generateStageNote(stage.models, locale, { stageId, strategy: stage.strategy }) || '-'
     return `| \`${stageId}\` | ${escapeMarkdownCell(title)} | ${escapeMarkdownCell(strategyMeta.label)} | ${poolText} | ${escapeMarkdownCell(effectiveNote)} |`
   })
 
@@ -230,8 +234,13 @@ export function renderRoutingMarkdown(
       '',
       '## 2. 机器可执行派发命令速查表',
       '',
-      '- **统一自动兜底派发器（`stage-dispatch.py`，单路与并行拆分均推荐优先使用）**：`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'`（每次实时读取最新 `model-routing.json` 与档位映射，按池顺序失败自动顺延，绝不使用池外模型）。**并行多路开发**请分别加 `--slot <1|2|…> --name <worktree名> [--base-branch <分支>] [--task-title <标题>]` 启动（可用 `--dry-run` 预检）。',
-      '- **Hermes 渠道**：必须走 `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'`（严禁使用 `orca orchestration worker-start --agent hermes` 跑非默认模型）；用于 ② 代码修改时须在独立 worktree 执行，避免与并行 Worker 污染同一工作区。',
+      '- **统一自动兜底派发器（`stage-dispatch.py`，单路与并行拆分均推荐优先使用）**：`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'`（每次实时读取最新 `model-routing.json` 与档位映射，按池顺序失败自动顺延，绝不使用池外模型）。**并发/并行多路开发（② 默认最低并发 2 路，兜底同样遵循）**请分别加 `--slot <1|2|…> --name <worktree名> [--base-branch <分支>] [--task-title <标题>]` 启动（可用 `--dry-run` 预检）。',
+      '- **OpenCode 渠道**：必须走 `opencode run --archived -m <provider>/<model>[#<effort>] --file \'/path/to/spec.md\' \'Execute the task described in the attached file.\'`（`effort` 为 `default` 时省略 `#<effort>` 后缀；`stage-dispatch.py` 自动显式绑定隔离工作目录、启用 `--auto` 与限流/假死顺延）；用于 ② 代码修改时须在独立 worktree 或严格隔离的文件边界内执行，避免与并行 Worker 污染同一工作区。',
+      ...(showHermesCopy
+        ? [
+            '- **Hermes 渠道**：必须走 `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'`（严禁使用 `orca orchestration worker-start --agent hermes` 跑非默认模型）；用于 ② 代码修改时须在独立 worktree 执行，避免与并行 Worker 污染同一工作区。'
+          ]
+        : []),
       '- **Orca Agent（Antigravity / Codex / Claude）渠道**：必须走 `orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo \'<repo>\' --spec-file \'/path/to/spec.md\'`。',
       '- **Antigravity 官方档位映射**：Orca 静态预校验仅放行 `--effort low|medium|high`；遇 `xhigh` / `none` / `minimal` / `max` 时自动改传官方复合 ID（如 `--model <model>-xhigh`）并**省略 `--effort`**。',
       '- **自定义模型**：`dispatch` 中标注 `executable: false`、`commandTemplate: null`，不可直接自动派发，须按对应外部工具手动映射执行命令。',
@@ -256,8 +265,9 @@ export function renderRoutingMarkdown(
       '',
       '## 4. 全流程闭环、防空转与自适应熔断规范',
       '',
+      '- **标准交付闭环**：`① 需求与架构（双模型交叉/按风险分级） → ③ 审核与终审（先审方案） → ② 开发与修复 ⇄ ③ 审核与终审（交替迭代，仅 P0/P1 阻断，P2 及以下可忽略/列已知限制） → ④ 杂活与部署（定稿后部署上线）`。',
       '- **L3 编码前架构交叉盲审**：核心架构、安全设计或大版本改造在 ① 产出方案后、进入 ② 写代码前，先送 ③ 中与 ① 不同家族的模型做 1 轮只读架构盲审，前置消除高成本返工。',
-      '- **并行分流零冲突纪律**：② 启用多模型并行分流前，须由 ① 先冻结共享接口/数据结构并划分**互不重叠的文件边界**，每个并行任务（含 Hermes 编码）均在独立 worktree 执行，合入本地集成分支跑通全测后再送 ③ 审。',
+      `- **② 开发与修复并发硬规则（最低并发 2 路，主用与兜底均遵循）**：凡可无冲突拆分的开发/修复任务，默认**最低并发 2 路子 Agent**（\`--slot 1\` / \`--slot 2\` 等）同步开发（绝不低于 2 路）；开工前由 ① 冻结共享接口/数据结构并划分**互不重叠的文件/模块边界**，每个并发子 Agent（${showHermesCopy ? '含 OpenCode / Hermes 渠道' : '含 OpenCode 渠道'}）均在独立 worktree 或严格隔离的文件边界内执行、**禁止重复写同文件**，合入本地集成分支跑通全测后再送 ③ 审。若主用模型额度耗尽或熔断，顺延至备选/兜底模型后**兜底同样遵循最低并发 2 路子 Agent 规则**；仅当任务确为极小单文件、强依赖串行、无法无冲突拆分时，才允许单路并在汇报中说明原因。`,
       '- **疑难与反复 Bug 根因前置**：常规 Bug 由 ② 修复并补回归测试；若 1 轮修复未果或根因不明，**禁止 ② 盲猜试错**，先由 ④ 压缩日志再交 ③ 只读定位根因（给出文件行号与最小修法），随后由 ② 定向修复。',
       '- **仅因真实 P0/P1 打回（防 fuzz 空转）**：③ 审核**仅在发现真实使用可触发的阻塞性 P0/P1 缺陷时**打回 ② 返工；刻意构造的畸形输入与对抗性 fuzz 样例一律降级为 P2 / 已知限制（Known Limitations），**严禁阻断交付**。',
       reviewCopy.mergeRuleBullet,
@@ -302,8 +312,13 @@ export function renderRoutingMarkdown(
     '',
     '## 2. Executable Dispatch Command Reference',
     '',
-    '- **Unified Failover Runner (`stage-dispatch.py`, recommended for single & parallel dispatch)**: `python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'` (reads live `model-routing.json` and effort mapping, fails over strictly within the stage pool, never invokes out-of-pool models). For **parallel worktrees**, add `--slot <1|2|...> --name <worktree> [--base-branch <branch>] [--task-title <title>]` (preview with `--dry-run`).',
-    '- **Hermes Channel**: Always run `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'` (never use `orca orchestration worker-start --agent hermes` for non-default models). Execute code edits in an isolated worktree to avoid conflicting with parallel workers.',
+    '- **Unified Failover Runner (`stage-dispatch.py`, recommended for single & parallel dispatch)**: `python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'` (reads live `model-routing.json` and effort mapping, fails over strictly within the stage pool, never invokes out-of-pool models). For **concurrent/parallel Build (default min 2 concurrent sub-agents, fallback follows the same rule)**, add `--slot <1|2|...> --name <worktree> [--base-branch <branch>] [--task-title <title>]` (preview with `--dry-run`).',
+    '- **OpenCode Channel**: Always run `opencode run --archived -m <provider>/<model>[#<effort>] --file \'/path/to/spec.md\' \'Execute the task described in the attached file.\'` (omit `#<effort>` when `effort` is `default`; `stage-dispatch.py` binds an isolated working directory, passes `--auto`, and handles 0s quota/stall failover). Execute code edits in an isolated worktree or non-overlapping file boundary to avoid conflicting with parallel workers.',
+    ...(showHermesCopy
+      ? [
+          '- **Hermes Channel**: Always run `hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file \'/path/to/spec.md\'` (never use `orca orchestration worker-start --agent hermes` for non-default models). Execute code edits in an isolated worktree to avoid conflicting with parallel workers.'
+        ]
+      : []),
     '- **Orca Agents (Antigravity / Codex / Claude)**: Always run `orca orchestration worker-start --environment local --agent <agent> --model <model> [--effort <effort>] --worktree new-child --repo \'<repo>\' --spec-file \'/path/to/spec.md\'`.',
     '- **Antigravity Official Effort Mapping**: Orca static preflight accepts `--effort low|medium|high`; for `xhigh` / `none` / `minimal` / `max`, pass the composite model ID (e.g. `--model <model>-xhigh`) and omit `--effort`.',
     '- **Custom Models**: Marked `executable: false`, `commandTemplate: null` in `dispatch`; map the external command manually.',
@@ -328,8 +343,9 @@ export function renderRoutingMarkdown(
     '',
     '## 4. Quality Loop, Anti-Fuzz Discipline & Adaptive Rework Fuse',
     '',
+    '- **Standard Delivery Closed Loop**: `1. Plan & Architect (dual-model cross-collab / risk-tiered) -> 3. Review & Gate (audit plan first) -> 2. Build & Fix <-> 3. Review & Gate (iterate on real P0/P1 only; P2 and below non-blocking / Known Limitations) -> 4. Ops & Deploy (deploy after sign-off)`.',
     '- **L3 Pre-Code Cross-Family Architecture Blind Review**: Before entering Build on L3 architecture/security/major changes, send the plan to a cross-family reviewer in Stage 3 for a read-only audit.',
-    '- **Zero-Conflict Parallel Split**: Before splitting Build across models, freeze shared contracts and partition non-overlapping file boundaries. Run each worker (including Hermes edits) in an isolated worktree and merge + test locally before Stage 3 review.',
+    `- **Stage 2 Build Concurrency Rule (Min 2 Concurrent Sub-Agents, Primary & Fallback)**: For any conflict-free splittable Build/Fix task, run **at least 2 concurrent sub-agents** (\`--slot 1\` / \`--slot 2\`, etc.) in parallel. Freeze shared contracts in Plan and partition **non-overlapping file/module boundaries**; run each concurrent worker (${showHermesCopy ? 'including OpenCode / Hermes channels' : 'including OpenCode channel'}) in an isolated worktree or strict file boundary — **never edit the same file concurrently** — then merge and pass tests locally before Stage 3 review. If the primary model hits quota or trips a circuit breaker, **fallback models follow the same min-2 concurrent sub-agent rule**. Single-worker execution is allowed only for tiny single-file or strictly serial tasks with a stated reason.`,
     '- **Root-Cause Before Retry**: If a bug is not fixed in 1 pass or root cause is unclear, stop Build guesswork — summarize logs in Ops and have Review perform read-only root-cause diagnosis first.',
     '- **Reject on Real P0/P1 Only (Anti-Fuzz Gate)**: Stage 3 only triggers rework for real-world triggerable P0/P1 defects; downgrade synthetic adversarial fuzz or contrived edge cases to P2 / Known Limitations without blocking delivery.',
     reviewCopy.mergeRuleBullet,
@@ -378,6 +394,13 @@ export function renderManagedRuleBlock(
     locale,
     reviewUnassigned
   )
+  const showHermesCopy = options?.includeHermesChannel ?? anyStageUsesHermes(config.stages)
+  const manualCliClauseZh = showHermesCopy
+    ? `OpenCode \`opencode run --archived -m <provider>/<model>[#<effort>] --file '/path/to/spec.md' 'Execute the task described in the attached file.'\`、Hermes \`hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file '/path/to/spec.md'\` 或 Orca Agent \`orca orchestration worker-start\``
+    : `OpenCode \`opencode run --archived -m <provider>/<model>[#<effort>] --file '/path/to/spec.md' 'Execute the task described in the attached file.'\` 或 Orca Agent \`orca orchestration worker-start\``
+  const manualCliClauseEn = showHermesCopy
+    ? `OpenCode \`opencode run --archived -m <provider>/<model>[#<effort>] --file '/path/to/spec.md' 'Execute the task described in the attached file.'\`, Hermes \`hermes chat -Q --oneshot\`, or \`orca orchestration worker-start\``
+    : `OpenCode \`opencode run --archived -m <provider>/<model>[#<effort>] --file '/path/to/spec.md' 'Execute the task described in the attached file.'\` or \`orca orchestration worker-start\``
 
   const stageLines = STAGE_ORDER.map((stageId, index) => {
     const shortTitle = getStageShortTitle(stageId, locale)
@@ -399,11 +422,11 @@ export function renderManagedRuleBlock(
       MANAGED_BLOCK_SIGNATURE,
       getManagedBlockHeader('zh'),
       '- 唯一真源：`~/.orca/model-routing.json`（完整手册：`~/.orca/model-routing.md`），跨项目全局生效。',
-      `- 派发规则（以 \`dispatch\` 为准）：优先走 \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\`（并行加 \`--slot <1|2|…> --name <name>\`）；手动派发 Hermes 走 \`hermes chat -Q --oneshot --provider <provider> -m <model> [--reasoning <effort>] --query-file '/path/to/spec.md'\`，Orca Agent 走 \`orca orchestration worker-start\`（Antigravity \`xhigh/none/minimal/max\` 写 \`--model <model>-<effort>\` 并省略 \`--effort\`）；禁绕过且勿自派发。`,
+      `- 派发规则（以 \`dispatch\` 为准）：优先走 \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\`（并发/并行加 \`--slot <1|2|…> --name <name>\`）；仅脚本不可用时手动走 ${manualCliClauseZh}（Antigravity \`xhigh/none/minimal/max\` 写 \`--model <model>-<effort>\` 并省略 \`--effort\`）；禁绕过且勿自派发。`,
       '- 4 阶段多模型池（#1 主用，后续按策略分流/兜底/双审）：',
       ...stageLines,
       `- 派发决策：L3 定案 ${l3LeadText}；开发→审核配对与并行分配见 \`~/.orca/model-routing.md\` §2.5。`,
-      `- 省额与质量闭环：${reviewCopy.blockSummary}；${buildCopy.blockSummary}；L3 方案编码前先经 ③ 跨家族架构盲审；疑难 Bug 先由 ③ 只读定因再修；③ 仅因真实可触发 P0/P1 打回（对抗性 fuzz 降级为 P2/已知限制禁阻断；按需 ≤10 轮硬上限且放行即停；连续 2 轮无收敛立即刹车交用户拍板）；④ 不改核心代码。`,
+      `- 省额与质量闭环：主流程 ① 需求与架构（双模型交叉/按风险分级） → ③ 审核与终审（先审方案） → ② 开发与修复 ⇄ ③ 审核与终审（交替迭代，仅真实可触发 P0/P1 阻断，P2 及以下可忽略/列已知限制，对抗性 fuzz 降级禁阻断） → ④ 杂活与部署（定稿后部署上线）；${reviewCopy.blockSummary}；${buildCopy.blockSummary}；L3 方案编码前先经 ③ 跨家族架构盲审；疑难 Bug 先由 ③ 只读定因再修；按需 ≤10 轮硬上限且放行即停（连续 2 轮无收敛立即刹车交用户拍板）；④ 不改核心代码。`,
       '- 识图、巡检与门禁：截图/原型图只在入口单次识别转文字清单；长日志由 ④ 压缩后送 ②/③；巡检优先 0-Token 脚本真告警再唤醒 AI；新会话立即生效；「需求定界」「推送与上线」「真机终验」须用户确认。',
       '- 快速切换熔断：遇明确限流/余额不足/认证错误 **0 秒等待**，立即终止当前任务并顺延同阶段下一顺位模型；沉默无新进展连续 **90–120 秒**判定假死，核查工作区无半成品冲突并确认旧任务终止后再切换下一顺位模型。',
       MANAGED_BLOCK_END
@@ -416,11 +439,11 @@ export function renderManagedRuleBlock(
     MANAGED_BLOCK_SIGNATURE,
     getManagedBlockHeader('en'),
     '- Single source of truth: `~/.orca/model-routing.json` (full handbook: `~/.orca/model-routing.md`), active globally across projects.',
-    `- Dispatch (follow \`dispatch\`): Prefer \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\` (add \`--slot <1|2|...> --name <name>\` for parallel splits); fallback manually to \`hermes chat -Q --oneshot\` or \`orca orchestration worker-start\` (Antigravity \`xhigh/none/minimal/max\` uses \`--model <model>-<effort>\` without \`--effort\`); never bypass or self-dispatch.`,
+    `- Dispatch (follow \`dispatch\`): Prefer \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\` (add \`--slot <1|2|...> --name <name>\` for concurrent/parallel splits); manual fallback only via ${manualCliClauseEn} (Antigravity \`xhigh/none/minimal/max\` uses \`--model <model>-<effort>\` without \`--effort\`); never bypass or self-dispatch.`,
     '- 4-Stage Model Pools (#1 primary; subsequent entries follow stage strategy):',
     ...stageLines,
     `- Dispatch Decisions: L3 Plan lead ${l3LeadText}; see \`~/.orca/model-routing.md\` §2.5 for full Build->Review pairings.`,
-    `- Quality & Quota Loop: ${reviewCopy.blockSummary}; ${buildCopy.blockSummary}; L3 plans require pre-code cross-family review; Review diagnoses hard bugs read-only first; reject only on real P0/P1 (downgrade fuzz to P2/known limitations; stop on pass, <=10-round cap, brake after 2 non-converging rounds); Ops never edits core code.`,
+    `- Quality & Quota Loop: Flow Plan -> Review (plan gate) -> Build <-> Review (real P0/P1 only; P2/known limitations & synthetic fuzz non-blocking) -> Ops (deploy after sign-off); ${reviewCopy.blockSummary}; ${buildCopy.blockSummary}; L3 plans require pre-code cross-family review; Review diagnoses hard bugs read-only first; stop on pass (<=10-round cap, brake after 2 non-converging rounds); Ops never edits core code.`,
     '- Vision, Monitoring & Gates: Extract screenshots once into text; compress long logs in Ops; prefer zero-token monitoring scripts; applies immediately to new sessions; require user sign-off on Scope, Push/Release, and Real-Env Verification.',
     '- Fast Failover: On explicit rate-limit/quota/auth errors wait **0s**, abort and switch to the next model in stage; on **90-120s** silent stall, verify clean workspace & terminated old task before failing over.',
     MANAGED_BLOCK_END

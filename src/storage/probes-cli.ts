@@ -8,6 +8,8 @@ import {
   BUILTIN_MODEL_OPTIONS,
   VALID_EFFORT_SET,
   inferModelFamily,
+  inferOpenCodeNativeEfforts,
+  isOpenCodeModel,
   shortModelLabel,
   validateModelId,
   type EffortLevel,
@@ -22,6 +24,7 @@ export const CLI_MODELS_CACHE_TTL_MS = 60_000
 
 const CLI_MODELS_TIMEOUT_MS = 2000
 const CLI_AGENT_RE = /^[A-Za-z0-9._-]{1,40}$/
+const OPENCODE_NOISE_MODEL_RE = /^opencode\/(?:big-pickle|.*-free)$/i
 
 export interface SingleFlightCache<T> {
   get: (options?: { forceRefresh?: boolean; now?: number }) => Promise<T>
@@ -186,8 +189,9 @@ function modelProviderRank(value: string): number {
   if (lower.startsWith('antigravity/')) return 1
   if (lower.startsWith('codex/')) return 2
   if (lower.startsWith('claude/')) return 3
-  if (lower.startsWith('hermes/')) return 4
-  return 5
+  if (lower.startsWith('opencode/') || lower.startsWith('opencode2/')) return 4
+  if (lower.startsWith('hermes/')) return 5
+  return 6
 }
 
 export function sortModelOptions(options: readonly ModelOption[]): ModelOption[] {
@@ -240,12 +244,23 @@ export function parseOrcaAgentModelsOutput(stdout: string): ModelOption[] {
       if (!validateModelId(modelId).ok) {
         continue
       }
+      if (
+        (agent.toLowerCase() === 'opencode' || agent.toLowerCase() === 'opencode2') &&
+        OPENCODE_NOISE_MODEL_RE.test(modelId)
+      ) {
+        continue
+      }
       const value = `${agent}/${modelId}`
       if (!validateModelId(value).ok || seen.has(value)) {
         continue
       }
       seen.add(value)
-      const supportedEfforts = parseSupportedEfforts(model.efforts)
+      const parsedEfforts = parseSupportedEfforts(model.efforts)
+      const supportedEfforts = isOpenCodeModel(value)
+        ? parsedEfforts !== undefined && parsedEfforts.length > 0
+          ? parsedEfforts
+          : inferOpenCodeNativeEfforts(value)
+        : parsedEfforts
       const option: ModelOption = {
         value,
         label: `${agent} / ${modelId}`,
@@ -275,7 +290,10 @@ export function mergeKnownModelsWithCli(
   for (const item of cliModels) {
     const existing = byValue.get(item.value)
     if (existing) {
-      if (item.supportedEfforts !== undefined) {
+      if (
+        item.supportedEfforts !== undefined &&
+        (!isOpenCodeModel(item.value) || item.supportedEfforts.length > 0)
+      ) {
         byValue.set(item.value, { ...existing, supportedEfforts: item.supportedEfforts })
       }
     } else {

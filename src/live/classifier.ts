@@ -285,26 +285,41 @@ function modelLeaf(model: string): string {
   return idx >= 0 ? model.slice(idx + 1) : model
 }
 
+function stripModelVariantSuffix(modelLower: string): string {
+  const hashIdx = modelLower.indexOf('#')
+  return hashIdx > 0 ? modelLower.slice(0, hashIdx) : modelLower
+}
+
+function normalizeOpenCodePrefix(modelLower: string): string {
+  return modelLower.startsWith('opencode2/')
+    ? `opencode/${modelLower.slice('opencode2/'.length)}`
+    : modelLower
+}
+
 function modelMatchesPoolEntryExactOrPrefixed(
   candidateLower: string,
   agentLower: string,
   poolLower: string
 ): boolean {
-  if (candidateLower === poolLower) {
+  const normalizedCandidate = normalizeOpenCodePrefix(stripModelVariantSuffix(candidateLower))
+  const normalizedPool = normalizeOpenCodePrefix(poolLower)
+  const normalizedAgent = agentLower === 'opencode2' ? 'opencode' : agentLower
+
+  if (normalizedCandidate === normalizedPool) {
     return true
   }
-  if (agentLower) {
+  if (normalizedAgent) {
     if (
-      !candidateLower.startsWith(`${agentLower}/`) &&
-      `${agentLower}/${candidateLower}` === poolLower
+      !normalizedCandidate.startsWith(`${normalizedAgent}/`) &&
+      `${normalizedAgent}/${normalizedCandidate}` === normalizedPool
     ) {
       return true
     }
     if (
-      !candidateLower.includes('/') &&
-      agentLower === 'hermes' &&
-      poolLower.startsWith('hermes/') &&
-      modelLeaf(poolLower) === candidateLower
+      !normalizedCandidate.includes('/') &&
+      normalizedAgent === 'hermes' &&
+      normalizedPool.startsWith('hermes/') &&
+      modelLeaf(normalizedPool) === normalizedCandidate
     ) {
       return true
     }
@@ -317,9 +332,10 @@ function modelMatchesPoolEntryByLeaf(
   agentLower: string,
   poolLower: string
 ): boolean {
-  const segments = candidateLower.split('/')
-  let bareCandidate = candidateLower
-  if (agentLower === 'hermes' && candidateLower.startsWith('hermes/')) {
+  const cleanCandidate = stripModelVariantSuffix(candidateLower)
+  const segments = cleanCandidate.split('/')
+  let bareCandidate = cleanCandidate
+  if (agentLower === 'hermes' && cleanCandidate.startsWith('hermes/')) {
     // `hermes/<model>` or isolated CLI `--provider custom` (`hermes/custom/<model>`):
     // compare by leaf within the Hermes family only.
     if (segments.length === 2) {
@@ -333,6 +349,9 @@ function modelMatchesPoolEntryByLeaf(
   }
   if (modelLeaf(poolLower) !== bareCandidate) {
     return false
+  }
+  if (agentLower === 'opencode' || agentLower === 'opencode2') {
+    return poolLower.startsWith('opencode/') || poolLower.startsWith('opencode2/')
   }
   if (
     agentLower === 'antigravity' ||
@@ -555,6 +574,7 @@ export function plainAgentTypeLabel(
   if (!lower || lower === 'unknown') return pickText(locale, 'Unknown', '未知')
   if (lower === 'antigravity') return 'Antigravity'
   if (lower === 'codex') return 'Codex'
+  if (lower === 'opencode' || lower === 'opencode2') return 'OpenCode'
   if (lower === 'hermes') return 'Hermes'
   if (lower === 'claude' || lower === 'claude-code') return 'Claude'
   if (lower === 'gemini') return 'Gemini'
