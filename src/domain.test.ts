@@ -13,6 +13,7 @@ import {
   KIMI_K3_EFFORTS,
   OPENCODE_GPT_EFFORTS,
   OPENCODE_SUPPORTED_EFFORTS,
+  PLUGIN_VERSION,
   STAGE_META,
   STAGE_ORDER,
   autoFillDraftFromDiscoveredModels,
@@ -602,10 +603,16 @@ test('v2.4.0 strategies & min-2 concurrency rule: all 4 stages unlock risk_tiere
     const zhCopy = buildStrategyCopy(strategy, 'zh')
     assert.ok(enCopy.blockSummary.includes('at least 2 concurrent sub-agents'))
     assert.ok(enCopy.blockSummary.includes('fallback models follow the same min-2 concurrency rule'))
+    assert.ok(enCopy.blockSummary.includes('omit `--slot`'))
+    assert.ok(enCopy.blockSummary.includes('--name'))
+    assert.ok(enCopy.blockSummary.includes('parallel_split'))
     assert.ok(enCopy.l2BuildCell.includes('min 2 concurrent sub-agents'))
     assert.ok(enCopy.l3BuildCell.includes('min 2 concurrent sub-agents'))
     assert.ok(zhCopy.blockSummary.includes('最低并发 2 路'))
     assert.ok(zhCopy.blockSummary.includes('兜底同样遵循'))
+    assert.ok(zhCopy.blockSummary.includes('不传 `--slot`'))
+    assert.ok(zhCopy.blockSummary.includes('--name'))
+    assert.ok(zhCopy.blockSummary.includes('parallel_split'))
     assert.ok(zhCopy.l2BuildCell.includes('最低并发 2 路'))
     assert.ok(zhCopy.l3BuildCell.includes('最低并发 2 路'))
     for (const field of [
@@ -619,4 +626,17 @@ test('v2.4.0 strategies & min-2 concurrency rule: all 4 stages unlock risk_tiere
       assert.equal(/hermes/i.test(field), false)
     }
   }
+})
+
+test('v2.4.1 version single source of truth: PLUGIN_VERSION dynamically matches orca-plugin.json without hardcoded duplicate', () => {
+  const repoRoot = path.resolve(process.cwd())
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'orca-plugin.json'), 'utf8')) as {
+    version: string
+  }
+  assert.equal(PLUGIN_VERSION, manifest.version)
+  assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
+  const versionSource = fs.readFileSync(path.join(repoRoot, 'src', 'version.ts'), 'utf8')
+  assert.ok(versionSource.includes('orca-plugin.json'))
+  assert.equal(versionSource.includes(`'${manifest.version}'`), false)
+  assert.equal(versionSource.includes(`"${manifest.version}"`), false)
 })

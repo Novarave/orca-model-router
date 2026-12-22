@@ -30,6 +30,16 @@ import {
   scratchDirHashForOrcaSessionId,
   type HermesSessionModelMap
 } from './hermes-sessions'
+import {
+  ORCA_SESSION_DB_MODEL_SOURCE,
+  defaultOrcaOrchestrationDbPath,
+  defaultOrcaSessionDbPath,
+  loadOrcaSessionModels,
+  loadOrcaTaskTitles,
+  type OrcaSessionModelMap,
+  type OrcaSessionModelRecord,
+  type OrcaTaskTitleMap
+} from './orca-db'
 import { formatLiveStatusBar } from './status-bar'
 import type {
   LiveAgentSession,
@@ -606,6 +616,61 @@ function combineAgentAndModel(
   return { agentType, fullModel: listModel }
 }
 
+function formatOrcaSessionModel(
+  record: OrcaSessionModelRecord,
+  fallbackAgentType: string | null,
+  stages: Record<StageId, StageConfig> | null
+): string | null {
+  const rawModel = record.model?.trim()
+  if (!rawModel) return null
+  const provider = record.provider?.trim() || fallbackAgentType?.trim() || null
+  const providerLower = provider?.toLowerCase() ?? ''
+
+  if (providerLower === 'hermes') {
+    if (rawModel.includes('/')) {
+      return combineAgentAndModel('hermes', rawModel).fullModel
+    }
+    // Orca's agent-session-domain.db can store Hermes models as colon-delimited strings
+    // such as `<channel>:<model>` or `custom:<channel>:<model>`.
+    let normalized = rawModel
+    if (normalized.toLowerCase().startsWith('custom:')) {
+      normalized = normalized.slice('custom:'.length)
+    }
+    const colonIdx = normalized.indexOf(':')
+    if (colonIdx > 0 && !normalized.toLowerCase().startsWith('cn:')) {
+      const channel = normalized.slice(0, colonIdx)
+      const leaf = normalized.slice(colonIdx + 1)
+      if (channel && leaf) {
+        return `hermes/${channel}/${leaf}`
+      }
+    }
+    return resolveModelToPoolDisplayId(normalized, stages)
+  }
+
+  return combineAgentAndModel(provider, rawModel).fullModel
+}
+
+function collectRawAgentLookupIds(
+  rawAgents: readonly unknown[],
+  sessionIds: Set<string>,
+  taskIds: Set<string>
+): void {
+  for (const raw of rawAgents) {
+    if (!isRecord(raw)) continue
+    const sessionId = readString(raw.orcaSessionId)
+    if (sessionId) {
+      sessionIds.add(sessionId)
+    }
+    const rawTaskId = readString(raw.taskId) ?? extractTaskIdFromPrompt(readString(raw.prompt))
+    if (rawTaskId) {
+      taskIds.add(rawTaskId)
+    }
+    if (Array.isArray(raw.children) && raw.children.length > 0) {
+      collectRawAgentLookupIds(raw.children, sessionIds, taskIds)
+    }
+  }
+}
+
 const ORCA_EXPLICIT_TASK_ID_RE = /\bYour task ID is:\s*(task_[a-zA-Z0-9_-]+)/i
 const ORCA_FALLBACK_TASK_ID_RE = /\btask_[a-f0-9]{6,}\b/
 const ORCA_TASK_MARKER_RE = /===\s*TASK\s*===/i
@@ -674,7 +739,9 @@ function parseAgentEntry(
   fallbackKeyPrefix: string,
   workspaceAgentHandles: Set<string>,
   representedDispatchIds: Set<string>,
-  hermesSessionModels: HermesSessionModelMap | null
+  hermesSessionModels: HermesSessionModelMap | null,
+  orcaSessionModels: OrcaSessionModelMap | null,
+  orcaTaskTitles: OrcaTaskTitleMap | null
 ): LiveAgentSession[] {
   if (!isRecord(raw)) return []
   const orcaSessionId = readString(raw.orcaSessionId)
@@ -701,11 +768,7 @@ function parseAgentEntry(
       : null
   const distinctDisplayName =
     rawDisplayName && rawDisplayName.toLowerCase() !== wsNameLower ? rawDisplayName : null
-  const preferredConversationName =
-    distinctConvName ?? rawTaskTitle ?? distinctDisplayName ?? rawConversationName
 
-  const conversationName = cleanRedactedSnippet(preferredConversationName, 80)
-  const taskTitle = cleanRedactedSnippet(rawTaskTitle, 120)
   const strippedPrompt = rawPrompt ? stripOrcaWorkerBoilerplate(rawPrompt) : null
   // Keep redacted prompt text strictly local for stage keyword inference; never surface raw prompt text in snapshots.
   const classificationPrompt = cleanRedactedSnippet(strippedPrompt, 160)
@@ -756,6 +819,15 @@ function parseAgentEntry(
     }
   }
 
+  const effectiveTaskId = extractedTaskId ?? linkedDispatch?.taskId ?? null
+  const dbTaskTitle = effectiveTaskId ? (orcaTaskTitles?.get(effectiveTaskId) ?? null) : null
+  const effectiveRawTaskTitle = rawTaskTitle ?? dbTaskTitle
+  const preferredConversationName =
+    distinctConvName ?? effectiveRawTaskTitle ?? distinctDisplayName ?? rawConversationName
+
+  const conversationName = cleanRedactedSnippet(preferredConversationName, 80)
+  const taskTitle = cleanRedactedSnippet(effectiveRawTaskTitle, 120)
+
   const combinedText = [
     taskTitle,
     classificationPrompt,
@@ -765,20 +837,47 @@ function parseAgentEntry(
     .filter((part): part is string => typeof part === 'string' && part.length > 0)
     .join(' ')
 
+  // Look up real session models for chats that carry no linked dispatch model:
+  // 1) Hermes state.db route (reflects runtime fallbacks for Hermes main chats)
+  // 2) Orca agent-session-domain.db (covers Antigravity / Codex / Claude / OpenCode and Hermes fallback)
   let sessionModel: string | null = null
-  if (!linkedDispatch?.model && orcaSessionId && hermesSessionModels) {
-    const rawSessionModel = hermesSessionModels.get(
-      scratchDirHashForOrcaSessionId(orcaSessionId)
-    )
-    if (rawSessionModel) {
-      sessionModel = resolveModelToPoolDisplayId(rawSessionModel, stages)
+  let sessionEffort: string | null = null
+  let sessionModelSource: string | null = null
+  if (!linkedDispatch?.model && orcaSessionId) {
+    if (hermesSessionModels) {
+      const rawSessionModel = hermesSessionModels.get(
+        scratchDirHashForOrcaSessionId(orcaSessionId)
+      )
+      if (rawSessionModel) {
+        sessionModel = resolveModelToPoolDisplayId(rawSessionModel, stages)
+        sessionModelSource = HERMES_SESSION_MODEL_SOURCE
+      }
+    }
+    if (!sessionModel && orcaSessionModels) {
+      const orcaRec = orcaSessionModels.get(orcaSessionId)
+      if (orcaRec?.model) {
+        const formatted = formatOrcaSessionModel(orcaRec, agentType, stages)
+        if (formatted) {
+          sessionModel = formatted
+          sessionEffort = orcaRec.effort
+          sessionModelSource = ORCA_SESSION_DB_MODEL_SOURCE
+        }
+      }
     }
   }
 
+  const resolvedModel = linkedDispatch?.model ?? sessionModel
+  const resolvedEffort = linkedDispatch?.model
+    ? (linkedDispatch.effort ?? null)
+    : sessionEffort
+  const resolvedModelSource = linkedDispatch?.model
+    ? (linkedDispatch.modelSource ?? null)
+    : sessionModelSource
+
   const computedAssessment = classifyStageFromModelAndText({
     agentType,
-    model: linkedDispatch?.model ?? sessionModel,
-    effort: linkedDispatch?.effort ?? null,
+    model: resolvedModel,
+    effort: resolvedEffort,
     text: combinedText,
     toolName,
     verdict: linkedDispatch?.verdict ?? null,
@@ -794,7 +893,6 @@ function parseAgentEntry(
       ? linkedDispatch.stageAssessment
       : computedAssessment
 
-  const resolvedModel = linkedDispatch?.model ?? sessionModel
   const currentSession: LiveAgentSession = {
     paneKey,
     orcaSessionId,
@@ -812,11 +910,8 @@ function parseAgentEntry(
     stallLevel,
     stageAssessment,
     ...(resolvedModel ? { model: resolvedModel } : {}),
-    ...(linkedDispatch?.modelSource
-      ? { modelSource: linkedDispatch.modelSource }
-      : sessionModel
-        ? { modelSource: HERMES_SESSION_MODEL_SOURCE }
-        : {}),
+    ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+    ...(resolvedModelSource ? { modelSource: resolvedModelSource } : {}),
     ...(linkedDispatch ? { linkedDispatchId: linkedDispatch.dispatchId } : {}),
     isChild: isSubworker,
     childrenCount: rawChildren.length
@@ -837,7 +932,9 @@ function parseAgentEntry(
         `${paneKey}#${childIdx}`,
         workspaceAgentHandles,
         representedDispatchIds,
-        hermesSessionModels
+        hermesSessionModels,
+        orcaSessionModels,
+        orcaTaskTitles
       )
     )
   }
@@ -1134,6 +1231,10 @@ export interface CollectLiveSnapshotOptions {
   hermesHomeDir?: string | null
   /** Explicit stage-dispatch runs dir (test isolation). */
   stageRunsDir?: string | null
+  /** Explicit path to Orca agent-session-domain.db (test isolation). Omit for default; isolated test hosts skip it. */
+  orcaSessionDbPath?: string | null
+  /** Explicit path to Orca orchestration.db (test isolation). Omit for default; isolated test hosts skip it. */
+  orcaOrchestrationDbPath?: string | null
 }
 
 async function resolveHermesSessionModelsForCollection(
@@ -1146,6 +1247,40 @@ async function resolveHermesSessionModelsForCollection(
     return null
   }
   return loadHermesSessionModels()
+}
+
+async function resolveOrcaSessionModelsForCollection(
+  options: CollectLiveSnapshotOptions,
+  orcaSessionIds: readonly string[]
+): Promise<OrcaSessionModelMap | null> {
+  if (orcaSessionIds.length === 0) {
+    return null
+  }
+  if (options.orcaSessionDbPath !== undefined) {
+    if (options.orcaSessionDbPath === null) return null
+    return loadOrcaSessionModels(options.orcaSessionDbPath, orcaSessionIds)
+  }
+  if (isIsolatedCheckOrTestHost()) {
+    return null
+  }
+  return loadOrcaSessionModels(defaultOrcaSessionDbPath(), orcaSessionIds)
+}
+
+async function resolveOrcaTaskTitlesForCollection(
+  options: CollectLiveSnapshotOptions,
+  taskIds: readonly string[]
+): Promise<OrcaTaskTitleMap | null> {
+  if (taskIds.length === 0) {
+    return null
+  }
+  if (options.orcaOrchestrationDbPath !== undefined) {
+    if (options.orcaOrchestrationDbPath === null) return null
+    return loadOrcaTaskTitles(options.orcaOrchestrationDbPath, taskIds)
+  }
+  if (isIsolatedCheckOrTestHost()) {
+    return null
+  }
+  return loadOrcaTaskTitles(defaultOrcaOrchestrationDbPath(), taskIds)
 }
 
 export async function collectLiveMonitorSnapshot(
@@ -1288,6 +1423,34 @@ export async function collectLiveMonitorSnapshot(
     }
   }
 
+  // Collect session & task IDs across worktrees and workers for batched read-only Orca DB lookups
+  const lookupSessionIds = new Set<string>()
+  const lookupTaskIds = new Set<string>()
+  for (const wt of worktrees ?? []) {
+    collectRawAgentLookupIds(wt.rawAgents, lookupSessionIds, lookupTaskIds)
+  }
+  for (const w of eligibleWorkers) {
+    const show = showMap.get(w.dispatchId) ?? settledWorkerShowCache.get(w.dispatchId) ?? null
+    const inbox =
+      inboxByDispatchId.get(w.dispatchId) ??
+      (w.taskId ? inboxByTaskId.get(w.taskId) : undefined) ??
+      null
+    const candidateTaskId = show?.taskId ?? w.taskId ?? inbox?.taskId ?? null
+    if (candidateTaskId) {
+      lookupTaskIds.add(candidateTaskId)
+    }
+    const candidateSessionId = show?.sessionId ?? w.sessionId ?? null
+    if (candidateSessionId) {
+      lookupSessionIds.add(candidateSessionId)
+    }
+  }
+
+  const [hermesSessionModels, orcaSessionModels, orcaTaskTitles] = await Promise.all([
+    resolveHermesSessionModelsForCollection(options),
+    resolveOrcaSessionModelsForCollection(options, [...lookupSessionIds]),
+    resolveOrcaTaskTitlesForCollection(options, [...lookupTaskIds])
+  ])
+
   const worktreeRepoById = new Map<string, string>()
   for (const wt of worktrees ?? []) {
     worktreeRepoById.set(wt.worktreeId, wt.repo)
@@ -1305,18 +1468,43 @@ export async function collectLiveMonitorSnapshot(
       null
 
     const workspace = show?.workspace ?? w.workspace
-    const { agentType, fullModel } = combineAgentAndModel(w.agent, show?.model ?? null)
-    const modelSource = show?.modelSource ?? (w.agent?.includes('/') ? 'worker-list' : null)
+    const resolvedTaskId = show?.taskId ?? w.taskId ?? inbox?.taskId ?? null
+    const combined = combineAgentAndModel(w.agent, show?.model ?? null)
+    const agentType = combined.agentType
+    let fullModel = combined.fullModel
+    let effort = show?.effort ?? null
+    let modelSource = show?.modelSource ?? (w.agent?.includes('/') ? 'worker-list' : null)
+
+    if (!fullModel && orcaSessionModels) {
+      const dispatchSessionId = show?.sessionId ?? w.sessionId ?? null
+      const orcaRec = dispatchSessionId ? orcaSessionModels.get(dispatchSessionId) : undefined
+      if (orcaRec?.model) {
+        const formatted = formatOrcaSessionModel(orcaRec, agentType, stages)
+        if (formatted) {
+          fullModel = formatted
+          effort = effort ?? orcaRec.effort
+          modelSource = ORCA_SESSION_DB_MODEL_SOURCE
+        }
+      }
+    }
+
     const state = show?.state ?? w.state
     const liveness = show?.liveness ?? w.liveness
     const rawVerdict = inbox?.verdict ?? null
-    const subjectSnippet = inbox?.subjectSnippet ?? null
+    const dbTaskTitle = resolvedTaskId
+      ? cleanRedactedSnippet(orcaTaskTitles?.get(resolvedTaskId) ?? null, 120)
+      : null
+    const subjectSnippet = inbox?.subjectSnippet ?? dbTaskTitle
     const progressSnippet = show?.progressSnippet ?? null
 
-    const combinedText = [subjectSnippet, progressSnippet]
+    const combinedText = [
+      subjectSnippet,
+      dbTaskTitle && dbTaskTitle !== subjectSnippet ? dbTaskTitle : null,
+      progressSnippet
+    ]
       .filter((part): part is string => typeof part === 'string' && part.length > 0)
       .join(' ')
-    const verdictCheckText = [inbox?.subject, progressSnippet]
+    const verdictCheckText = [inbox?.subject, progressSnippet, dbTaskTitle]
       .filter((part): part is string => typeof part === 'string' && part.length > 0)
       .join(' ')
     const verdict: LiveReviewVerdict | null =
@@ -1334,7 +1522,7 @@ export async function collectLiveMonitorSnapshot(
     const stageAssessment = classifyStageFromModelAndText({
       agentType,
       model: fullModel,
-      effort: show?.effort ?? null,
+      effort,
       text: combinedText,
       verdict,
       stages,
@@ -1343,7 +1531,7 @@ export async function collectLiveMonitorSnapshot(
 
     const record: LiveDispatchRecord = {
       dispatchId: w.dispatchId,
-      taskId: show?.taskId ?? w.taskId ?? inbox?.taskId ?? null,
+      taskId: resolvedTaskId,
       runId: show?.runId ?? null,
       workspace,
       workspaceRepo:
@@ -1354,7 +1542,7 @@ export async function collectLiveMonitorSnapshot(
       liveness,
       waitingOnHuman: show?.waitingOnHuman ?? null,
       model: fullModel,
-      effort: show?.effort ?? null,
+      effort,
       modelSource,
       verdict,
       subjectSnippet,
@@ -1397,7 +1585,6 @@ export async function collectLiveMonitorSnapshot(
       : isIsolatedCheckOrTestHost()
         ? []
         : loadStageDispatchRuns(nowMs)
-  const hermesSessionModels = await resolveHermesSessionModelsForCollection(options)
 
   const workspaceViews: LiveWorkspaceView[] = rawWorktrees.map((wt, index) => {
     const isFocused = index === focusedIndex
@@ -1459,7 +1646,9 @@ export async function collectLiveMonitorSnapshot(
           `${wt.worktreeId}#${agentIdx}`,
           workspaceAgentHandles,
           representedDispatchIds,
-          hermesSessionModels
+          hermesSessionModels,
+          orcaSessionModels,
+          orcaTaskTitles
         )
       )
     }

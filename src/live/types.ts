@@ -35,8 +35,9 @@ export interface LiveAgentSession {
   idleMs: number | null
   stallLevel: LiveStallLevel
   stageAssessment: LiveStageAssessment
-  /** Real model when known: linked dispatch model, or Hermes main-chat session model (hermes-session). */
+  /** Real model when known: linked dispatch model, Hermes session DB, or Orca session DB (orca-session-db). */
   model?: string | null
+  effort?: string | null
   modelSource?: string | null
   linkedDispatchId?: string | null
   isChild: boolean

@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
 import {
   buildSafePromptSummary,
@@ -31,6 +32,12 @@ import {
   type StageDispatchRunRecord
 } from './live/collector'
 import { formatLiveStatusBar } from './live/status-bar'
+import {
+  ORCA_SESSION_DB_MODEL_SOURCE,
+  loadOrcaSessionModels,
+  loadOrcaTaskTitles,
+  sanitizeSafeOrcaId
+} from './live/orca-db'
 import type { LiveMonitorSnapshot } from './live/types'
 import * as panel from './panel'
 import {
@@ -1161,6 +1168,531 @@ test('v2.4.0 live OpenCode support: recognizes opencode/opencode2 agents, strips
     assert.ok(fallbackBar.text.includes('OpenCode'))
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('v2.4.1 orca-db: extracts zero-PII model/effort and task titles, rejects SQL injection, and degrades silently on missing/corrupt/schema-changed DBs', async () => {
+  // 1) Strict ID allowlist validation rejects SQL injection and malformed strings
+  assert.equal(sanitizeSafeOrcaId('11111111-2222-4333-8444-555555555555'), '11111111-2222-4333-8444-555555555555')
+  assert.equal(sanitizeSafeOrcaId('task_a8549332f405'), 'task_a8549332f405')
+  assert.equal(
+    sanitizeSafeOrcaId('orca_session_id:11111111-2222-4333-8444-555555555555'),
+    'orca_session_id:11111111-2222-4333-8444-555555555555'
+  )
+  assert.equal(sanitizeSafeOrcaId("' OR 1=1 --"), null)
+  assert.equal(sanitizeSafeOrcaId('task_1; DROP TABLE tasks;--'), null)
+  assert.equal(sanitizeSafeOrcaId('id with space'), null)
+  assert.equal(sanitizeSafeOrcaId('line1\nline2'), null)
+  assert.equal(sanitizeSafeOrcaId('../etc/passwd'), null)
+  assert.equal(sanitizeSafeOrcaId(''), null)
+  assert.equal(sanitizeSafeOrcaId('a'.repeat(129)), null)
+
+  const fakeEmail = ['private-user', 'example.test'].join('@')
+  const fakeMcpToken = ['sk', 'mcpsecret999999999'].join('-')
+  const fakeSpecToken = ['sk', 'specsecret999999999'].join('-')
+  const fakeAccountHome = path.join(os.tmpdir(), 'synthetic-account-home')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-orca-db-'))
+  try {
+    const sessionDbPath = path.join(tmpDir, 'agent-session-domain.db')
+    const orchDbPath = path.join(tmpDir, 'orchestration.db')
+    const wrongSchemaPath = path.join(tmpDir, 'wrong-schema.db')
+
+    const sdb = new DatabaseSync(sessionDbPath)
+    sdb.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
+    const insSession = sdb.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+    insSession.run(
+      '11111111-2222-4333-8444-555555555555',
+      JSON.stringify({
+        provider: 'antigravity',
+        options: { model: 'gemini-2.5-pro', effort: 'xhigh' },
+        launchedAccount: { accountId: 'acct-secret-001', email: fakeEmail },
+        accountHome: fakeAccountHome,
+        providerHandleChain: ['secret-handle'],
+        resumeCursor: 'resume-cursor-secret-xyz',
+        mcp: { servers: [{ token: fakeMcpToken }] }
+      })
+    )
+    insSession.run(
+      'structured-agent-session-22222222-3333-4444-8555-666666666666',
+      JSON.stringify({
+        provider: 'codex',
+        options: { model: 'gpt-5', effort: 'medium' },
+        resumeCursor: 'never-read-cursor'
+      })
+    )
+    insSession.run(
+      '33333333-4444-4555-8666-777777777777',
+      JSON.stringify({
+        provider: 'opencode',
+        options: { model: 'provider-a/kimi-k3-pro', effort: 'high' }
+      })
+    )
+    insSession.run(
+      '44444444-5555-4666-8777-888888888888',
+      JSON.stringify({ provider: 'codex', options: {} })
+    )
+    insSession.run('55555555-6666-4777-8888-999999999999', '{broken-json')
+    sdb.close()
+
+    const odb = new DatabaseSync(orchDbPath)
+    odb.exec(
+      'CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, result TEXT)'
+    )
+    const insTask = odb.prepare(
+      'INSERT INTO tasks (id, task_title, display_name, spec, result) VALUES (?, ?, ?, ?, ?)'
+    )
+    insTask.run(
+      'task_real_title_1',
+      'Live Monitor: backfill real session model and task title',
+      'fallback display name',
+      `TOP_SECRET_SPEC_DO_NOT_READ ${fakeSpecToken}`,
+      'TOP_SECRET_RESULT'
+    )
+    insTask.run('task_display_fallback_2', '   ', 'Display-name fallback title', 'SPEC_2', null)
+    insTask.run('task_blank_3', '', '', 'SPEC_3', null)
+    odb.close()
+
+    const wdb = new DatabaseSync(wrongSchemaPath)
+    wdb.exec('CREATE TABLE unrelated_table (id TEXT PRIMARY KEY)')
+    wdb.close()
+
+    // 2) Session model lookup (bare UUID, structured prefix, orca_session_id prefix, SQLi mix)
+    const sessionModels = await loadOrcaSessionModels(sessionDbPath, [
+      '11111111-2222-4333-8444-555555555555',
+      '22222222-3333-4444-8555-666666666666',
+      'orca_session_id:22222222-3333-4444-8555-666666666666',
+      '33333333-4444-4555-8666-777777777777',
+      '44444444-5555-4666-8777-888888888888',
+      '55555555-6666-4777-8888-999999999999',
+      "' OR 1=1 --",
+      'bad; DROP TABLE agent_session_records;--'
+    ])
+
+    assert.deepEqual(sessionModels.get('11111111-2222-4333-8444-555555555555'), {
+      provider: 'antigravity',
+      model: 'gemini-2.5-pro',
+      effort: 'xhigh'
+    })
+    assert.deepEqual(sessionModels.get('22222222-3333-4444-8555-666666666666'), {
+      provider: 'codex',
+      model: 'gpt-5',
+      effort: 'medium'
+    })
+    assert.deepEqual(sessionModels.get('orca_session_id:22222222-3333-4444-8555-666666666666'), {
+      provider: 'codex',
+      model: 'gpt-5',
+      effort: 'medium'
+    })
+    assert.deepEqual(sessionModels.get('33333333-4444-4555-8666-777777777777'), {
+      provider: 'opencode',
+      model: 'provider-a/kimi-k3-pro',
+      effort: 'high'
+    })
+    assert.equal(sessionModels.has('44444444-5555-4666-8777-888888888888'), false)
+    assert.equal(sessionModels.has('55555555-6666-4777-8888-999999999999'), false)
+    assert.equal(sessionModels.size, 4)
+
+    // Strict zero-PII verification
+    const serializedSessions = JSON.stringify([...sessionModels.entries()])
+    for (const forbidden of [
+      'acct-secret-001',
+      fakeEmail,
+      'launchedAccount',
+      'accountHome',
+      fakeAccountHome,
+      'providerHandleChain',
+      'resumeCursor',
+      'resume-cursor-secret-xyz',
+      'never-read-cursor',
+      fakeMcpToken
+    ]) {
+      assert.equal(serializedSessions.includes(forbidden), false)
+    }
+
+    // 3) Task title lookup (task_title wins over display_name, fallback works, SQLi rejected)
+    const titles = await loadOrcaTaskTitles(orchDbPath, [
+      'task_real_title_1',
+      'task_display_fallback_2',
+      'task_blank_3',
+      "' UNION SELECT id, spec, result FROM tasks --",
+      'task_real_title_1; DROP TABLE tasks;--'
+    ])
+    assert.equal(
+      titles.get('task_real_title_1'),
+      'Live Monitor: backfill real session model and task title'
+    )
+    assert.equal(titles.get('task_display_fallback_2'), 'Display-name fallback title')
+    assert.equal(titles.has('task_blank_3'), false)
+    assert.equal(titles.size, 2)
+
+    const serializedTitles = JSON.stringify([...titles.entries()])
+    assert.equal(serializedTitles.includes('TOP_SECRET_SPEC'), false)
+    assert.equal(serializedTitles.includes('TOP_SECRET_RESULT'), false)
+    assert.equal(serializedTitles.includes(fakeSpecToken), false)
+
+    // 4) Missing DB, corrupt DB, wrong schema, directory path, and isolated test default degrade cleanly
+    assert.equal(
+      (await loadOrcaSessionModels(path.join(tmpDir, 'missing.db'), ['11111111-2222-4333-8444-555555555555'])).size,
+      0
+    )
+    assert.equal((await loadOrcaTaskTitles(path.join(tmpDir, 'missing.db'), ['task_real_title_1'])).size, 0)
+    assert.equal(
+      (await loadOrcaSessionModels(tmpDir, ['11111111-2222-4333-8444-555555555555'])).size,
+      0
+    )
+    assert.equal(
+      (await loadOrcaSessionModels(wrongSchemaPath, ['11111111-2222-4333-8444-555555555555'])).size,
+      0
+    )
+    assert.equal((await loadOrcaTaskTitles(wrongSchemaPath, ['task_real_title_1'])).size, 0)
+
+    const corruptPath = path.join(tmpDir, 'corrupt.db')
+    fs.writeFileSync(corruptPath, 'not a sqlite file at all', 'utf8')
+    assert.equal(
+      (await loadOrcaSessionModels(corruptPath, ['11111111-2222-4333-8444-555555555555'])).size,
+      0
+    )
+    assert.equal((await loadOrcaTaskTitles(corruptPath, ['task_real_title_1'])).size, 0)
+    assert.equal(
+      (await loadOrcaSessionModels(undefined, ['11111111-2222-4333-8444-555555555555'])).size,
+      0
+    )
+    assert.equal((await loadOrcaTaskTitles(undefined, ['task_real_title_1'])).size, 0)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('v2.4.1 live collector + panel: backfills main-chat model/effort and redacted task titles from Orca DBs (EN & ZH)', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_000_000_000
+  const stages = withAutoStageNotes(
+    {
+      plan: {
+        strategy: 'risk_tiered',
+        models: [{ model: 'opencode/provider-a/kimi-k3-pro', effort: 'high' }]
+      },
+      build: {
+        strategy: 'primary_fallback',
+        models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' }]
+      },
+      review: {
+        strategy: 'risk_tiered',
+        models: [{ model: 'codex/gpt-5', effort: 'medium' }]
+      },
+      ops: {
+        strategy: 'primary_fallback',
+        models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'high' }]
+      }
+    },
+    'en'
+  )
+
+  const fakeOwnerEmail = ['owner', 'secret.invalid'].join('@')
+  const fakeKey = ['sk', 'syntheticsecret987654'].join('-')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-collector-db-'))
+  try {
+    const sessionDbPath = path.join(tmpDir, 'agent-session-domain.db')
+    const orchDbPath = path.join(tmpDir, 'orchestration.db')
+    const runsDir = path.join(tmpDir, 'runs')
+    fs.mkdirSync(runsDir, { recursive: true })
+
+    const sdb = new DatabaseSync(sessionDbPath)
+    sdb.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
+    const insSession = sdb.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+    insSession.run(
+      '11111111-2222-4333-8444-555555555555',
+      JSON.stringify({
+        provider: 'antigravity',
+        options: { model: 'gemini-2.5-flash', effort: 'high' },
+        launchedAccount: { accountId: 'acct-never-leak', email: fakeOwnerEmail },
+        resumeCursor: 'cursor-never-leak'
+      })
+    )
+    insSession.run(
+      'structured-agent-session-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      JSON.stringify({
+        provider: 'codex',
+        options: { model: 'gpt-5', effort: 'medium' }
+      })
+    )
+    insSession.run(
+      'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+      JSON.stringify({
+        provider: 'opencode',
+        options: { model: 'provider-a/kimi-k3-pro', effort: 'high' }
+      })
+    )
+    sdb.close()
+
+    const odb = new DatabaseSync(orchDbPath)
+    odb.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT NOT NULL)')
+    const insTask = odb.prepare('INSERT INTO tasks (id, task_title, display_name, spec) VALUES (?, ?, ?, ?)')
+    insTask.run(
+      'task_live_no_inbox_1',
+      `Live DB enrichment (token=${fakeKey} must redact)`,
+      'fallback-1',
+      'SENSITIVE_SPEC_BODY'
+    )
+    insTask.run('task_with_inbox_2', 'DB table title', 'fallback-2', 'SENSITIVE_SPEC_BODY_2')
+    odb.close()
+
+    const mockRunner: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    worktreeId: 'folder:demo-bot',
+                    repoId: 'folder:demo-bot',
+                    repo: 'demo-bot',
+                    displayName: 'demo-bot',
+                    path: '/tmp/demo-bot',
+                    branch: '',
+                    status: 'working',
+                    isActive: true,
+                    isMainWorktree: true,
+                    workspaceKind: 'folder',
+                    childWorktreeIds: [],
+                    agents: [
+                      {
+                        paneKey: 'pane-main-agy',
+                        orcaSessionId: '11111111-2222-4333-8444-555555555555',
+                        agentType: 'antigravity',
+                        state: 'working',
+                        conversationName: 'demo-bot',
+                        prompt: 'Check live monitor status',
+                        stateStartedAt: now - 15_000,
+                        updatedAt: now - 3_000,
+                        children: []
+                      },
+                      {
+                        paneKey: 'pane-main-codex',
+                        orcaSessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+                        agentType: 'codex',
+                        state: 'done',
+                        conversationName: 'Codex chat',
+                        updatedAt: now - 30_000,
+                        children: []
+                      },
+                      {
+                        paneKey: 'pane-main-oc',
+                        orcaSessionId: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+                        agentType: 'opencode',
+                        state: 'done',
+                        conversationName: 'OpenCode chat',
+                        updatedAt: now - 40_000,
+                        children: []
+                      },
+                      {
+                        paneKey: 'pane-child-worker',
+                        orcaSessionId: 'cccccccc-dddd-4eee-8fff-000000000000',
+                        agentType: 'antigravity',
+                        state: 'working',
+                        conversationName: 'demo-bot',
+                        prompt: 'Your task ID is: task_live_no_inbox_1\n=== TASK ===\nExecute task',
+                        stateStartedAt: now - 10_000,
+                        updatedAt: now - 2_000,
+                        children: []
+                      }
+                    ]
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                workers: [
+                  {
+                    dispatchId: 'ctx_live_no_inbox_1',
+                    taskId: 'task_live_no_inbox_1',
+                    state: 'ready',
+                    liveness: 'live',
+                    agent: 'antigravity/gemini-2.5-pro',
+                    terminal: 'pane-child-worker',
+                    workspace: 'folder:demo-bot'
+                  },
+                  {
+                    dispatchId: 'ctx_with_inbox_2',
+                    taskId: 'task_with_inbox_2',
+                    state: 'succeeded',
+                    liveness: 'exited',
+                    agent: 'codex/gpt-5',
+                    workspace: 'folder:demo-bot'
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const dispatchId = args[3]!
+          if (dispatchId === 'ctx_live_no_inbox_1') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  dispatchId,
+                  taskId: 'task_live_no_inbox_1',
+                  state: 'ready',
+                  liveness: 'live',
+                  terminal: 'pane-child-worker',
+                  workspace: 'folder:demo-bot',
+                  settings: { configured: { model: 'gemini-2.5-pro', effort: 'xhigh' } }
+                }
+              })
+            }
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                dispatchId,
+                taskId: 'task_with_inbox_2',
+                state: 'succeeded',
+                stage: 'settled',
+                liveness: 'exited',
+                workspace: 'folder:demo-bot',
+                settings: { runtime: { source: 'admitted', model: 'gpt-5', effort: 'medium' } }
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                messages: [
+                  {
+                    id: 'm2',
+                    type: 'worker_done',
+                    from: 'w2',
+                    subject: 'APPROVED | review passed',
+                    body: 'Zero P0/P1',
+                    payload: { dispatchId: 'ctx_with_inbox_2', taskId: 'task_with_inbox_2' }
+                  }
+                ]
+              }
+            })
+          }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'folder:demo-bot',
+      stages,
+      locale: 'en',
+      runner: mockRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      hermesHomeDir: path.join(tmpDir, 'no-hermes'),
+      stageRunsDir: runsDir,
+      orcaSessionDbPath: sessionDbPath,
+      orcaOrchestrationDbPath: orchDbPath
+    })
+
+    const ws = snap.workspaces[0]
+    assert.ok(ws)
+
+    const mainAgy = ws.agents.find((a) => a.paneKey === 'pane-main-agy')
+    assert.ok(mainAgy)
+    assert.equal(mainAgy.model, 'antigravity/gemini-2.5-flash')
+    assert.equal(mainAgy.effort, 'high')
+    assert.equal(mainAgy.modelSource, ORCA_SESSION_DB_MODEL_SOURCE)
+    assert.equal(mainAgy.stageAssessment.matchedModel, 'antigravity/gemini-2.5-flash')
+    assert.equal(mainAgy.stageAssessment.matchedEffort, 'high')
+    assert.equal(mainAgy.stageAssessment.stage, 'ops')
+    assert.equal(mainAgy.stageAssessment.confidence, 'exact')
+
+    const mainCodex = ws.agents.find((a) => a.paneKey === 'pane-main-codex')
+    assert.equal(mainCodex?.model, 'codex/gpt-5')
+    assert.equal(mainCodex?.modelSource, ORCA_SESSION_DB_MODEL_SOURCE)
+    assert.equal(mainCodex?.stageAssessment.matchedEffort, 'medium')
+    assert.equal(mainCodex?.stageAssessment.stage, 'review')
+
+    const mainOc = ws.agents.find((a) => a.paneKey === 'pane-main-oc')
+    assert.equal(mainOc?.model, 'opencode/provider-a/kimi-k3-pro')
+    assert.equal(mainOc?.modelSource, ORCA_SESSION_DB_MODEL_SOURCE)
+    assert.equal(mainOc?.stageAssessment.matchedEffort, 'high')
+    assert.equal(mainOc?.stageAssessment.stage, 'plan')
+
+    const liveDispatch = ws.dispatches.find((d) => d.dispatchId === 'ctx_live_no_inbox_1')
+    assert.ok(liveDispatch?.subjectSnippet)
+    assert.match(liveDispatch.subjectSnippet, /Live DB enrichment/)
+    assert.equal(liveDispatch.subjectSnippet.includes(fakeKey), false)
+    assert.match(liveDispatch.subjectSnippet, /\[REDACTED\]/)
+
+    const inboxDispatch = ws.dispatches.find((d) => d.dispatchId === 'ctx_with_inbox_2')
+    assert.equal(inboxDispatch?.subjectSnippet, 'APPROVED | review passed')
+
+    const childWorker = ws.agents.find((a) => a.paneKey === 'pane-child-worker')
+    assert.ok(childWorker?.conversationName)
+    assert.match(childWorker.conversationName, /Live DB enrichment/)
+    assert.equal(childWorker.conversationName.includes(fakeKey), false)
+
+    // Zero PII in full snapshot
+    const serialized = JSON.stringify(snap)
+    for (const leak of ['acct-never-leak', fakeOwnerEmail, 'cursor-never-leak', 'SENSITIVE_SPEC_BODY', fakeKey]) {
+      assert.equal(serialized.includes(leak), false)
+    }
+
+    // Panel renders enriched main-chat model/effort/source and real dispatch title in EN & ZH
+    const ui = await mount(panel, {
+      host: mockHost({
+        requests: {
+          'routing.get': () => makeRoutingSnapshot('en'),
+          'live.get': () => ({ ...snap, pendingOpenLiveTab: true }),
+          'live.consumeOpenIntent': () => ({ openLive: false })
+        }
+      })
+    })
+    try {
+      await ui.settled()
+      assert.ok(ui.find({ text: /antigravity\/gemini-2\.5-flash/ }))
+      assert.ok(ui.find({ text: '· high' }))
+      assert.ok(ui.find({ text: /Source: Orca session/ }))
+      assert.ok(ui.find({ text: /Live DB enrichment/ }))
+      assert.equal(ui.findAll({ text: 'Unnamed Task' }).length, 0)
+
+      await ui.press({ type: 'Button', text: '中文' })
+      assert.ok(ui.find({ text: /来源：Orca 会话/ }))
+      assert.equal(ui.findAll({ text: '未命名任务' }).length, 0)
+      assert.deepEqual(ui.errors, [])
+      assert.deepEqual(ui.refusals, [])
+    } finally {
+      await ui.unmount()
+    }
+
+    // Isolated test run without explicit DB paths does not read host real DBs
+    const isolatedSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'folder:demo-bot',
+      stages,
+      locale: 'en',
+      runner: mockRunner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    const isolatedAgy = isolatedSnap.workspaces[0]?.agents.find((a) => a.paneKey === 'pane-main-agy')
+    assert.equal(isolatedAgy?.model, undefined)
+    assert.equal(isolatedAgy?.modelSource, undefined)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
     clearLiveCollectorCache()
   }
 })

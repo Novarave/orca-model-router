@@ -1,4 +1,4 @@
-// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v2.4.0).
+// Bilingual EN/ZH Multi-Model Dynamic Router sidebar panel entrypoint (v2.4.1).
 // Pure Orca declarative components only — zero custom JSX tags, zero node:* or storage imports.
 import { plugin, Stack, Tab, Tabs, type PanelContext } from 'orca'
 import {

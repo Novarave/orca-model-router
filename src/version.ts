@@ -1,2 +1,4 @@
-// Single source of truth for plugin version (must match orca-plugin.json "version").
-export const PLUGIN_VERSION = '2.4.0'
+// Single source of truth for plugin version, read dynamically from orca-plugin.json.
+import manifest from '../orca-plugin.json' with { type: 'json' }
+
+export const PLUGIN_VERSION: string = manifest.version

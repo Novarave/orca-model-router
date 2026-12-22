@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md)
 
-面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.0**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、严格列对齐 4 页统一 UI、自动跟随当前项目与子任务模型的 **实时监控看板**、**OpenCode** 通道支持、**阶段自动兜底派发器（`bin/stage-dispatch.py`）**、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
+面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.1**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、支持只读 Orca 本地会话/任务库增强的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
 
 ---
 
@@ -14,7 +14,7 @@
 
 - **4 阶段多模型池（每阶段支持 0–4 个模型，按需自由配置）**：
   1. **① 需求与架构（Plan）**：澄清需求边界、划分 L0–L3 风险等级、冻结契约、单次识图转文字清单。
-  2. **② 开发与修复（Build）**：凡可无冲突拆分任务最低并发 **≥2 路**子 Agent 隔离开发（独立 worktree、互不重叠文件边界，限流顺延兜底同样遵循 ≥2 路）；单任务走**主用 + 按序兜底**。
+  2. **② 开发与修复（Build）**：规则 1 按 `primary_fallback`（`#1 → #2 → #3`）择优；规则 2 凡可无冲突拆分任务，无论主用或兜底均使用**同一当前命中模型**按**最低并发 ≥2 路**子 Agent 隔离开发（默认不传 `--slot`、传独立 `--name` 与互不重叠文件边界；仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2`）。
   3. **③ 审核与终审（Review）**：强制**跨家族只读盲审**（绝不让同家族模型自审），支持**按风险分级**（L1/L2 单审、L3 并行双审）、**全员双审**与**主用+兜底**；仅因真实使用可触发的 P0/P1 打回（对抗性 fuzz 降级为 P2 / 已知限制不阻断），连续 2 轮无收敛立即刹车，按需最多 10 轮硬上限（放行即停）。
   4. **④ 杂活与部署（Ops）**：承接部署验证、长日志压缩与 0-Token 确定性巡检脚本，不越权修改核心业务代码。
 - **快速切换熔断规范**：遇明确限流/余额不足/认证错误 **0 秒等待**立即顺延切换；连续 **90–120 秒**无进展判定假死，先核查工作区无半成品冲突并确认旧任务已终止后再切换下一顺位模型。
@@ -27,13 +27,13 @@
 - **实时监控看板与独立双状态栏（「实时」标签页）**：
   - 自动监听 Orca 的 `workspace.changed`、`agent.status.changed`、`workspace.created` 与 `workspace.removed` 事件，切换项目时自动跟随。
   - 展示当前项目聊天状态（支持多聊天固定与自动跟随、26 字完整标题与脱敏悬浮提示、去除重复状态文字）、阶段归类（`精确` / `推断` / `未知`）、≥90s 警告 / ≥120s 告警停滞检测、**在「正在用哪个模型」下方直显活跃子任务调用模型与档位**、审核结论（`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`）、外部 `hermes chat` 命令行任务（含 `--provider custom` 叶子匹配），并支持切换「当前项目 / 全部活跃」。
-  - **Hermes 主会话真实模型只读查询**：对 Orca 未暴露模型名的 Hermes 主会话，动态基于当前用户主目录只读解析 `~/.hermes/orca-sessions/*.json` 与 `~/.hermes/state.db`（优先取 `prompt_cache_clock.route` 末项，空时回落 `sessions.model`），将唯一命中的 Hermes 叶子模型映射回路由池条目。
+  - **Orca 与 Hermes 只读会话库模型/标题增强**：严格只读查询本地 `agent-session-domain.db`（仅 `json_extract` 抽取 `provider` / `model` / `effort`，零 PII）补全主聊天真实模型与推理档位，并从 `orchestration.db`（仅 `task_title` / `display_name`，绝不读取 `spec` / `result`）补全真实任务标题；同时保留 `~/.hermes/orca-sessions/*.json` 与 `~/.hermes/state.db` 只读查询，数据库缺失或加锁时优雅降级。
   - **独立双底部状态栏**：`active-route` 展示全局路由与同步健康，`live-route` 实时展示当前焦点项目阶段、待确认或停滞秒数（点击直达「实时」标签页）。
-- **阶段自动兜底派发器（`bin/stage-dispatch.py`）与 OpenCode 通道支持**：
+- **加固版阶段自动兜底派发器（`bin/stage-dispatch.py`）与 OpenCode 通道支持**：
   - 实时读取 `~/.orca/model-routing.json`，严格按阶段池 `#1 → #2 → #3 …` 顺序执行，遇额度/限流/认证/Worker 失败自动顺延池内下一模型（跨 Antigravity / Codex / Claude / OpenCode / Hermes），**绝不使用池外模型**。
-  - 支持 `--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`；自动隔离 Hermes 全局 `fallback_providers`，内置实时额度错误熔断与 Antigravity 托管账号额度桶预检跳过，对已回复且空闲 ≥90s 的 Worker 自动收口，并原子写入 `~/.orca/stage-dispatch-runs/*.json` 向实时监控提供精确阶段强信号。
+  - 支持 `--mode {readonly,write,deploy}`（`deploy` 启动或回执异常一律禁止自动顺延重试并记录 `deploy_no_auto_retry`；`write` + `current` 提示 `dirty_workspace_possible`）、`--privacy {public,internal,secret}`（`secret` 拦截非官方中转并在无可用官方渠道时 fail-closed）、`--task-id <slug>` + `--accept-risk`（同级 `fcntl.flock` `0o600` / `O_NOFOLLOW` 原子预占与回填，严守 10 轮硬上限）、`--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`，同时保留相对 `--spec-file` 解析、Hermes 隔离、额度预检、空闲自动收口与实时运行记录写入。
 - **Antigravity 官方推理档位映射与额度熔断提示**：当推理强度超出 Orca 静态预校验集合 `{low, medium, high}`（如 `xhigh` / `none` / `minimal` / `max`）时，在 `dispatch` JSON、Markdown 手册、派发模拟器与 `bin/stage-dispatch.py` 中统一映射为官方复合模型 ID（如 `--model <model>-xhigh` 并省略 `--effort`）；当渠道触发限流或额度桶归零时，状态页内联展示熔断保护提示。
-- **全渠道脱敏额度总览与顶栏快捷胶囊**：只读解析本地 `orca account list --json` 自动发现所有活跃订阅渠道（含 Antigravity 托管账号池与已发现 OpenCode 通道）的剩余百分比与重置倒计时（零邮箱、零密钥、零令牌），顶栏展示紧凑额度胶囊一键直达「状态」标签页；「全局同步文件状态」在全部正常时默认折叠，存在异常时自动展开。
+- **全渠道脱敏额度总览、超 30 分钟过期提醒与顶栏版本徽章**：只读解析本地 `orca account list --json` 自动发现所有活跃订阅渠道（含 Antigravity 托管账号池与已发现 OpenCode 通道）的剩余百分比与重置倒计时（零邮箱、零密钥、零令牌），对超过 30 分钟未刷新的额度快照展示标黄 **「可能已过期」** 徽章与刷新指引；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.1`）与额度胶囊。
 - **阶段备注全自动生成**：各阶段 `note` 由模型池（主用 / 兜底 + 推理强度）实时确定性推导，面板中只读展示并随模型/档位/顺序/语言切换即时更新，彻底消除过时手写备注。
 - **自动发现本机模型 + 完整中英双语实时切换（`EN` ↔ `中文`）**：自动探测本机 Orca CLI 模型及可选 `~/.hermes/config.yaml` 文本模型，支持一键「按本机已装模型自动填充参考」，顶栏一键实时切换全部 UI、实时监控文案、Markdown 手册与受管规则区块语言。
 - **交互式派发模拟器与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
@@ -70,7 +70,7 @@ orca plugin install .
 orca plugin dev load .
 ```
 
-> **从 v1.0.0 / v2.3.x 升级提示**：v2.4.0 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
+> **从 v1.0.0 / v2.3.x / v2.4.0 升级提示**：v2.4.1 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。每次功能或修复更新均严格递增补丁版本号，并直接从 `orca-plugin.json` 动态渲染在面板顶栏右上角。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
 
 ---
 
@@ -96,9 +96,18 @@ orca plugin dev load .
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --spec-file '/path/to/spec.md' --repo '<repo>'
 
-   # 并行多路子工作区开发（各路传 --slot 1 / 2 / … 及独立 --name）
+   # 同模型多路并发开发（默认不传 --slot，各路传独立 --name 同走当前顺位模型）
    python3 <plugin-dir>/bin/stage-dispatch.py \
-     --stage build --slot 1 --name feat-api --spec-file '/path/to/api-spec.md' --repo '<repo>'
+     --stage build --name feat-api --spec-file '/path/to/api-spec.md' --repo '<repo>'
+
+   # 仅主动横向分摊不同模型（parallel_split）时传 --slot 1 / 2 / …
+   python3 <plugin-dir>/bin/stage-dispatch.py \
+     --stage build --slot 2 --name feat-ui --spec-file '/path/to/ui-spec.md' --repo '<repo>'
+
+   # 部署防重试 / secret 隐私拦截 / 10 轮账本上限护栏
+   python3 <plugin-dir>/bin/stage-dispatch.py \
+     --stage ops --mode deploy --privacy secret --task-id release-v241 \
+     --spec-file '/path/to/deploy-spec.md' --repo '<repo>'
    ```
 7. **查看实时监控**：切换到「实时」标签页（或点击底部状态栏实时监控入口），实时查看当前项目聊天状态、模型归属、子任务调用模型、审核结论、外部 Hermes 任务与停滞告警。
 8. **卸载前安全清理**：在「高级设置」或「状态」标签页展开卸载清理区域，点击 **「移除全局受管区块」** 并二次确认，即可干净移除所有受管区块并自动关闭同步开关。

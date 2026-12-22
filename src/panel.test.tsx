@@ -4,8 +4,14 @@ import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from '.
 import type { RoutingSaveInput } from './protocol'
 import * as panel from './panel'
 import { getModelSortGroup } from './panel/actions-helpers'
+import {
+  QUOTA_STALE_THRESHOLD_MS,
+  formatStaleAgeText,
+  isQuotaSnapshotStale
+} from './panel/view-secondary'
 import { formatSyncGlobalRulesSwitchLabel } from './panel/view-stages'
 import {
+  PLUGIN_VERSION,
   STAGE_ORDER,
   buildDispatchMap,
   cloneStages,
@@ -1258,5 +1264,287 @@ test('v2.4.0 P2 follow-through: live plan cross-collab/parallel stage notes rend
     assert.equal(savedPayloads[0]!.stages.plan.note, expectedZhNote)
   } finally {
     await ui.unmount()
+  }
+})
+
+test('v2.4.1 panel header renders dynamic top-right version badge cleanly in EN and ZH without shrinking', async () => {
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => ({
+        generatedAt: 1766121600000,
+        focusedWorkspaceId: null,
+        focusedDisplayName: null,
+        cliAvailable: false,
+        unavailableReason: null,
+        workspaces: [],
+        hermesProcesses: [],
+        statusBarText: 'Live: Idle',
+        statusBarTone: 'neutral',
+        statusBarTooltip: 'Idle'
+      }),
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+    const expectedBadgeText = `v${PLUGIN_VERSION}`
+    const badge = ui.find({ type: 'Badge', text: expectedBadgeText })
+    assert.ok(badge, `Expected top-right version badge ${expectedBadgeText}`)
+    assert.equal(badge.props.tone, 'neutral')
+
+    const badgeBox = findParentBoxOf(
+      ui.tree(),
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === expectedBadgeText
+    )
+    assert.ok(badgeBox)
+    assert.equal(badgeBox.props?.shrink, false)
+    assert.equal(badgeBox.props?.align, 'end')
+
+    await ui.press({ type: 'Button', text: '中文' })
+    assert.ok(ui.find({ type: 'Heading', text: '多模型动态路由' }))
+    assert.ok(ui.find({ type: 'Badge', text: expectedBadgeText }))
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.1 quota snapshot >30m stale warning: pure boundary checks, bilingual EN/ZH badge & hint, and fixed column preservation', async () => {
+  const nowMs = 1766121600000
+  const MINUTE_MS = 60 * 1000
+  const HOUR_MS = 60 * MINUTE_MS
+
+  // 1) Pure boundary checks
+  assert.equal(QUOTA_STALE_THRESHOLD_MS, 30 * MINUTE_MS)
+  assert.equal(isQuotaSnapshotStale(nowMs - 5 * MINUTE_MS, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(nowMs - 30 * MINUTE_MS, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(nowMs - (30 * MINUTE_MS + 1), nowMs, 'ok'), true)
+  assert.equal(isQuotaSnapshotStale(nowMs - 45 * MINUTE_MS, nowMs, 'ok'), true)
+  assert.equal(isQuotaSnapshotStale(nowMs - 6 * HOUR_MS, nowMs, 'ok'), true)
+  assert.equal(isQuotaSnapshotStale(nowMs - 6 * HOUR_MS, nowMs, 'unavailable'), false)
+  assert.equal(isQuotaSnapshotStale(nowMs - 6 * HOUR_MS, nowMs, 'unconfigured'), false)
+  assert.equal(isQuotaSnapshotStale(null, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(undefined, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(0, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(-1000, nowMs, 'ok'), false)
+  assert.equal(isQuotaSnapshotStale(nowMs + 5 * MINUTE_MS, nowMs, 'ok'), false)
+
+  assert.equal(formatStaleAgeText(nowMs - 45 * MINUTE_MS, nowMs, 'en'), '45m ago')
+  assert.equal(formatStaleAgeText(nowMs - 6 * HOUR_MS, nowMs, 'en'), '6h ago')
+  assert.equal(formatStaleAgeText(nowMs - 25 * HOUR_MS, nowMs, 'en'), '1d ago')
+  assert.equal(formatStaleAgeText(nowMs - 45 * MINUTE_MS, nowMs, 'zh'), '45 分钟前')
+  assert.equal(formatStaleAgeText(nowMs - 6 * HOUR_MS, nowMs, 'zh'), '6 小时前')
+  assert.equal(formatStaleAgeText(nowMs - 25 * HOUR_MS, nowMs, 'zh'), '1 天前')
+
+  const makeProvider = (overrides: {
+    providerKey: string
+    displayName: string
+    status?: 'ok' | 'rate_limited' | 'error' | 'unavailable' | 'unconfigured'
+    statusLabel?: string
+    planType?: string | null
+    updatedAt: number | null
+  }) => ({
+    providerKey: overrides.providerKey,
+    displayName: overrides.displayName,
+    status: overrides.status ?? ('ok' as const),
+    statusLabel: overrides.statusLabel ?? 'OK',
+    planType: overrides.planType ?? null,
+    session: {
+      usedPercent: 10,
+      remainingPercent: 90,
+      windowMinutes: 300,
+      resetsAt: nowMs + 2 * HOUR_MS,
+      resetDescription: null
+    },
+    weekly: null,
+    monthly: null,
+    prepaidBalance: null,
+    resetCreditsAvailable: null,
+    resetCreditsNextExpiresAt: null,
+    buckets: [],
+    updatedAt: overrides.updatedAt
+  })
+
+  // Case A: 5m fresh -> no stale badge
+  const freshUi = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({
+            accountQuotas: {
+              fetchState: 'ok',
+              checkedAt: nowMs,
+              hiddenUnconfiguredCount: 0,
+              providers: [
+                makeProvider({
+                  providerKey: 'antigravity',
+                  displayName: 'Antigravity',
+                  updatedAt: nowMs - 5 * MINUTE_MS
+                })
+              ]
+            }
+          })
+      }
+    })
+  })
+  try {
+    await freshUi.select({ label: 'Navigation' }, 'status')
+    assert.ok(freshUi.find({ text: 'Antigravity' }))
+    assert.equal(freshUi.find({ type: 'Badge', text: 'May Be Stale' }), null)
+    assert.deepEqual(freshUi.errors, [])
+    assert.deepEqual(freshUi.refusals, [])
+  } finally {
+    await freshUi.unmount()
+  }
+
+  // Case B: 45m stale -> bilingual warning badge & hint, preserving right-side fixed columns in EN & ZH
+  const stale45Ui = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({
+            accountQuotas: {
+              fetchState: 'ok',
+              checkedAt: nowMs,
+              hiddenUnconfiguredCount: 0,
+              providers: [
+                makeProvider({
+                  providerKey: 'codex',
+                  displayName: 'Codex',
+                  planType: 'Plus',
+                  updatedAt: nowMs - 45 * MINUTE_MS
+                })
+              ]
+            }
+          })
+      }
+    })
+  })
+  try {
+    await stale45Ui.select({ label: 'Navigation' }, 'status')
+    const staleBadgeEn = stale45Ui.find({ type: 'Badge', text: 'May Be Stale' })
+    assert.ok(staleBadgeEn)
+    assert.equal(staleBadgeEn.props.tone, 'warning')
+    assert.ok(
+      stale45Ui.find({
+        text: 'Updated 45m ago; refresh in Orca account settings or restart Orca'
+      })
+    )
+
+    const statusTreeEn = findTabSubtree(stale45Ui.tree(), 'status')
+    assert.equal(
+      findParentBoxOf(statusTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Plus')
+        ?.props?.width,
+      60
+    )
+    assert.equal(
+      findParentBoxOf(statusTreeEn, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'OK')
+        ?.props?.width,
+      92
+    )
+    assert.equal(
+      findParentBoxOf(
+        statusTreeEn,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '90% left · 10% used'
+      )?.props?.width,
+      156
+    )
+
+    // Switch live to ZH and confirm localized badge, hint, and ZH fixed column widths
+    await stale45Ui.press({ type: 'Button', text: '中文' })
+    const staleBadgeZh = stale45Ui.find({ type: 'Badge', text: '可能已过期' })
+    assert.ok(staleBadgeZh)
+    assert.equal(staleBadgeZh.props.tone, 'warning')
+    assert.ok(
+      stale45Ui.find({
+        text: '更新于 45 分钟前，可在 Orca 账号设置刷新或重启 Orca'
+      })
+    )
+    const statusTreeZh = findTabSubtree(stale45Ui.tree(), 'status')
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Plus')
+        ?.props?.width,
+      56
+    )
+    assert.equal(
+      findParentBoxOf(statusTreeZh, (el) => el.type === 'Badge' && textOfTreeNode(el) === '正常')
+        ?.props?.width,
+      76
+    )
+    assert.equal(
+      findParentBoxOf(
+        statusTreeZh,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '余 90% · 已用 10%'
+      )?.props?.width,
+      140
+    )
+
+    assert.deepEqual(stale45Ui.errors, [])
+    assert.deepEqual(stale45Ui.warnings, [])
+    assert.deepEqual(stale45Ui.refusals, [])
+  } finally {
+    await stale45Ui.unmount()
+  }
+
+  // Case C: unavailable / unconfigured / null / 0 / exact 30m -> zero false positives
+  const nonStaleUi = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({
+            accountQuotas: {
+              fetchState: 'ok',
+              checkedAt: nowMs,
+              hiddenUnconfiguredCount: 0,
+              providers: [
+                makeProvider({
+                  providerKey: 'prov-unavail',
+                  displayName: 'Unavailable Provider',
+                  status: 'unavailable',
+                  statusLabel: 'Unavailable',
+                  updatedAt: nowMs - 6 * HOUR_MS
+                }),
+                makeProvider({
+                  providerKey: 'prov-unconf',
+                  displayName: 'Unconfigured Provider',
+                  status: 'unconfigured',
+                  statusLabel: 'Not Configured',
+                  updatedAt: nowMs - 6 * HOUR_MS
+                }),
+                makeProvider({
+                  providerKey: 'prov-null',
+                  displayName: 'Null UpdatedAt Provider',
+                  updatedAt: null
+                }),
+                makeProvider({
+                  providerKey: 'prov-zero',
+                  displayName: 'Zero UpdatedAt Provider',
+                  updatedAt: 0
+                }),
+                makeProvider({
+                  providerKey: 'prov-exact30',
+                  displayName: 'Exact 30m Provider',
+                  updatedAt: nowMs - 30 * MINUTE_MS
+                })
+              ]
+            }
+          })
+      }
+    })
+  })
+  try {
+    await nonStaleUi.select({ label: 'Navigation' }, 'status')
+    assert.ok(nonStaleUi.find({ text: 'Unavailable Provider' }))
+    assert.ok(nonStaleUi.find({ text: 'Exact 30m Provider' }))
+    assert.equal(nonStaleUi.find({ type: 'Badge', text: 'May Be Stale' }), null)
+    assert.deepEqual(nonStaleUi.errors, [])
+    assert.deepEqual(nonStaleUi.refusals, [])
+  } finally {
+    await nonStaleUi.unmount()
   }
 })

@@ -4,6 +4,34 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.1] - 2026-12-22
+
+### Panel Header Version Badge & Patch-Versioning Policy / 面板顶栏版本徽章与版本递增规范
+- **Dynamic Top-Right Version Badge (`orca-plugin.json`, `src/version.ts`, `src/panel/view-stages.tsx`)**:
+  - `src/version.ts` now imports `version` directly from `orca-plugin.json` (single source of truth, zero duplicate hardcoded version literals).
+  - Renders a crisp, non-wrapping `v2.4.1` badge in the top-right corner of the panel header row aligned cleanly at `420px`, adopting a patch-version bump on every update (`2.4.0` → `2.4.1`).
+  - `src/version.ts` 改为直接从 `orca-plugin.json` 动态读取版本号作为唯一真源，在面板顶栏右上角紧凑展示不折行的 `v2.4.1` 徽章，后续每次更新均递增补丁版本号。
+
+### Live Monitor Read-Only Orca DB Enrichment / 实时监控只读本地库模型与标题增强
+- **Zero-PII Read-Only SQLite Enrichment (`src/live/orca-db.ts`, `src/live/collector.ts`, `src/panel/view-live.tsx`)**:
+  - Backfills real session `model` / `effort` from `agent-session-domain.db` via strict read-only parameterized `json_extract` queries (never reads `record_json` verbatim, account IDs, emails, cursors, or MCP secrets) and backfills redacted `task_title` / `display_name` from `orchestration.db` (never reads `spec` or `result`), with graceful silent degradation when DBs are absent, locked, or schema-changed.
+  - 严格只读补全主聊天真实模型/推理档位与任务标题（零 PII 字段读取、双重防注入、库缺失/加锁优雅降级），并在「正在用哪个模型」与「派出去的任务」卡片中以双语展示模型来源、档位与真实任务标题。
+
+### Quota Snapshot >30m Stale Warning / 额度快照超 30 分钟过期提醒
+- **Stale Quota Indicator (`src/panel/view-secondary.tsx`)**:
+  - Flags provider quota snapshots older than 30 minutes (`QUOTA_STALE_THRESHOLD_MS = 30 * 60 * 1000`, strict `>`, excluding `unavailable`/`unconfigured` and invalid timestamps) with a bilingual warning badge (`May Be Stale` / `可能已过期`) and refresh hint while preserving fixed right-side column alignment.
+  - 超过 30 分钟未更新的有效渠道额度展示标黄「可能已过期」徽章与刷新提示，保持右侧固定列宽严格对齐。
+
+### Hardened `bin/stage-dispatch.py` & Same-Model Concurrency Rule / 派发器安全护栏与同模型并发规则
+- **Side-Effect Modes, Privacy Tiers & Atomic 10-Round Ledger (`bin/stage-dispatch.py`)**:
+  - Added `--mode {readonly,write,deploy}` (`deploy` forbids auto-retry/failover on any launch ambiguity, timeout, non-JSON, missing `dispatchId`, `ok=false`, exit error, 429, stall, or exception with `deploy_no_auto_retry`; `write` + `current` warns `dirty_workspace_possible`), `--privacy {public,internal,secret}` (`secret` blocks non-official relays and fails closed), `--task-id <slug>` + `--accept-risk` with sibling `fcntl.flock` (`0o600`, `O_NOFOLLOW`) atomic pre-launch reservation enforcing the 10-round cap and lock-released execution, and fixed `SECRET_REDACT_RE` lookbehind so `risk-`/`task-` prefixes are preserved while keeping relative `--spec-file` resolution intact.
+  - 新增 `--mode`、`--privacy` 与带跨进程 `fcntl.flock` 原子 10 轮硬上限锁的 `--task-id`/`--accept-risk` 轻量任务账本，修复 `SECRET_REDACT_RE` 误伤 `risk-`/`task-` 前缀并保持向后兼容。
+- **Exact Stage ② Build Same-Model `>=2` Concurrency Wording (`src/domain/presets-rules.ts`, `src/storage/render.ts`)**:
+  - Clarified Rule 1 (`primary_fallback`: `#1 -> #2 -> #3`) and Rule 2 (both primary and fallback run `>=2` concurrent sub-agents on the **same active model**, omitting `--slot` and passing distinct `--name`; use `--slot 1/2` only for `parallel_split`) across EN/ZH handbooks and `<= 20`-line managed rule blocks.
+  - 明确 ② 开发规则 1（主用+兜底顺位）与规则 2（主用与兜底均使用同一当前命中模型最低并发 2 路，默认不传 `--slot`、传独立 `--name`，仅 `parallel_split` 横向分摊不同模型时传 `--slot 1/2`）。
+
+---
+
 ## [2.4.0] - 2026-12-22
 
 ### 4-Tab UI Alignment, Unification & Live Monitor Polish

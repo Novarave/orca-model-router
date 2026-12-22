@@ -12,16 +12,19 @@ Usage:
       [--worktree new-child|current] [--name <worktree>] [--base-branch <branch>]
       [--task-title <title>] [--slot <1..N>] [--in <dir>] [--timeout <sec-per-target>]
       [--stall-timeout <sec>] [--poll <sec>] [--stop-confirm-timeout <sec>]
-      [--idle-done <sec>] [--dry-run] [--json]
+      [--idle-done <sec>] [--mode readonly|write|deploy]
+      [--privacy public|internal|secret] [--task-id <slug>]
+      [--accept-risk <short-text>] [--dry-run] [--json]
 
 Exit codes:
   0  one configured model succeeded
-  1  all configured models failed, were skipped, failover aborted, or stage pool is empty
+  1  all configured models failed, were skipped/blocked, failover aborted, or stage pool is empty
   2  invalid CLI arguments
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -33,6 +36,11 @@ import sys
 import time
 import uuid
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback (fails closed on lock)
+    fcntl = None  # type: ignore[assignment]
 
 HOME = Path.home()
 ROUTING_PATH = Path(os.environ.get("ORCA_MODEL_ROUTING_JSON", HOME / ".orca" / "model-routing.json"))
@@ -128,24 +136,34 @@ LONG_PATH_RE = re.compile(
 )
 SECRET_REDACT_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{4,}|"
-    + "sk" + r"-[A-Za-z0-9_-]{8,}|"
-    + "gh" + r"[pousr]_[A-Za-z0-9_]{12,}|"
+    + r"(?<![A-Za-z0-9])" + "sk" + r"-[A-Za-z0-9_-]{8,}|"
+    + r"(?<![A-Za-z0-9])" + "gh" + r"[pousr]_[A-Za-z0-9_]{12,}|"
     r"AIza[0-9A-Za-z_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
     r"[\"']?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"client[_-]?secret|secret|password|token)[\"']?\s*[:=]\s*"
     r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s,;'\"}]+))",
     re.IGNORECASE,
 )
+EXTRA_SECRET_RE = re.compile(
+    r"(?:" + "AKIA" + r"[0-9A-Z]{16}|" + "xo" + r"x[baprs]-[A-Za-z0-9-]{8,}|Basic\s+[A-Za-z0-9+/=]{8,})"
+)
 
 LOG_DETAIL_ENUM: dict[str, str] = {
     "ok": "ok",
+    "running": "running",
     "quota": "quota_or_auth",
     "stall": "stall_timeout",
     "timeout": "timeout",
     "quota_preflight": "quota_preflight",
+    "privacy_blocked": "privacy_blocked",
+    "deploy_no_auto_retry": "deploy_no_auto_retry",
+    "round_limit_exceeded": "round_limit_exceeded",
+    "ledger_lock_failed": "ledger_lock_failed",
+    "launch_ambiguous": "launch_ambiguous",
     "error": "exit_error",
     "opencode_missing": "not_found",
     "hermes_missing": "not_found",
+    "orca_missing": "not_found",
     "start_failed": "launch_error",
     "start_timeout": "launch_timeout",
     "start_ambiguous": "launch_ambiguous",
@@ -160,6 +178,55 @@ LOG_DETAIL_ENUM: dict[str, str] = {
     "unisolated_hermes": "skipped_unisolated",
     "invalid_workdir": "invalid_workdir",
 }
+PRE_LAUNCH_FAILURE_KINDS = frozenset({
+    "opencode_missing",
+    "hermes_missing",
+    "orca_missing",
+    "no_target",
+    "invalid_workdir",
+    "start_failed",
+    "quota_preflight",
+    "privacy_blocked",
+    "unisolated_opencode",
+    "unisolated_hermes",
+})
+# In --mode deploy, once any launch command (worker-start / opencode / hermes) has actually been
+# invoked, NEVER auto-retry/failover on any ambiguous receipt, start error, timeout, or failure.
+DEPLOY_ALLOW_NEXT_KINDS = frozenset({
+    "opencode_missing",
+    "hermes_missing",
+    "orca_missing",
+    "no_target",
+    "invalid_workdir",
+    "quota_preflight",
+    "privacy_blocked",
+    "unisolated_opencode",
+    "unisolated_hermes",
+})
+PRIVACY_THIRD_PARTY_PROVIDERS = frozenset({"workbuddy", "sub2api"})
+PRIVACY_THIRD_PARTY_PREFIXES = (
+    "opencode/workbuddy/",
+    "opencode2/workbuddy/",
+    "opencode/sub2api/",
+    "opencode2/sub2api/",
+    "hermes/workbuddy/",
+    "hermes/sub2api/",
+)
+PRIVACY_OFFICIAL_AGENTS = frozenset({"antigravity", "codex", "claude"})
+PRIVACY_OFFICIAL_PREFIXES = (
+    "antigravity/",
+    "codex/",
+    "claude/",
+    "opencode/google-gcp/",
+    "opencode2/google-gcp/",
+    "opencode/google-ai-plan/",
+    "opencode2/google-ai-plan/",
+)
+TASK_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+LEDGER_MAX_ROUNDS = 10
+LEDGER_MAX_HISTORY = 20
+LEDGER_MAX_RISKS = 20
+LEDGER_RISK_MAX_LEN = 100
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,40}$")
 
 SUCCESS_STATES = {"succeeded", "completed", "done"}
@@ -369,17 +436,375 @@ def _prune_runs() -> None:
     cutoff = time.time() - 86400
     try:
         for p in RUNS_DIR.glob("*.json"):
+            if p.name.startswith("ledger-"):
+                continue
             if p.stat().st_mtime < cutoff:
                 p.unlink(missing_ok=True)
     except OSError:
         pass
 
 
+def _attempt_actually_ran(outcome: dict) -> bool:
+    """True if the target process/worker actually started or launch receipt is ambiguous."""
+    if outcome.get("launchAmbiguous"):
+        return True
+    kind = str(outcome.get("kind") or "")
+    return kind not in PRE_LAUNCH_FAILURE_KINDS
+
+
+def _deploy_forbids_retry(outcome: dict) -> bool:
+    """True when --mode deploy must NOT auto-retry/failover after a non-ok outcome."""
+    if outcome.get("ok"):
+        return False
+    if outcome.get("launchAmbiguous"):
+        return True
+    kind = str(outcome.get("kind") or "")
+    return kind not in DEPLOY_ALLOW_NEXT_KINDS
+
+
+def _privacy_block(target: dict, privacy: str) -> str | None:
+    """Return 'privacy_blocked' when privacy=='secret' forbids a non-official/relay target."""
+    if privacy != "secret":
+        return None
+    model_low = str(target.get("model") or "").strip().lower()
+    provider_low = str(target.get("provider") or "").strip().lower()
+    agent_low = str(target.get("agent") or "").strip().lower()
+    if provider_low in PRIVACY_THIRD_PARTY_PROVIDERS or model_low.startswith(PRIVACY_THIRD_PARTY_PREFIXES):
+        return "privacy_blocked"
+    if model_low.startswith(PRIVACY_OFFICIAL_PREFIXES):
+        return None
+    if agent_low in PRIVACY_OFFICIAL_AGENTS and not provider_low:
+        return None
+    return "privacy_blocked"
+
+
+def _validate_task_id(raw: str) -> str | None:
+    """Validate task ledger slug strictly against [A-Za-z0-9._-]{1,64} with traversal guard."""
+    if not isinstance(raw, str):
+        return None
+    if not TASK_ID_RE.fullmatch(raw):
+        return None
+    if ".." in raw or raw in (".", ".."):
+        return None
+    return raw
+
+
+def _ledger_path(safe_task_id: str) -> Path:
+    """Resolve ledger file strictly inside RUNS_DIR (never allows path traversal or symlink escape)."""
+    base = RUNS_DIR.resolve()
+    cand = RUNS_DIR / f"ledger-{safe_task_id}.json"
+    if cand.is_symlink():
+        raise ValueError("ledger path must not be a symlink")
+    resolved = cand.resolve()
+    if resolved.parent != base:
+        raise ValueError("ledger path escaped runs directory")
+    return cand
+
+
+def _ledger_lock_path(safe_task_id: str) -> Path:
+    """Resolve sibling per-task lock file strictly inside RUNS_DIR (no symlink/traversal)."""
+    base = RUNS_DIR.resolve()
+    cand = RUNS_DIR / f".ledger-{safe_task_id}.lock"
+    if cand.is_symlink():
+        raise ValueError("ledger lock path must not be a symlink")
+    resolved = cand.resolve()
+    if resolved.parent != base:
+        raise ValueError("ledger lock path escaped runs directory")
+    return cand
+
+
+@contextlib.contextmanager
+def _ledger_lock(safe_task_id: str):
+    """Acquire an exclusive cross-process per-task file lock (chmod 600, O_NOFOLLOW)."""
+    if fcntl is None:
+        raise OSError("fcntl locking unavailable on this platform")
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = _ledger_lock_path(safe_task_id)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield lock_path
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _sanitize_risk_text(text: str) -> str:
+    """Redact secrets/PII/paths, normalize whitespace, and truncate to <= 100 chars."""
+    cleaned = _redact_detail(str(text or ""))
+    cleaned = EXTRA_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = LONG_PATH_RE.sub("[PATH]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > LEDGER_RISK_MAX_LEN:
+        cleaned = cleaned[:LEDGER_RISK_MAX_LEN].rstrip()
+    return cleaned
+
+
+def _merge_accepted_risks(existing: list[str], additions: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in [*existing, *additions]:
+        safe = _sanitize_risk_text(item)
+        if not safe or safe in seen:
+            continue
+        seen.add(safe)
+        merged.append(safe)
+    return merged[-LEDGER_MAX_RISKS:]
+
+
+def _load_ledger(safe_task_id: str) -> tuple[dict, bool]:
+    """Load existing task ledger read-only; returns (ledger_dict, exists)."""
+    path = _ledger_path(safe_task_id)
+    if not path.exists():
+        return (
+            {
+                "taskId": safe_task_id,
+                "stage": None,
+                "round": 0,
+                "history": [],
+                "acceptedRisks": [],
+            },
+            False,
+        )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("ledger root must be a JSON object")
+    raw_round = raw.get("round", 0)
+    if isinstance(raw_round, bool) or not isinstance(raw_round, int) or raw_round < 0:
+        raise ValueError("ledger round must be a non-negative integer")
+    raw_history = raw.get("history")
+    history = [h for h in raw_history if isinstance(h, dict)][-LEDGER_MAX_HISTORY:] if isinstance(raw_history, list) else []
+    raw_risks = raw.get("acceptedRisks")
+    risks = _merge_accepted_risks([str(r) for r in raw_risks if isinstance(r, str)], []) if isinstance(raw_risks, list) else []
+    return (
+        {
+            "taskId": safe_task_id,
+            "stage": raw.get("stage"),
+            "round": raw_round,
+            "history": history,
+            "acceptedRisks": risks,
+        },
+        True,
+    )
+
+
+def _save_ledger(safe_task_id: str, ledger: dict) -> Path:
+    """Atomically write task ledger JSON with strict 0o600 permissions."""
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _ledger_path(safe_task_id)
+    tmp = RUNS_DIR / f".ledger-{safe_task_id}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    payload = {
+        "taskId": safe_task_id,
+        "stage": ledger.get("stage"),
+        "round": int(ledger.get("round", 0)),
+        "history": list(ledger.get("history") or [])[-LEDGER_MAX_HISTORY:],
+        "acceptedRisks": list(ledger.get("acceptedRisks") or [])[-LEDGER_MAX_RISKS:],
+    }
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def _reserve_ledger_round(
+    safe_task_id: str, stage: str, accept_risks: list[str]
+) -> tuple[bool, dict, str | None]:
+    """Atomically enforce 10-round hard cap and persist a reservation under per-task flock.
+
+    Returns (allowed, ledger_snapshot, reservation_id). Raises on lock/IO/parse errors (fail closed).
+    """
+    with _ledger_lock(safe_task_id):
+        cur_ledger, _ = _load_ledger(safe_task_id)
+        if cur_ledger["round"] >= LEDGER_MAX_ROUNDS:
+            return False, cur_ledger, None
+        new_round = cur_ledger["round"] + 1
+        res_id = f"res-{new_round}-{os.urandom(6).hex()}"
+        reserved_entry = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "stage": stage,
+            "round": new_round,
+            "model": None,
+            "ok": False,
+            "status": "running",
+            "detail": "running",
+            "reservationId": res_id,
+        }
+        updated_risks = _merge_accepted_risks(cur_ledger["acceptedRisks"], accept_risks)
+        reserved_ledger = {
+            "taskId": safe_task_id,
+            "stage": stage,
+            "round": new_round,
+            "history": [*cur_ledger["history"], reserved_entry][-LEDGER_MAX_HISTORY:],
+            "acceptedRisks": updated_risks,
+        }
+        _save_ledger(safe_task_id, reserved_ledger)
+        return True, reserved_ledger, res_id
+
+
+def _finalize_ledger_round(
+    safe_task_id: str,
+    res_id: str,
+    round_num: int,
+    stage: str,
+    chosen: dict | None,
+    attempts: list[dict],
+    accept_risks: list[str],
+) -> dict:
+    """Re-acquire lock, re-read latest ledger, merge only this reservation's entry, and persist."""
+    final_entry = _ledger_history_entry(stage, round_num, chosen, attempts)
+    with _ledger_lock(safe_task_id):
+        latest, _ = _load_ledger(safe_task_id)
+        history = list(latest["history"])
+        replaced = False
+        for idx, item in enumerate(history):
+            if isinstance(item, dict) and item.get("reservationId") == res_id:
+                history[idx] = final_entry
+                replaced = True
+                break
+        if not replaced:
+            history.append(final_entry)
+        updated_risks = _merge_accepted_risks(latest["acceptedRisks"], accept_risks)
+        merged_ledger = {
+            "taskId": safe_task_id,
+            "stage": stage,
+            "round": max(latest["round"], round_num),
+            "history": history[-LEDGER_MAX_HISTORY:],
+            "acceptedRisks": updated_risks,
+        }
+        _save_ledger(safe_task_id, merged_ledger)
+        return merged_ledger
+
+
+def _ledger_history_entry(stage: str, round_num: int, chosen: dict | None, attempts: list[dict]) -> dict:
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if chosen is not None:
+        model_val = LONG_PATH_RE.sub("[PATH]", _redact_detail(str(chosen.get("model") or "")))
+        return {
+            "at": at,
+            "stage": stage,
+            "round": round_num,
+            "model": model_val or None,
+            "ok": True,
+            "detail": _sanitize_log_detail(None, "ok"),
+        }
+    decisive = attempts[-1] if attempts else {}
+    for att in reversed(attempts):
+        if att.get("status") != "skipped":
+            decisive = att
+            break
+    raw_kind = str(decisive.get("kind") or "")
+    exit_code = decisive.get("exitCode")
+    safe_exit = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+    raw_model = str(decisive.get("model") or "")
+    model_val = LONG_PATH_RE.sub("[PATH]", _redact_detail(raw_model)) if raw_model else None
+    return {
+        "at": at,
+        "stage": stage,
+        "round": round_num,
+        "model": model_val,
+        "ok": False,
+        "detail": _sanitize_log_detail(
+            decisive.get("detail"),
+            raw_kind,
+            exit_code=safe_exit,
+            http_code=decisive.get("httpCode"),
+            max_len=80,
+        ),
+    }
+
+
 _LAST_ORCA_JSON_FAILURE = ""
 
 
+def _terminate_process(proc: subprocess.Popen, *, grace: float = 5.0) -> bool:
+    """Terminate a subprocess/process group cleanly (SIGTERM -> wait -> SIGKILL -> wait).
+
+    Returns True ONLY when the child process is confirmed exited (`proc.poll() is not None`).
+    """
+    if proc.poll() is not None:
+        return True
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError, AttributeError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    return proc.poll() is not None
+
+
 def _run(cmd: list[str], *, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    """Run subprocess in its own process group so timeouts terminate the full tree cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process(proc, grace=1.5)
+        raise subprocess.TimeoutExpired(cmd, timeout, output="", stderr="")
+    except BaseException:
+        _terminate_process(proc, grace=1.5)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def _orca_start_timeout(target_timeout: float) -> float:
+    env_raw = os.environ.get("STAGE_DISPATCH_START_TIMEOUT", "").strip()
+    if env_raw:
+        try:
+            val = float(env_raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return min(120.0, max(0.05, float(target_timeout)))
 
 
 def _orca_json(args: list[str], *, timeout: float = 120) -> dict | None:
@@ -760,43 +1185,6 @@ def _resolve_spec_file(raw_spec: str) -> tuple[str | None, str | None]:
     return str(resolved), None
 
 
-def _terminate_process(proc: subprocess.Popen, *, grace: float = 5.0) -> bool:
-    """Terminate a subprocess/process group cleanly (SIGTERM -> wait -> SIGKILL -> wait).
-
-    Returns True ONLY when the child process is confirmed exited (`proc.poll() is not None`).
-    """
-    if proc.poll() is not None:
-        return True
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError, AttributeError):
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError, AttributeError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
-    return proc.poll() is not None
-
-
 class _StreamLineBuffer:
     """Line-aligned stream buffer so mid-line slicing never fabricates a false line start."""
 
@@ -921,7 +1309,7 @@ def _resolve_cli_workdir(
     if workdir is not None and str(workdir).strip():
         cand = os.path.expanduser(str(workdir).strip())
         if not os.path.isdir(cand):
-            return None, None, "invalid_workdir", f"specified --in directory does not exist"
+            return None, None, "invalid_workdir", "specified --in directory does not exist"
         return os.path.realpath(cand), None, None, None
 
     if needs_named_worktree:
@@ -1576,10 +1964,12 @@ def _run_orca_target(
     task_title: str = "",
     stop_timeout: float = 15.0,
     stop_confirm_timeout: float | None = None,
-    start_timeout: float = 120.0,
+    start_timeout: float | None = None,
+    mode: str = "write",
 ) -> dict:
     global _LAST_ORCA_JSON_FAILURE
     effective_stop_timeout = stop_timeout if stop_confirm_timeout is None else stop_confirm_timeout
+    effective_start_timeout = _orca_start_timeout(timeout) if start_timeout is None else start_timeout
     cmd = _build_orca_command(
         target,
         spec,
@@ -1591,7 +1981,7 @@ def _run_orca_target(
     )
     started = time.time()
     _LAST_ORCA_JSON_FAILURE = ""
-    data = _orca_json(cmd[1:], timeout=start_timeout)  # _orca_json appends --json
+    data = _orca_json(cmd[1:], timeout=effective_start_timeout)  # _orca_json appends --json
     launch_failure = _LAST_ORCA_JSON_FAILURE
     res = (data or {}).get("result") if isinstance(data, dict) else None
     dispatch_id = str((res or {}).get("dispatchId") or "").strip() if isinstance(res, dict) else ""
@@ -1658,7 +2048,7 @@ def _run_orca_target(
         if data is None and launch_failure == "exec_failed":
             return {
                 "ok": False,
-                "kind": "start_failed",
+                "kind": "orca_missing",
                 "terminated": True,
                 "abortFailover": False,
                 "detail": "worker-start failed to spawn orca executable",
@@ -1669,6 +2059,7 @@ def _run_orca_target(
         return {
             "ok": False,
             "kind": kind,
+            "launchAmbiguous": True,
             "terminated": False,
             "abortFailover": True,
             "detail": (
@@ -1714,6 +2105,21 @@ def _run_orca_target(
             break
         time.sleep(poll)
     else:
+        if mode == "readonly":
+            try:
+                _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=5)
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "kind": "timeout",
+                "dispatchId": dispatch_id,
+                "state": last_state,
+                "terminated": False,
+                "abortFailover": False,
+                "detail": f"worker {dispatch_id} timed out after {int(timeout)}s (state={last_state}); readonly mode 0s failover",
+                "elapsed": round(time.time() - started, 1),
+            }
         stopped, stop_note = _stop_and_confirm_orca_worker(
             dispatch_id,
             confirm_timeout=effective_stop_timeout,
@@ -1794,27 +2200,34 @@ def _run_orca_target(
         last_liveness not in LIVE_LIVENESS and last_state.lower() in EXITED_STATES
     )
     if not already_stopped:
-        stopped, stop_note = _stop_and_confirm_orca_worker(
-            dispatch_id,
-            confirm_timeout=effective_stop_timeout,
-            poll=poll,
-        )
-        if not stopped:
-            return {
-                "ok": False,
-                "dispatchId": dispatch_id,
-                "state": last_state,
-                "kind": "unconfirmed_stop",
-                "terminated": False,
-                "stopConfirmed": False,
-                "abortFailover": True,
-                "detail": (
-                    f"worker {dispatch_id} ended with state={last_state} (reason={kind}); "
-                    f"{stop_note}; aborting failover"
-                ),
-                "elapsed": round(time.time() - started, 1),
-            }
-        detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind}); {stop_note}"
+        if mode == "readonly":
+            try:
+                _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=5)
+            except Exception:
+                pass
+            detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind}); readonly mode 0s failover"
+        else:
+            stopped, stop_note = _stop_and_confirm_orca_worker(
+                dispatch_id,
+                confirm_timeout=effective_stop_timeout,
+                poll=poll,
+            )
+            if not stopped:
+                return {
+                    "ok": False,
+                    "dispatchId": dispatch_id,
+                    "state": last_state,
+                    "kind": "unconfirmed_stop",
+                    "terminated": False,
+                    "stopConfirmed": False,
+                    "abortFailover": True,
+                    "detail": (
+                        f"worker {dispatch_id} ended with state={last_state} (reason={kind}); "
+                        f"{stop_note}; aborting failover"
+                    ),
+                    "elapsed": round(time.time() - started, 1),
+                }
+            detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind}); {stop_note}"
     else:
         detail = f"worker {dispatch_id} ended with state={last_state} (reason={kind})"
     out_fail: dict = {
@@ -1888,12 +2301,45 @@ def main() -> int:
         default=90,
         help="Idle seconds after final assistant text before treating worker as completed (default: 90)",
     )
+    ap.add_argument(
+        "--mode",
+        default="write",
+        choices=["readonly", "write", "deploy"],
+        help="Side-effect mode: readonly (0s direct failover), write (default, stop confirmation + dirty workspace warning), deploy (forbid auto-retry/failover after launch)",
+    )
+    ap.add_argument(
+        "--privacy",
+        default="internal",
+        choices=["public", "internal", "secret"],
+        help="Privacy tier: public/internal allow all channels; secret restricts to official channels and blocks third-party relays",
+    )
+    ap.add_argument(
+        "--task-id",
+        default=None,
+        help="Lightweight task ledger slug ([A-Za-z0-9._-]{1,64}; enforces atomic 10-round hard cap and accepted risks)",
+    )
+    ap.add_argument(
+        "--accept-risk",
+        action="append",
+        default=[],
+        help="Append a redacted/truncated (<=100 chars) accepted risk note to the task ledger (repeatable)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args()
 
     if args.worktree != "new-child" and (args.name or args.base_branch):
         print("[stage-dispatch] --name / --base-branch require --worktree new-child", file=sys.stderr)
         return 2
+
+    safe_task_id: str | None = None
+    if args.task_id is not None:
+        safe_task_id = _validate_task_id(args.task_id)
+        if not safe_task_id:
+            print(
+                "[stage-dispatch] invalid --task-id: must match [A-Za-z0-9._-]{1,64} without path traversal (e.g. '..')",
+                file=sys.stderr,
+            )
+            return 2
 
     spec_file, spec_err = _resolve_spec_file(args.spec_file)
     if not spec_file:
@@ -1919,12 +2365,28 @@ def main() -> int:
     needs_named_worktree = bool(args.name or args.base_branch)
 
     if args.dry_run:
+        ledger_preview: dict | None = None
+        if safe_task_id is not None:
+            try:
+                cur_ledger, _ = _load_ledger(safe_task_id)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"[stage-dispatch] failed to read task ledger: {exc}", file=sys.stderr)
+                return 1
+            ledger_preview = {
+                "taskId": safe_task_id,
+                "round": cur_ledger["round"],
+                "maxRounds": LEDGER_MAX_ROUNDS,
+                "acceptedRisksCount": len(cur_ledger["acceptedRisks"]),
+            }
+
         plan = []
         for target in pool:
-            skipped_reason = None
+            skipped_reason = _privacy_block(target, args.privacy)
             resolved_workdir = None
             workdir_notice = None
-            if target.get("cli") == "opencode":
+            if skipped_reason:
+                cmd = []
+            elif target.get("cli") == "opencode":
                 resolved_workdir, workdir_notice, _, skipped_reason = _resolve_cli_workdir(
                     "opencode",
                     args.workdir,
@@ -1969,17 +2431,96 @@ def main() -> int:
                 item["skipped"] = True
                 item["reason"] = skipped_reason
             plan.append(item)
-        payload = {"stage": args.stage, "dryRun": True, "slot": args.slot, "name": args.name or None, "plan": plan}
+
+        all_privacy_blocked = (
+            args.privacy == "secret"
+            and bool(plan)
+            and all(item.get("reason") == "privacy_blocked" for item in plan)
+        )
+        payload: dict = {"stage": args.stage, "dryRun": True, "slot": args.slot, "name": args.name or None, "plan": plan}
+        if ledger_preview is not None:
+            payload["ledger"] = ledger_preview
+        if all_privacy_blocked:
+            payload["blocked"] = True
+            payload["blockReason"] = (
+                "privacy_blocked: all models in stage pool are non-official/third-party relays; "
+                "blocked under --privacy secret"
+            )
         if args.json:
             print(json.dumps(payload, ensure_ascii=False))
         else:
+            if ledger_preview is not None:
+                print(
+                    f"[ledger] task={ledger_preview['taskId']} round={ledger_preview['round']}/{ledger_preview['maxRounds']} "
+                    f"acceptedRisks={ledger_preview['acceptedRisksCount']}"
+                )
             for item in plan:
                 if item.get("skipped"):
                     print(f"#{item['index']} {item['model']} ({item['effort']}) -> SKIPPED ({item['reason']})")
                 else:
                     cwd_hint = f" [cwd={item['workdir']}]" if item.get("workdir") else ""
                     print(f"#{item['index']} {item['model']} ({item['effort']}){cwd_hint} -> {' '.join(item['command'])}")
+        if all_privacy_blocked:
+            print(
+                f"[stage-dispatch] privacy=secret: all candidates in stage '{args.stage}' blocked by privacy_blocked",
+                file=sys.stderr,
+            )
+            return 1
         return 0
+
+    reserved_round: int | None = None
+    reservation_id: str | None = None
+    accept_risks = list(args.accept_risk or [])
+    if safe_task_id is not None:
+        try:
+            allowed, ledger_snap, reservation_id = _reserve_ledger_round(
+                safe_task_id, args.stage, accept_risks
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"[stage-dispatch] ledger lock or reservation failed; refusing dispatch: {exc}", file=sys.stderr)
+            lock_err_result = {
+                "stage": args.stage,
+                "ok": False,
+                "blocked": True,
+                "blockReason": "ledger_lock_failed",
+                "usedModel": None,
+                "dispatchId": None,
+                "attempts": [],
+            }
+            if args.json:
+                print(json.dumps(lock_err_result, ensure_ascii=False))
+            else:
+                print("RESULT " + json.dumps(lock_err_result, ensure_ascii=False))
+            return 1
+        if not allowed or reservation_id is None:
+            print(
+                f"[stage-dispatch] round_limit_exceeded: task '{safe_task_id}' already reached "
+                f"{ledger_snap['round']}/{LEDGER_MAX_ROUNDS} rounds; refusing round {ledger_snap['round'] + 1}",
+                file=sys.stderr,
+            )
+            cap_result = {
+                "stage": args.stage,
+                "ok": False,
+                "blocked": True,
+                "blockReason": "round_limit_exceeded",
+                "usedModel": None,
+                "dispatchId": None,
+                "attempts": [],
+                "ledger": {
+                    "taskId": safe_task_id,
+                    "round": ledger_snap["round"],
+                    "maxRounds": LEDGER_MAX_ROUNDS,
+                    "acceptedRisksCount": len(ledger_snap["acceptedRisks"]),
+                },
+            }
+            if args.json:
+                print(json.dumps(cap_result, ensure_ascii=False))
+            else:
+                print("RESULT " + json.dumps(cap_result, ensure_ascii=False))
+            return 1
+        reserved_round = ledger_snap["round"]
+    elif accept_risks:
+        print("[stage-dispatch] notice: --accept-risk ignored without --task-id", file=sys.stderr)
 
     _prune_runs()
     run_state = {
@@ -1996,162 +2537,288 @@ def main() -> int:
     }
     _write_run(run_state)
 
-    limits = None
-    data = _orca_json(["account", "list"], timeout=45)
-    if data and data.get("ok"):
-        limits = (data.get("result") or {}).get("rateLimits")
-
     attempts: list[dict] = []
     chosen: dict | None = None
     failover_aborted = False
-    for target in pool:
-        model = target["model"]
-        provider_key = ""
-        if target.get("cli") == "opencode":
-            provider_key, _ = _split_opencode_model(model)
-            provider_key = target.get("provider") or provider_key
-        elif target.get("cli") == "hermes":
-            provider_key, _ = _split_hermes_model(model)
-            provider_key = target.get("provider") or provider_key
-        elif target.get("agent"):
-            provider_key = target["agent"]
+    blocked_reason: str | None = None
+    had_real_attempt = False
+    mode_warning: str | None = None
+    ledger_finalized = False
 
-        skip = _preflight_block(provider_key, target.get("targetModel") or model, limits)
-        if skip:
-            attempts.append(
-                {"index": target["index"], "model": model, "status": "skipped", "kind": "quota_preflight", "detail": skip}
-            )
+    try:
+        has_privacy_allowed = any(_privacy_block(t, args.privacy) is None for t in pool)
+        limits = None
+        if has_privacy_allowed:
+            data = _orca_json(["account", "list"], timeout=45)
+            if data and data.get("ok"):
+                limits = (data.get("result") or {}).get("rateLimits")
+
+        for target in pool:
+            model = target["model"]
+            privacy_reason = _privacy_block(target, args.privacy)
+            if privacy_reason:
+                attempts.append({
+                    "index": target["index"],
+                    "model": model,
+                    "status": "skipped",
+                    "kind": "privacy_blocked",
+                    "detail": "privacy_blocked",
+                })
+                run_state["attempts"].append({
+                    "index": target["index"],
+                    "model": model,
+                    "ok": False,
+                    "kind": "privacy_blocked",
+                    "skipped": True,
+                })
+                _write_run(run_state)
+                print(f"[stage-dispatch] #{target['index']} {model} -> skipped (privacy_blocked)", file=sys.stderr)
+                continue
+
+            provider_key = ""
+            if target.get("cli") == "opencode":
+                provider_key, _ = _split_opencode_model(model)
+                provider_key = target.get("provider") or provider_key
+            elif target.get("cli") == "hermes":
+                provider_key, _ = _split_hermes_model(model)
+                provider_key = target.get("provider") or provider_key
+            elif target.get("agent"):
+                provider_key = target["agent"]
+
+            skip = _preflight_block(provider_key, target.get("targetModel") or model, limits)
+            if skip:
+                attempts.append(
+                    {"index": target["index"], "model": model, "status": "skipped", "kind": "quota_preflight", "detail": skip}
+                )
+                run_state["attempts"].append(
+                    {"index": target["index"], "model": model, "ok": False, "kind": "quota_preflight", "skipped": True}
+                )
+                _write_run(run_state)
+                print(f"[stage-dispatch] #{target['index']} {model} -> skipped ({skip})", file=sys.stderr)
+                continue
+
+            cli_workdir: str | None = None
+            workdir_notice: str | None = None
+            if target.get("cli") in ("opencode", "hermes"):
+                cli_name = str(target.get("cli"))
+                cli_workdir, workdir_notice, skip_kind, skip_reason = _resolve_cli_workdir(
+                    cli_name,
+                    args.workdir,
+                    args.repo,
+                    worktree=args.worktree,
+                    needs_named_worktree=needs_named_worktree,
+                )
+                if skip_reason or not cli_workdir:
+                    kind = skip_kind or f"unisolated_{cli_name}"
+                    reason = skip_reason or f"{cli_name} working directory is not isolated; skipped"
+                    attempts.append(
+                        {"index": target["index"], "model": model, "status": "skipped", "kind": kind, "detail": reason}
+                    )
+                    run_state["attempts"].append(
+                        {"index": target["index"], "model": model, "ok": False, "kind": kind, "skipped": True}
+                    )
+                    _write_run(run_state)
+                    print(f"[stage-dispatch] #{target['index']} {model} -> skipped ({reason})", file=sys.stderr)
+                    continue
+
+            if (
+                args.mode == "write"
+                and args.worktree == "current"
+                and had_real_attempt
+                and (target.get("cli") in ("opencode", "hermes") or target.get("agent"))
+            ):
+                mode_warning = "dirty_workspace_possible"
+                print(
+                    f"[stage-dispatch] #{target['index']} {model} -> warning: previous model already executed in --worktree current (mode_warning=dirty_workspace_possible)",
+                    file=sys.stderr,
+                )
+
+            print(f"[stage-dispatch] #{target['index']} {model} -> running ...", file=sys.stderr)
+            run_state["current"] = {"index": target["index"], "model": model, "dispatchId": None}
+            _write_run(run_state)
+
+            def _on_dispatch(did: str) -> None:
+                run_state["current"] = {"index": target["index"], "model": model, "dispatchId": did}
+                _write_run(run_state)
+
+            try:
+                if target.get("cli") == "opencode":
+                    if workdir_notice:
+                        print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
+                    outcome = _run_opencode_target(
+                        target,
+                        spec_file,
+                        args.timeout,
+                        cli_workdir,
+                        stall_timeout=args.stall_timeout,
+                    )
+                elif target.get("cli") == "hermes":
+                    if workdir_notice:
+                        print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
+                    outcome = _run_hermes_target(target, spec_file, args.timeout, cli_workdir)
+                elif target.get("agent"):
+                    outcome = _run_orca_target(
+                        target,
+                        spec_file,
+                        args.repo,
+                        args.worktree,
+                        args.poll,
+                        args.timeout,
+                        args.idle_done,
+                        on_dispatch=_on_dispatch,
+                        name=args.name,
+                        base_branch=args.base_branch,
+                        task_title=args.task_title,
+                        stop_timeout=args.stop_confirm_timeout,
+                        mode=args.mode,
+                    )
+                else:
+                    outcome = {"ok": False, "kind": "no_target", "detail": "no executable dispatch target for model"}
+            except Exception as exc:
+                outcome = {
+                    "ok": False,
+                    "kind": "error",
+                    "launchAmbiguous": True,
+                    "terminated": False,
+                    "abortFailover": True,
+                    "detail": f"uncaught execution exception ({type(exc).__name__})",
+                    "elapsed": 0.0,
+                }
+
+            if _attempt_actually_ran(outcome):
+                had_real_attempt = True
+
+            if args.mode == "deploy" and _deploy_forbids_retry(outcome):
+                orig_kind = str(outcome.get("kind") or "error")
+                orig_detail = str(outcome.get("detail") or "")
+                outcome["originalKind"] = orig_kind
+                outcome["kind"] = "deploy_no_auto_retry"
+                outcome["abortFailover"] = True
+                outcome["detail"] = (
+                    f"deploy_no_auto_retry: deploy mode failure ({orig_kind}); auto-retry/failover forbidden"
+                    + (f" | {orig_detail}" if orig_detail else "")
+                )
+
+            entry = {"index": target["index"], "model": model, **outcome}
+            attempts.append(entry)
             run_state["attempts"].append(
-                {"index": target["index"], "model": model, "ok": False, "kind": "quota_preflight", "skipped": True}
+                {
+                    "index": target["index"],
+                    "model": model,
+                    "ok": bool(outcome.get("ok")),
+                    "kind": outcome.get("kind"),
+                    "dispatchId": outcome.get("dispatchId"),
+                    "elapsed": outcome.get("elapsed"),
+                }
             )
+            run_state["current"] = None
             _write_run(run_state)
-            print(f"[stage-dispatch] #{target['index']} {model} -> skipped ({skip})", file=sys.stderr)
-            continue
+            status = "ok" if outcome.get("ok") else f"failed ({outcome.get('kind')})"
+            print(f"[stage-dispatch] #{target['index']} {model} -> {status} {outcome.get('elapsed', '')}s", file=sys.stderr)
+            if outcome.get("ok"):
+                chosen = entry
+                break
+            if outcome.get("abortFailover"):
+                failover_aborted = True
+                if outcome.get("kind") == "deploy_no_auto_retry":
+                    blocked_reason = (
+                        f"deploy_no_auto_retry: deploy mode failure ({outcome.get('originalKind') or 'error'}); "
+                        "auto-retry/failover forbidden"
+                    )
+                else:
+                    blocked_reason = str(
+                        outcome.get("detail")
+                        or f"{outcome.get('kind') or 'ambiguous_state'} (previous worker may still be active)"
+                    )
+                print(
+                    f"[stage-dispatch] aborting failover after #{target['index']} {model}: {blocked_reason}",
+                    file=sys.stderr,
+                )
+                break
 
-        print(f"[stage-dispatch] #{target['index']} {model} -> running ...", file=sys.stderr)
-        run_state["current"] = {"index": target["index"], "model": model, "dispatchId": None}
-        _write_run(run_state)
-
-        def _on_dispatch(did: str) -> None:
-            run_state["current"] = {"index": target["index"], "model": model, "dispatchId": did}
-            _write_run(run_state)
-
-        if target.get("cli") == "opencode":
-            cli_workdir, workdir_notice, skip_kind, skip_reason = _resolve_cli_workdir(
-                "opencode",
-                args.workdir,
-                args.repo,
-                worktree=args.worktree,
-                needs_named_worktree=needs_named_worktree,
+        if (
+            chosen is None
+            and not blocked_reason
+            and args.privacy == "secret"
+            and attempts
+            and all(a.get("kind") == "privacy_blocked" for a in attempts)
+        ):
+            blocked_reason = (
+                "privacy_blocked: all models in stage pool are non-official/third-party relays; "
+                "blocked under --privacy secret"
             )
-            if skip_reason or not cli_workdir:
-                kind = skip_kind or "unisolated_opencode"
-                reason = skip_reason or "OpenCode working directory is not isolated; skipped"
-                attempts.append(
-                    {"index": target["index"], "model": model, "status": "skipped", "kind": kind, "detail": reason}
-                )
-                run_state["attempts"].append(
-                    {"index": target["index"], "model": model, "ok": False, "kind": kind, "skipped": True}
-                )
-                _write_run(run_state)
-                print(f"[stage-dispatch] #{target['index']} {model} -> skipped ({reason})", file=sys.stderr)
-                continue
-            if workdir_notice:
-                print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
-            outcome = _run_opencode_target(
-                target,
-                spec_file,
-                args.timeout,
-                cli_workdir,
-                stall_timeout=args.stall_timeout,
-            )
-        elif target.get("cli") == "hermes":
-            cli_workdir, workdir_notice, skip_kind, skip_reason = _resolve_cli_workdir(
-                "hermes",
-                args.workdir,
-                args.repo,
-                worktree=args.worktree,
-                needs_named_worktree=needs_named_worktree,
-            )
-            if skip_reason or not cli_workdir:
-                kind = skip_kind or "unisolated_hermes"
-                reason = skip_reason or "Hermes working directory is not isolated; skipped"
-                attempts.append(
-                    {"index": target["index"], "model": model, "status": "skipped", "kind": kind, "detail": reason}
-                )
-                run_state["attempts"].append(
-                    {"index": target["index"], "model": model, "ok": False, "kind": kind, "skipped": True}
-                )
-                _write_run(run_state)
-                print(f"[stage-dispatch] #{target['index']} {model} -> skipped ({reason})", file=sys.stderr)
-                continue
-            if workdir_notice:
-                print(f"[stage-dispatch] #{target['index']} {model} -> {workdir_notice}", file=sys.stderr)
-            outcome = _run_hermes_target(target, spec_file, args.timeout, cli_workdir)
-        elif target.get("agent"):
-            outcome = _run_orca_target(
-                target,
-                spec_file,
-                args.repo,
-                args.worktree,
-                args.poll,
-                args.timeout,
-                args.idle_done,
-                on_dispatch=_on_dispatch,
-                name=args.name,
-                base_branch=args.base_branch,
-                task_title=args.task_title,
-                stop_timeout=args.stop_confirm_timeout,
-            )
-        else:
-            outcome = {"ok": False, "kind": "no_target", "detail": "no executable dispatch target for model"}
-        entry = {"index": target["index"], "model": model, **outcome}
-        attempts.append(entry)
-        run_state["attempts"].append(
-            {
-                "index": target["index"],
-                "model": model,
-                "ok": bool(outcome.get("ok")),
-                "kind": outcome.get("kind"),
-                "dispatchId": outcome.get("dispatchId"),
-                "elapsed": outcome.get("elapsed"),
-            }
-        )
-        run_state["current"] = None
-        _write_run(run_state)
-        status = "ok" if outcome.get("ok") else f"failed ({outcome.get('kind')})"
-        print(f"[stage-dispatch] #{target['index']} {model} -> {status} {outcome.get('elapsed', '')}s", file=sys.stderr)
-        if outcome.get("ok"):
-            chosen = entry
-            break
-        if outcome.get("abortFailover"):
-            failover_aborted = True
             print(
-                f"[stage-dispatch] aborting failover after #{target['index']} {model}: "
-                f"{outcome.get('kind') or 'ambiguous_state'} (previous worker may still be active)",
+                f"[stage-dispatch] privacy=secret: all candidates in stage '{args.stage}' blocked by privacy_blocked",
                 file=sys.stderr,
             )
-            break
 
-    result = {
-        "stage": args.stage,
-        "ok": chosen is not None,
-        "usedModel": (chosen or {}).get("model"),
-        "dispatchId": (chosen or {}).get("dispatchId"),
-        "attempts": attempts,
-        **({"failoverAborted": True} if failover_aborted else {}),
-    }
-    run_state["status"] = "ok" if chosen is not None else "failed"
-    run_state["usedModel"] = (chosen or {}).get("model")
-    run_state["current"] = None
-    run_state["endedAt"] = int(time.time() * 1000)
-    _write_run(run_state)
-    _log(result)
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False))
-    else:
-        print("RESULT " + json.dumps(result, ensure_ascii=False))
-    return 0 if chosen else 1
+        result: dict = {
+            "stage": args.stage,
+            "ok": chosen is not None,
+            "usedModel": (chosen or {}).get("model"),
+            "dispatchId": (chosen or {}).get("dispatchId"),
+            "attempts": attempts,
+            **({"failoverAborted": True} if failover_aborted else {}),
+        }
+        if blocked_reason:
+            result["blocked"] = True
+            result["blockReason"] = blocked_reason
+        if mode_warning:
+            result["mode_warning"] = mode_warning
+
+        if safe_task_id is not None and reservation_id is not None and reserved_round is not None:
+            ledger_finalized = True
+            try:
+                merged_ledger = _finalize_ledger_round(
+                    safe_task_id,
+                    reservation_id,
+                    reserved_round,
+                    args.stage,
+                    chosen,
+                    attempts,
+                    accept_risks,
+                )
+                result["ledger"] = {
+                    "taskId": safe_task_id,
+                    "round": merged_ledger["round"],
+                    "maxRounds": LEDGER_MAX_ROUNDS,
+                    "acceptedRisksCount": len(merged_ledger["acceptedRisks"]),
+                }
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"[stage-dispatch] warning: failed to finalize task ledger: {exc}", file=sys.stderr)
+                result["ledger"] = {
+                    "taskId": safe_task_id,
+                    "round": reserved_round,
+                    "maxRounds": LEDGER_MAX_ROUNDS,
+                    "acceptedRisksCount": len(accept_risks),
+                }
+
+        run_state["status"] = "ok" if chosen is not None else "failed"
+        run_state["usedModel"] = (chosen or {}).get("model")
+        run_state["current"] = None
+        run_state["endedAt"] = int(time.time() * 1000)
+        _write_run(run_state)
+        _log(result)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print("RESULT " + json.dumps(result, ensure_ascii=False))
+        return 0 if chosen else 1
+    except BaseException:
+        if safe_task_id is not None and reservation_id is not None and reserved_round is not None and not ledger_finalized:
+            try:
+                _finalize_ledger_round(
+                    safe_task_id,
+                    reservation_id,
+                    reserved_round,
+                    args.stage,
+                    None,
+                    attempts or [{"kind": "error", "detail": "interrupted"}],
+                    accept_risks,
+                )
+            except Exception:
+                pass
+        raise
 
 
 if __name__ == "__main__":

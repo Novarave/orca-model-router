@@ -477,6 +477,7 @@ test('dependency DAG boundary scan: domain/i18n/live-pure/panel have zero node:*
   const srcRoot = path.resolve(process.cwd(), 'src')
   const pureFiles = [
     path.join(srcRoot, 'i18n.ts'),
+    path.join(srcRoot, 'version.ts'),
     path.join(srcRoot, 'types.ts'),
     path.join(srcRoot, 'domain', 'schema-catalog.ts'),
     path.join(srcRoot, 'domain', 'stage-note.ts'),
@@ -1330,4 +1331,428 @@ test('v2.4.0 OpenCode CLI discovery, AGENTS.md sync/cleanup, conditional Hermes 
     assert.equal(fs.readFileSync(ocAgentsPath, 'utf8').includes(MANAGED_BLOCK_START), false)
     assert.ok(fs.readFileSync(ocAgentsPath, 'utf8').includes('# Custom OpenCode Rules'))
   })
+})
+
+test('v2.4.1 rendered handbooks and <=20-line managed blocks clarify same-model >=2 concurrency (omit --slot, distinct --name)', () => {
+  const enCfg = makeSampleConfig('en')
+  enCfg.stages.build.strategy = 'primary_fallback'
+  const zhCfg = makeSampleConfig('zh')
+  zhCfg.stages.build.strategy = 'primary_fallback'
+
+  const enBlock = renderManagedRuleBlock(enCfg)
+  const zhBlock = renderManagedRuleBlock(zhCfg)
+  assert.ok(enBlock.split('\n').length <= 20)
+  assert.ok(zhBlock.split('\n').length <= 20)
+  assert.ok(enBlock.includes('omit `--slot`'))
+  assert.ok(enBlock.includes('distinct `--name'))
+  assert.ok(enBlock.includes('parallel_split'))
+  assert.ok(zhBlock.includes('不传 `--slot`'))
+  assert.ok(zhBlock.includes('--name'))
+  assert.ok(zhBlock.includes('parallel_split'))
+
+  const enMd = renderRoutingMarkdown(enCfg)
+  const zhMd = renderRoutingMarkdown(zhCfg)
+  assert.ok(enMd.includes('Rule 1 (Model Selection)'))
+  assert.ok(enMd.includes('Rule 2 (Concurrency)'))
+  assert.ok(enMd.includes('same active model'))
+  assert.ok(zhMd.includes('规则 1（选模型）'))
+  assert.ok(zhMd.includes('规则 2（并发路数）'))
+  assert.ok(zhMd.includes('同一当前命中模型'))
+})
+
+test('v2.4.1 stage-dispatch.py hardening: deploy no-auto-retry, privacy=secret, concurrent 9+2 & 8+3 atomic ledger, symlink lock fail-closed, and SECRET_REDACT_RE', () => {
+  const scriptPath = path.resolve(process.cwd(), 'bin', 'stage-dispatch.py')
+  const pyCheck = `
+import concurrent.futures, importlib.util, json, os, stat, subprocess, sys, tempfile, time
+
+script_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("stage_dispatch_v241", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. SECRET_REDACT_RE preserves risk- / task- prefixes while still redacting true sk- secrets
+assert mod._redact_detail("risk-0123456789 task-0123456789") == "risk-0123456789 task-0123456789"
+fake_sk = "-".join(["sk", "realtestkey12345"])
+assert "[REDACTED]" in mod._redact_detail(f"key {fake_sk}") and fake_sk not in mod._redact_detail(f"key {fake_sk}")
+
+with tempfile.TemporaryDirectory() as td:
+    spec_file = os.path.join(td, "spec.md")
+    with open(spec_file, "w", encoding="utf-8") as fh:
+        fh.write("# Test spec\\n")
+    repo_dir = os.path.join(td, "repo")
+    os.makedirs(repo_dir)
+
+    cfg_path = os.path.join(td, "routing.json")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "plan": {"models": [{"model": "opencode/workbuddy/model-plan", "effort": "high"}, {"model": "codex/gpt-5", "effort": "high"}]},
+                "build": {"models": [{"model": "antigravity/gemini-2.5-pro", "effort": "xhigh"}, {"model": "codex/gpt-5", "effort": "high"}]},
+                "review": {"models": [{"model": "codex/gpt-5", "effort": "medium"}, {"model": "claude/claude-opus-4", "effort": "high"}]},
+                "ops": {"models": [{"model": "antigravity/gemini-2.5-flash", "effort": "medium"}, {"model": "codex/gpt-5", "effort": "low"}]},
+            },
+            "dispatch": {},
+        }, fh)
+
+    def make_env(orca_cmd, oc_cmd=None, runs_sub="runs", log_name="dispatch.log", extra=None):
+        env = {
+            **os.environ,
+            "ORCA_CLI_COMMAND": orca_cmd,
+            "ORCA_MODEL_ROUTING_JSON": cfg_path,
+            "STAGE_DISPATCH_RUNS_DIR": os.path.join(td, runs_sub),
+            "STAGE_DISPATCH_LOG": os.path.join(td, log_name),
+            "STAGE_DISPATCH_START_TIMEOUT": "0.6",
+        }
+        if oc_cmd:
+            env["OPENCODE_CLI_COMMAND"] = oc_cmd
+        if extra:
+            env.update(extra)
+        return env
+
+    # 2. Four-stage --dry-run succeeds cleanly
+    for st in ("plan", "build", "review", "ops"):
+        p_dry = subprocess.run(
+            [sys.executable, "-B", script_path, "--stage", st, "--spec-file", "spec.md", "--repo", repo_dir, "--dry-run", "--json"],
+            cwd=td, capture_output=True, text=True, env=make_env("orca"), check=True,
+        )
+        dry_obj = json.loads(p_dry.stdout)
+        assert dry_obj["dryRun"] is True and dry_obj["stage"] == st and len(dry_obj["plan"]) == 2
+
+    # 3. Path traversal --task-id rejection (exit 2)
+    for bad_id in ("../escape", "a/b", "bad slug", "..", "a" * 65):
+        p_bad = subprocess.run(
+            [sys.executable, "-B", script_path, "--stage", "ops", "--spec-file", spec_file, "--task-id", bad_id, "--dry-run"],
+            cwd=td, capture_output=True, text=True, env=make_env("orca"),
+        )
+        assert p_bad.returncode == 2, f"expected rc=2 for bad task-id {bad_id}, got {p_bad.returncode}"
+
+    # 4. --privacy secret blocks workbuddy/sub2api relays and fails closed when all blocked
+    relay_cfg = os.path.join(td, "relay-only.json")
+    with open(relay_cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "ops": {"models": [
+                    {"model": "opencode/workbuddy/model-a", "effort": "medium"},
+                    {"model": "opencode/sub2api/model-b", "effort": "high"},
+                ]}
+            },
+            "dispatch": {},
+        }, fh)
+    p_priv_all = subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "ops", "--spec-file", spec_file, "--privacy", "secret", "--dry-run", "--json"],
+        cwd=td, capture_output=True, text=True,
+        env={**make_env("orca"), "ORCA_MODEL_ROUTING_JSON": relay_cfg},
+    )
+    assert p_priv_all.returncode == 1
+    priv_all_obj = json.loads(p_priv_all.stdout)
+    assert priv_all_obj["blocked"] is True
+    assert "privacy_blocked" in priv_all_obj["blockReason"]
+
+    # Mixed pool: secret skips workbuddy (#1) and plans official codex (#2)
+    p_priv_mix = subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "plan", "--spec-file", spec_file, "--repo", repo_dir, "--privacy", "secret", "--dry-run", "--json"],
+        cwd=td, capture_output=True, text=True, env=make_env("orca"), check=True,
+    )
+    mix_plan = json.loads(p_priv_mix.stdout)["plan"]
+    assert mix_plan[0].get("skipped") is True and mix_plan[0].get("reason") == "privacy_blocked"
+    assert not mix_plan[1].get("skipped") and mix_plan[1]["model"] == "codex/gpt-5"
+
+    # Live failover under privacy=secret: official #1 fails, relay #2 (workbuddy/sub2api) MUST be blocked on failover
+    priv_failover_cfg = os.path.join(td, "priv-failover.json")
+    with open(priv_failover_cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "ops": {"models": [
+                    {"model": "codex/gpt-5", "effort": "high"},
+                    {"model": "opencode/workbuddy/model-relay", "effort": "high"},
+                    {"model": "opencode/sub2api/model-relay-2", "effort": "high"},
+                ]}
+            },
+            "dispatch": {},
+        }, fh)
+    oc_should_not_run = os.path.join(td, "oc-must-not-run.txt")
+    fake_oc_guard = os.path.join(td, "fake-oc-guard.py")
+    with open(fake_oc_guard, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\n"
+            f"with open({oc_should_not_run!r}, 'a', encoding='utf-8') as _fh:\\n"
+            "    _fh.write('RAN' + chr(10))\\n"
+        )
+    os.chmod(fake_oc_guard, 0o755)
+    fake_orca_fail_1 = os.path.join(td, "fake-orca-fail-1.py")
+    with open(fake_orca_fail_1, "w", encoding="utf-8") as fh:
+        fh.write(f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ['account', 'list']:
+    print(json.dumps({{'ok': True, 'result': {{'rateLimits': {{}}}}}}))
+elif 'worker-start' in args:
+    print(json.dumps({{'ok': False, 'error': {{'code': 'RATE_LIMITED', 'message': '429 rate limit'}}}}))
+""")
+    os.chmod(fake_orca_fail_1, 0o755)
+    p_priv_fo = subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "ops", "--privacy", "secret", "--spec-file", spec_file, "--in", repo_dir, "--worktree", "current", "--json"],
+        cwd=td, capture_output=True, text=True,
+        env={**make_env(fake_orca_fail_1, oc_cmd=fake_oc_guard, runs_sub="runs-priv-fo", log_name="log-priv-fo.log"), "ORCA_MODEL_ROUTING_JSON": priv_failover_cfg},
+    )
+    assert p_priv_fo.returncode == 1
+    assert not os.path.exists(oc_should_not_run), "privacy=secret must never fail over to third-party relay"
+    fo_res = json.loads(p_priv_fo.stdout)
+    assert [a["kind"] for a in fo_res["attempts"]] == ["quota", "privacy_blocked", "privacy_blocked"]
+
+    # 5. --mode deploy forbids auto-retry across hang timeout, non-JSON, missing dispatchId, ok=false, exit 1, 429, stall
+    def run_deploy_orca_case(case_name, orca_body):
+        counter_file = os.path.join(td, f"calls-{case_name}.txt")
+        fake_orca = os.path.join(td, f"fake-orca-{case_name}.py")
+        with open(fake_orca, "w", encoding="utf-8") as fh:
+            fh.write(f"#!{sys.executable}\\nimport json, sys, time\\nargs = sys.argv[1:]\\n" + orca_body.replace("__COUNTER__", repr(counter_file)))
+        os.chmod(fake_orca, 0o755)
+        log_name = f"log-{case_name}.log"
+        p = subprocess.run(
+            [sys.executable, "-B", script_path, "--stage", "ops", "--mode", "deploy", "--spec-file", spec_file, "--worktree", "current", "--poll", "0.02", "--timeout", "1.5", "--json"],
+            cwd=td, capture_output=True, text=True,
+            env=make_env(fake_orca, runs_sub=f"runs-{case_name}", log_name=log_name),
+        )
+        assert p.returncode == 1, f"{case_name}: expected rc=1, got {p.returncode}, stderr={p.stderr}"
+        call_lines = open(counter_file, encoding="utf-8").read().strip().splitlines() if os.path.exists(counter_file) else []
+        assert len(call_lines) == 1, f"{case_name}: expected exactly 1 worker-start call, got {len(call_lines)}"
+        res = json.loads(p.stdout)
+        assert res["ok"] is False and res.get("blocked") is True
+        assert "deploy_no_auto_retry" in res.get("blockReason", "")
+        assert len(res["attempts"]) == 1 and res["attempts"][0]["kind"] == "deploy_no_auto_retry"
+        log_obj = json.loads(open(os.path.join(td, log_name), encoding="utf-8").read().strip().splitlines()[-1])
+        assert log_obj["attempts"][0]["detail"] == "deploy_no_auto_retry"
+
+    run_deploy_orca_case("hang", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    time.sleep(10)
+""")
+    run_deploy_orca_case("nonjson", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    print('NOT VALID JSON AT ALL')
+""")
+    run_deploy_orca_case("missing_id", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    print(json.dumps({'ok': True, 'result': {}}))
+""")
+    run_deploy_orca_case("ok_false", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    print(json.dumps({'ok': False, 'error': {'code': 'LAUNCH_ERR', 'message': 'rejected'}}))
+""")
+    run_deploy_orca_case("exit1", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    print(json.dumps({'ok': True, 'result': {'dispatchId': 'disp_dep_1'}}))
+elif 'worker-show' in args:
+    print(json.dumps({'ok': True, 'result': {'state': 'failed', 'liveness': 'exited'}}))
+elif 'worker-read' in args:
+    print(json.dumps({'ok': True, 'result': {'messages': [{'text': 'deploy exited 1'}]}}))
+""")
+    run_deploy_orca_case("http429", """
+if args[:2] == ['account', 'list']:
+    print(json.dumps({'ok': True, 'result': {'rateLimits': {}}}))
+elif 'worker-start' in args:
+    with open(__COUNTER__, 'a', encoding='utf-8') as _fh:
+        _fh.write('start' + chr(10))
+        _fh.flush()
+    print(json.dumps({'ok': True, 'result': {'dispatchId': 'disp_dep_429'}}))
+elif 'worker-show' in args:
+    print(json.dumps({'ok': True, 'result': {'state': 'failed', 'liveness': 'exited'}}))
+elif 'worker-read' in args:
+    print(json.dumps({'ok': True, 'result': {'messages': [{'text': 'HTTP 429 Too Many Requests'}]}}))
+""")
+
+    # Uncaught exception in --mode deploy -> 1 call, exit 1, deploy_no_auto_retry
+    import contextlib, io
+    from unittest import mock
+    exc_calls = []
+    def boom_orca(*a, **kw):
+        exc_calls.append(1)
+        raise RuntimeError("boom during deploy")
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with (
+        mock.patch.object(mod, "ROUTING_PATH", mod.Path(cfg_path)),
+        mock.patch.object(mod, "LOG_PATH", mod.Path(os.path.join(td, "log-exc.log"))),
+        mock.patch.object(mod, "RUNS_DIR", mod.Path(os.path.join(td, "runs-exc"))),
+        mock.patch.object(mod, "_orca_json", return_value={"ok": True, "result": {"rateLimits": {}}}),
+        mock.patch.object(mod, "_run_orca_target", side_effect=boom_orca),
+        mock.patch.object(sys, "argv", ["stage-dispatch.py", "--stage", "ops", "--mode", "deploy", "--spec-file", spec_file, "--worktree", "current", "--json"]),
+        contextlib.redirect_stdout(out_buf),
+        contextlib.redirect_stderr(err_buf),
+    ):
+        rc_exc = mod.main()
+    assert rc_exc == 1 and len(exc_calls) == 1
+    res_exc = json.loads(out_buf.getvalue())
+    assert res_exc["blocked"] is True and res_exc["attempts"][0]["kind"] == "deploy_no_auto_retry"
+    log_exc = json.loads(open(os.path.join(td, "log-exc.log"), encoding="utf-8").read().strip().splitlines()[-1])
+    assert log_exc["attempts"][0]["detail"] == "deploy_no_auto_retry"
+
+    # OpenCode stall in --mode deploy -> 1 call, exit 1, deploy_no_auto_retry
+    oc_stall_cfg = os.path.join(td, "oc-deploy.json")
+    with open(oc_stall_cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "stages": {
+                "ops": {"models": [
+                    {"model": "opencode/provider-a/model-1", "effort": "medium"},
+                    {"model": "opencode/provider-a/model-2", "effort": "medium"},
+                ]}
+            },
+            "dispatch": {},
+        }, fh)
+    oc_stall_counter = os.path.join(td, "calls-oc-stall.txt")
+    fake_oc_stall = os.path.join(td, "fake-oc-stall.py")
+    with open(fake_oc_stall, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\nimport sys, time\\n"
+            f"with open({oc_stall_counter!r}, 'a', encoding='utf-8') as _fh:\\n"
+            "    _fh.write('oc' + chr(10))\\n    _fh.flush()\\n"
+            "print('starting', flush=True)\\n"
+            "time.sleep(10)\\n"
+        )
+    os.chmod(fake_oc_stall, 0o755)
+    fake_orca_ok_limits = os.path.join(td, "fake-orca-limits.py")
+    with open(fake_orca_ok_limits, "w", encoding="utf-8") as fh:
+        fh.write(f"#!{sys.executable}\\nimport json\\nprint(json.dumps({{'ok': True, 'result': {{'rateLimits': {{}}}}}}))\\n")
+    os.chmod(fake_orca_ok_limits, 0o755)
+    p_oc_stall = subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "ops", "--mode", "deploy", "--spec-file", spec_file, "--in", repo_dir, "--stall-timeout", "0.5", "--timeout", "4.0", "--json"],
+        cwd=td, capture_output=True, text=True,
+        env={**make_env(fake_orca_ok_limits, oc_cmd=fake_oc_stall, runs_sub="runs-oc-stall", log_name="log-oc-stall.log"), "ORCA_MODEL_ROUTING_JSON": oc_stall_cfg},
+    )
+    assert p_oc_stall.returncode == 1
+    assert len(open(oc_stall_counter, encoding="utf-8").read().strip().splitlines()) == 1
+    assert json.loads(p_oc_stall.stdout)["attempts"][0]["kind"] == "deploy_no_auto_retry"
+
+    # 6. --mode write + --worktree current warns mode_warning=dirty_workspace_possible on failover
+    fake_orca_dirty = os.path.join(td, "fake-orca-dirty.py")
+    with open(fake_orca_dirty, "w", encoding="utf-8") as fh:
+        fh.write(f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ['account', 'list']:
+    print(json.dumps({{'ok': True, 'result': {{'rateLimits': {{}}}}}}))
+elif 'worker-start' in args:
+    model = args[args.index('--model') + 1]
+    print(json.dumps({{'ok': True, 'result': {{'dispatchId': f'disp-{{model}}'}}}}))
+elif 'worker-show' in args:
+    did = args[args.index('--dispatch') + 1]
+    if 'gemini' in did:
+        print(json.dumps({{'ok': True, 'result': {{'state': 'failed', 'liveness': 'exited'}}}}))
+    else:
+        print(json.dumps({{'ok': True, 'result': {{'state': 'succeeded', 'liveness': 'exited'}}}}))
+elif 'worker-read' in args:
+    print(json.dumps({{'ok': True, 'result': {{'messages': [{{'text': 'HTTP 429 Too Many Requests'}}]}}}}))
+""")
+    os.chmod(fake_orca_dirty, 0o755)
+    p_dirty = subprocess.run(
+        [sys.executable, "-B", script_path, "--stage", "ops", "--mode", "write", "--worktree", "current", "--spec-file", spec_file, "--poll", "0.02", "--json"],
+        cwd=td, capture_output=True, text=True,
+        env=make_env(fake_orca_dirty, runs_sub="runs-dirty", log_name="log-dirty.log"),
+        check=True,
+    )
+    dirty_res = json.loads(p_dirty.stdout)
+    assert dirty_res["ok"] is True and dirty_res.get("mode_warning") == "dirty_workspace_possible"
+
+    # 7. Concurrent ledger tests: 9+2 (1 allowed, 1 rejected, 10 entries, 0o600) and 8+3 (2 allowed, 1 rejected, 10 entries, zero lost updates)
+    fake_orca_slow_ok = os.path.join(td, "fake-orca-slow-ok.py")
+    with open(fake_orca_slow_ok, "w", encoding="utf-8") as fh:
+        fh.write(f"""#!{sys.executable}
+import json, sys, time
+args = sys.argv[1:]
+if args[:2] == ['account', 'list']:
+    print(json.dumps({{'ok': True, 'result': {{'rateLimits': {{}}}}}}))
+elif 'worker-start' in args:
+    time.sleep(0.15)
+    print(json.dumps({{'ok': True, 'result': {{'dispatchId': 'disp_ok'}}}}))
+elif 'worker-show' in args:
+    print(json.dumps({{'ok': True, 'result': {{'state': 'succeeded', 'liveness': 'exited'}}}}))
+""")
+    os.chmod(fake_orca_slow_ok, 0o755)
+
+    def seed_ledger(runs_sub, slug, initial_round):
+        rdir = os.path.join(td, runs_sub)
+        os.makedirs(rdir, exist_ok=True)
+        lpath = os.path.join(rdir, f"ledger-{slug}.json")
+        hist = [{"at": "2026-12-22T00:00:00Z", "stage": "ops", "round": i + 1, "model": "codex/gpt-5", "ok": True, "detail": "ok"} for i in range(initial_round)]
+        with open(lpath, "w", encoding="utf-8") as fh:
+            json.dump({"taskId": slug, "stage": "ops", "round": initial_round, "history": hist, "acceptedRisks": []}, fh)
+        os.chmod(lpath, 0o600)
+        return rdir, lpath
+
+    def launch_task(runs_sub, slug, risk_label):
+        return subprocess.run(
+            [sys.executable, "-B", script_path, "--stage", "ops", "--spec-file", spec_file, "--worktree", "current", "--task-id", slug, "--accept-risk", risk_label, "--poll", "0.02", "--json"],
+            cwd=td, capture_output=True, text=True,
+            env=make_env(fake_orca_slow_ok, runs_sub=runs_sub, log_name=f"log-{slug}.log"),
+        )
+
+    # 9+2 concurrent
+    _, lpath_9 = seed_ledger("runs-9plus2", "task-9plus2", 9)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool_ex:
+        futs_9 = [pool_ex.submit(launch_task, "runs-9plus2", "task-9plus2", f"risk-9-{i}") for i in range(2)]
+        res_9 = [f.result() for f in futs_9]
+    rcs_9 = sorted(r.returncode for r in res_9)
+    assert rcs_9 == [0, 1], f"9+2 expected [0, 1], got {rcs_9}"
+    rejected_9 = [json.loads(r.stdout) for r in res_9 if r.returncode == 1][0]
+    assert rejected_9["blockReason"] == "round_limit_exceeded"
+    ledger_9 = json.loads(open(lpath_9, encoding="utf-8").read())
+    assert ledger_9["round"] == 10 and len(ledger_9["history"]) == 10
+    assert all(item.get("status") != "running" for item in ledger_9["history"])
+    assert stat.S_IMODE(os.stat(lpath_9).st_mode) == 0o600
+
+    # 8+3 concurrent
+    _, lpath_8 = seed_ledger("runs-8plus3", "task-8plus3", 8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool_ex:
+        futs_8 = [pool_ex.submit(launch_task, "runs-8plus3", "task-8plus3", f"risk-8-{i}") for i in range(3)]
+        res_8 = [f.result() for f in futs_8]
+    rcs_8 = sorted(r.returncode for r in res_8)
+    assert rcs_8 == [0, 0, 1], f"8+3 expected [0, 0, 1], got {rcs_8}"
+    ledger_8 = json.loads(open(lpath_8, encoding="utf-8").read())
+    assert ledger_8["round"] == 10 and len(ledger_8["history"]) == 10
+    assert all(item.get("status") != "running" and item.get("ok") is True for item in ledger_8["history"])
+    assert stat.S_IMODE(os.stat(lpath_8).st_mode) == 0o600
+
+    # 8. Symlink lock fail-closed
+    rdir_sym = os.path.join(td, "runs-symlink")
+    os.makedirs(rdir_sym, exist_ok=True)
+    decoy = os.path.join(td, "decoy.lock")
+    open(decoy, "w", encoding="utf-8").write("x")
+    os.symlink(decoy, os.path.join(rdir_sym, ".ledger-sym-task.lock"))
+    p_sym = launch_task("runs-symlink", "sym-task", "risk-sym")
+    assert p_sym.returncode == 1
+    sym_obj = json.loads(p_sym.stdout)
+    assert sym_obj["blocked"] is True and sym_obj["blockReason"] == "ledger_lock_failed"
+
+print("PY_STAGE_DISPATCH_V241_OK")
+`
+  const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {
+    encoding: 'utf8',
+    timeout: 30_000
+  })
+  assert.ok(out.includes('PY_STAGE_DISPATCH_V241_OK'))
 })

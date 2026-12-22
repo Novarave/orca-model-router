@@ -1,4 +1,4 @@
-// `orca plugin check` scenarios for novarave.model-router (v2.4.0):
+// `orca plugin check` scenarios for novarave.model-router (v2.4.1):
 // Covers blank_en, blank_zh, configured_en, and configured_zh.
 import type { JsonValue } from 'orca'
 import { defineCheck } from 'orca/testing'

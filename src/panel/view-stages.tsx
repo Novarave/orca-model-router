@@ -23,6 +23,7 @@ import {
 import {
   CUSTOM_MODEL_SENTINEL,
   MAX_MODELS_PER_STAGE,
+  PLUGIN_VERSION,
   STAGE_META,
   STAGE_ORDER,
   coerceEffortForModel,
@@ -243,8 +244,25 @@ export function renderPanelHeader(
   const quotaSummary = computeHeaderQuotaSummary(snapshot.diagnostics, locale)
   return (
     <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs">
+        <Box grow={true} minWidth={0}>
+          <Heading level={3}>{pickText(locale, 'Model Router', '多模型动态路由')}</Heading>
+        </Box>
+        <Box shrink={false} align="end">
+          <Badge tone="neutral">{`v${PLUGIN_VERSION}`}</Badge>
+        </Box>
+      </Row>
+      <Row gap="xs" align="center" wrap={true}>
+        <Text muted={true} size="xs">
+          {pickText(
+            locale,
+            'Global 4-stage multi-model pools ·',
+            '全局 4 阶段多模型池 · 跨项目通用 ·'
+          )}
+        </Text>
+        <RelativeTime at={snapshot.config.updatedAt} format="short" muted={true} />
+      </Row>
       <Row justify="between" align="center" gap="xs" wrap={true}>
-        <Heading level={3}>{pickText(locale, 'Model Router', '多模型动态路由')}</Heading>
         <Row gap="xs" align="center" wrap={true}>
           {quotaSummary ? (
             <Button
@@ -258,6 +276,8 @@ export function renderPanelHeader(
             </Button>
           ) : null}
           <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+        </Row>
+        <Row gap="xs" align="center">
           <Button
             size="xs"
             variant="outline"
@@ -277,16 +297,6 @@ export function renderPanelHeader(
             {pickText(locale, 'Refresh', '刷新')}
           </Button>
         </Row>
-      </Row>
-      <Row gap="xs" align="center" wrap={true}>
-        <Text muted={true} size="xs">
-          {pickText(
-            locale,
-            'Global 4-stage multi-model pools ·',
-            '全局 4 阶段多模型池 · 跨项目通用 ·'
-          )}
-        </Text>
-        <RelativeTime at={snapshot.config.updatedAt} format="short" muted={true} />
       </Row>
     </Stack>
   )

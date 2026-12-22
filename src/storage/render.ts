@@ -234,7 +234,7 @@ export function renderRoutingMarkdown(
       '',
       '## 2. 机器可执行派发命令速查表',
       '',
-      '- **统一自动兜底派发器（`stage-dispatch.py`，单路与并行拆分均推荐优先使用）**：`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'`（每次实时读取最新 `model-routing.json` 与档位映射，按池顺序失败自动顺延，绝不使用池外模型）。**并发/并行多路开发（② 默认最低并发 2 路，兜底同样遵循）**请分别加 `--slot <1|2|…> --name <worktree名> [--base-branch <分支>] [--task-title <标题>]` 启动（可用 `--dry-run` 预检）。',
+      '- **统一自动兜底派发器（`stage-dispatch.py`，单路与多路并发均优先使用）**：`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'`（每次实时读取最新 `model-routing.json` 与档位映射，按池顺序失败自动顺延，绝不使用池外模型）。**多路并发开发（② 默认同走当前命中模型最低并发 2 路，主用与兜底均遵循）**请默认各路**均不传 `--slot`**（避免提前把第 2 路拆给备用模型），分别传不同的 `--name <worktree名> [--base-branch <分支>] [--task-title <标题>]` 启动；仅当主动横向分摊不同模型（`parallel_split`）时才传 `--slot 1/2`（可用 `--dry-run` 预检）。',
       '- **OpenCode 渠道**：必须走 `opencode run --archived -m <provider>/<model>[#<effort>] --file \'/path/to/spec.md\' \'Execute the task described in the attached file.\'`（`effort` 为 `default` 时省略 `#<effort>` 后缀；`stage-dispatch.py` 自动显式绑定隔离工作目录、启用 `--auto` 与限流/假死顺延）；用于 ② 代码修改时须在独立 worktree 或严格隔离的文件边界内执行，避免与并行 Worker 污染同一工作区。',
       ...(showHermesCopy
         ? [
@@ -267,7 +267,7 @@ export function renderRoutingMarkdown(
       '',
       '- **标准交付闭环**：`① 需求与架构（双模型交叉/按风险分级） → ③ 审核与终审（先审方案） → ② 开发与修复 ⇄ ③ 审核与终审（交替迭代，仅 P0/P1 阻断，P2 及以下可忽略/列已知限制） → ④ 杂活与部署（定稿后部署上线）`。',
       '- **L3 编码前架构交叉盲审**：核心架构、安全设计或大版本改造在 ① 产出方案后、进入 ② 写代码前，先送 ③ 中与 ① 不同家族的模型做 1 轮只读架构盲审，前置消除高成本返工。',
-      `- **② 开发与修复并发硬规则（最低并发 2 路，主用与兜底均遵循）**：凡可无冲突拆分的开发/修复任务，默认**最低并发 2 路子 Agent**（\`--slot 1\` / \`--slot 2\` 等）同步开发（绝不低于 2 路）；开工前由 ① 冻结共享接口/数据结构并划分**互不重叠的文件/模块边界**，每个并发子 Agent（${showHermesCopy ? '含 OpenCode / Hermes 渠道' : '含 OpenCode 渠道'}）均在独立 worktree 或严格隔离的文件边界内执行、**禁止重复写同文件**，合入本地集成分支跑通全测后再送 ③ 审。若主用模型额度耗尽或熔断，顺延至备选/兜底模型后**兜底同样遵循最低并发 2 路子 Agent 规则**；仅当任务确为极小单文件、强依赖串行、无法无冲突拆分时，才允许单路并在汇报中说明原因。`,
+      `- **② 开发与修复并发硬规则（最低并发 2 路，主用与兜底均遵循）**：**规则 1（选模型）**：\`primary_fallback\`（主用+按序兜底）优先 \`#1\` 主用模型，\`#1\` 无额度/限流/熔断后再按序顺延 \`#2\` → \`#3\`。**规则 2（并发路数）**：凡可无冲突拆分的开发/修复任务，无论当前命中的是主用 \`#1\` 还是兜底 \`#2\`/\`#3\`，都必须使用**该同一当前命中模型**按**最低并发 2 路子 Agent**同步开发与修复（**兜底同样遵循最低并发 2 路**，绝不低于 2 路）；默认各路**均不传 \`--slot\`**（避免误传 \`--slot 2\` 提前把第 2 路派给备用模型），分别传不同的 \`--name <worktree名>\` 启动，仅当主动需要横向分摊不同模型（\`parallel_split\`）时才传 \`--slot 1/2\`。开工前由 ① 冻结共享接口/数据结构并划分**互不重叠的文件/模块边界**，每个并发子 Agent（${showHermesCopy ? '含 OpenCode / Hermes 渠道' : '含 OpenCode 渠道'}）均在独立 worktree 或严格隔离的文件边界内执行、**禁止重复写同文件**，合入本地集成分支跑通全测后再送 ③ 审；仅当任务确为极小单文件、强依赖串行、无法无冲突拆分时，才允许单路并在汇报中说明原因。`,
       '- **疑难与反复 Bug 根因前置**：常规 Bug 由 ② 修复并补回归测试；若 1 轮修复未果或根因不明，**禁止 ② 盲猜试错**，先由 ④ 压缩日志再交 ③ 只读定位根因（给出文件行号与最小修法），随后由 ② 定向修复。',
       '- **仅因真实 P0/P1 打回（防 fuzz 空转）**：③ 审核**仅在发现真实使用可触发的阻塞性 P0/P1 缺陷时**打回 ② 返工；刻意构造的畸形输入与对抗性 fuzz 样例一律降级为 P2 / 已知限制（Known Limitations），**严禁阻断交付**。',
       reviewCopy.mergeRuleBullet,
@@ -312,7 +312,7 @@ export function renderRoutingMarkdown(
     '',
     '## 2. Executable Dispatch Command Reference',
     '',
-    '- **Unified Failover Runner (`stage-dispatch.py`, recommended for single & parallel dispatch)**: `python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'` (reads live `model-routing.json` and effort mapping, fails over strictly within the stage pool, never invokes out-of-pool models). For **concurrent/parallel Build (default min 2 concurrent sub-agents, fallback follows the same rule)**, add `--slot <1|2|...> --name <worktree> [--base-branch <branch>] [--task-title <title>]` (preview with `--dry-run`).',
+    '- **Unified Failover Runner (`stage-dispatch.py`, preferred for single & concurrent dispatch)**: `python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file \'/path/to/spec.md\' --repo \'<repo>\'` (reads live `model-routing.json` and effort mapping, fails over strictly within the stage pool, never invokes out-of-pool models). For **concurrent Build (default min 2 concurrent sub-agents on the same active model, both primary and fallback)**, omit `--slot` on each worker (so worker #2 is not prematurely diverted to a fallback model) and pass distinct `--name <worktree> [--base-branch <branch>] [--task-title <title>]`; pass `--slot 1/2` only when intentionally splitting across different models in `parallel_split` (preview with `--dry-run`).',
     '- **OpenCode Channel**: Always run `opencode run --archived -m <provider>/<model>[#<effort>] --file \'/path/to/spec.md\' \'Execute the task described in the attached file.\'` (omit `#<effort>` when `effort` is `default`; `stage-dispatch.py` binds an isolated working directory, passes `--auto`, and handles 0s quota/stall failover). Execute code edits in an isolated worktree or non-overlapping file boundary to avoid conflicting with parallel workers.',
     ...(showHermesCopy
       ? [
@@ -345,7 +345,7 @@ export function renderRoutingMarkdown(
     '',
     '- **Standard Delivery Closed Loop**: `1. Plan & Architect (dual-model cross-collab / risk-tiered) -> 3. Review & Gate (audit plan first) -> 2. Build & Fix <-> 3. Review & Gate (iterate on real P0/P1 only; P2 and below non-blocking / Known Limitations) -> 4. Ops & Deploy (deploy after sign-off)`.',
     '- **L3 Pre-Code Cross-Family Architecture Blind Review**: Before entering Build on L3 architecture/security/major changes, send the plan to a cross-family reviewer in Stage 3 for a read-only audit.',
-    `- **Stage 2 Build Concurrency Rule (Min 2 Concurrent Sub-Agents, Primary & Fallback)**: For any conflict-free splittable Build/Fix task, run **at least 2 concurrent sub-agents** (\`--slot 1\` / \`--slot 2\`, etc.) in parallel. Freeze shared contracts in Plan and partition **non-overlapping file/module boundaries**; run each concurrent worker (${showHermesCopy ? 'including OpenCode / Hermes channels' : 'including OpenCode channel'}) in an isolated worktree or strict file boundary — **never edit the same file concurrently** — then merge and pass tests locally before Stage 3 review. If the primary model hits quota or trips a circuit breaker, **fallback models follow the same min-2 concurrent sub-agent rule**. Single-worker execution is allowed only for tiny single-file or strictly serial tasks with a stated reason.`,
+    `- **Stage 2 Build Concurrency Rule (Min 2 Concurrent Sub-Agents on Same Active Model, Primary & Fallback)**: **Rule 1 (Model Selection)**: \`primary_fallback\` always prefers \`#1\` primary and fails over in order \`#2\` -> \`#3\` only on quota exhaustion, rate limits, or circuit-breaker trips. **Rule 2 (Concurrency)**: For any conflict-free splittable Build/Fix task — whether running on primary \`#1\` or fallback \`#2\`/\`#3\` — run **at least 2 concurrent sub-agents on the same active model** (**fallback follows the same min-2 concurrency rule**). Omit \`--slot\` by default (avoiding premature spillover to backup models) and pass distinct \`--name <worktree>\` per worker; pass \`--slot 1/2\` only when intentionally splitting across different models (\`parallel_split\`). Freeze shared contracts in Plan and partition **non-overlapping file/module boundaries**; run each concurrent worker (${showHermesCopy ? 'including OpenCode / Hermes channels' : 'including OpenCode channel'}) in an isolated worktree or strict file boundary — **never edit the same file concurrently** — then merge and pass tests locally before Stage 3 review. Single-worker execution is allowed only for tiny single-file or strictly serial tasks with a stated reason.`,
     '- **Root-Cause Before Retry**: If a bug is not fixed in 1 pass or root cause is unclear, stop Build guesswork — summarize logs in Ops and have Review perform read-only root-cause diagnosis first.',
     '- **Reject on Real P0/P1 Only (Anti-Fuzz Gate)**: Stage 3 only triggers rework for real-world triggerable P0/P1 defects; downgrade synthetic adversarial fuzz or contrived edge cases to P2 / Known Limitations without blocking delivery.',
     reviewCopy.mergeRuleBullet,
@@ -422,7 +422,7 @@ export function renderManagedRuleBlock(
       MANAGED_BLOCK_SIGNATURE,
       getManagedBlockHeader('zh'),
       '- 唯一真源：`~/.orca/model-routing.json`（完整手册：`~/.orca/model-routing.md`），跨项目全局生效。',
-      `- 派发规则（以 \`dispatch\` 为准）：优先走 \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\`（并发/并行加 \`--slot <1|2|…> --name <name>\`）；仅脚本不可用时手动走 ${manualCliClauseZh}（Antigravity \`xhigh/none/minimal/max\` 写 \`--model <model>-<effort>\` 并省略 \`--effort\`）；禁绕过且勿自派发。`,
+      `- 派发规则（以 \`dispatch\` 为准）：单路与多路并发优先 \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\`（默认多路并发不传 \`--slot\` 以同走当前命中模型，分别传不同 \`--name <worktree名>\`，仅横向分摊不同模型 \`parallel_split\` 传 \`--slot 1/2\`）；仅脚本不可用时手动走 ${manualCliClauseZh}（Antigravity \`xhigh/none/minimal/max\` 写 \`--model <model>-<effort>\` 并省略 \`--effort\`）；禁绕过且勿自派发。`,
       '- 4 阶段多模型池（#1 主用，后续按策略分流/兜底/双审）：',
       ...stageLines,
       `- 派发决策：L3 定案 ${l3LeadText}；开发→审核配对与并行分配见 \`~/.orca/model-routing.md\` §2.5。`,
@@ -439,7 +439,7 @@ export function renderManagedRuleBlock(
     MANAGED_BLOCK_SIGNATURE,
     getManagedBlockHeader('en'),
     '- Single source of truth: `~/.orca/model-routing.json` (full handbook: `~/.orca/model-routing.md`), active globally across projects.',
-    `- Dispatch (follow \`dispatch\`): Prefer \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\` (add \`--slot <1|2|...> --name <name>\` for concurrent/parallel splits); manual fallback only via ${manualCliClauseEn} (Antigravity \`xhigh/none/minimal/max\` uses \`--model <model>-<effort>\` without \`--effort\`); never bypass or self-dispatch.`,
+    `- Dispatch (follow \`dispatch\`): Prefer \`python3 <plugin-dir>/bin/stage-dispatch.py --stage <stage> --spec-file '/path/to/spec.md' --repo '<repo>'\` (omit \`--slot\` and pass distinct \`--name <worktree>\` for same-model concurrency; pass \`--slot 1/2\` only for \`parallel_split\` across different models); manual fallback only via ${manualCliClauseEn} (Antigravity \`xhigh/none/minimal/max\` uses \`--model <model>-<effort>\` without \`--effort\`); never bypass or self-dispatch.`,
     '- 4-Stage Model Pools (#1 primary; subsequent entries follow stage strategy):',
     ...stageLines,
     `- Dispatch Decisions: L3 Plan lead ${l3LeadText}; see \`~/.orca/model-routing.md\` §2.5 for full Build->Review pairings.`,

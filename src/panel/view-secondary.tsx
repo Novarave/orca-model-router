@@ -66,6 +66,52 @@ import { renderFeedbackCallouts, renderRemoveManagedBlocksControls } from './vie
 
 const SIMULATOR_LABEL_COL_WIDTH = 64
 
+export const QUOTA_STALE_THRESHOLD_MS = 30 * 60 * 1000
+
+export function isQuotaSnapshotStale(
+  updatedAt: number | null | undefined,
+  nowMs: number,
+  status?: ProviderQuotaInfo['status']
+): boolean {
+  if (status === 'unavailable' || status === 'unconfigured') {
+    return false
+  }
+  if (
+    typeof updatedAt !== 'number' ||
+    !Number.isSafeInteger(updatedAt) ||
+    updatedAt <= 0 ||
+    typeof nowMs !== 'number' ||
+    !Number.isFinite(nowMs)
+  ) {
+    return false
+  }
+  return nowMs - updatedAt > QUOTA_STALE_THRESHOLD_MS
+}
+
+export function formatStaleAgeText(
+  updatedAt: number,
+  nowMs: number,
+  locale: UiLocale = 'en'
+): string {
+  const deltaMs = nowMs - updatedAt
+  if (!Number.isFinite(deltaMs) || deltaMs <= 0) {
+    return pickText(locale, 'just now', '刚刚')
+  }
+  const MINUTE_MS = 60_000
+  const HOUR_MS = 60 * MINUTE_MS
+  const DAY_MS = 24 * HOUR_MS
+  if (deltaMs >= DAY_MS) {
+    const days = Math.floor(deltaMs / DAY_MS)
+    return pickText(locale, `${days}d ago`, `${days} 天前`)
+  }
+  if (deltaMs >= HOUR_MS) {
+    const hours = Math.floor(deltaMs / HOUR_MS)
+    return pickText(locale, `${hours}h ago`, `${hours} 小时前`)
+  }
+  const mins = Math.max(1, Math.floor(deltaMs / MINUTE_MS))
+  return pickText(locale, `${mins}m ago`, `${mins} 分钟前`)
+}
+
 function getQuotaPlanColWidth(locale: UiLocale): number {
   return locale === 'zh' ? 56 : 60
 }
@@ -237,6 +283,11 @@ function renderOrcaProviderQuotaCard(
     provider.status === 'rate_limited' ||
     windows.some(({ win }) => win.remainingPercent <= 0) ||
     provider.buckets.some((bucket) => bucket.remainingPercent <= 0)
+  const isStale = isQuotaSnapshotStale(provider.updatedAt, nowMs, provider.status)
+  const staleAgeText =
+    isStale && typeof provider.updatedAt === 'number'
+      ? formatStaleAgeText(provider.updatedAt, nowMs, locale)
+      : null
 
   return (
     <Box
@@ -263,6 +314,19 @@ function renderOrcaProviderQuotaCard(
           </Box>
         </Box>
       </Row>
+
+      {isStale && staleAgeText ? (
+        <Row gap="xs" align="center" wrap={true}>
+          <Badge tone="warning">{pickText(locale, 'May Be Stale', '可能已过期')}</Badge>
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              `Updated ${staleAgeText}; refresh in Orca account settings or restart Orca`,
+              `更新于 ${staleAgeText}，可在 Orca 账号设置刷新或重启 Orca`
+            )}
+          </Text>
+        </Row>
+      ) : null}
 
       {windows.length > 0 ? (
         <Stack gap="xs">

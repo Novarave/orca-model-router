@@ -256,7 +256,11 @@ function formatChatTabInfo(
   }
   if (!fullTitle && agent.linkedDispatchId) {
     const linked = workspace.dispatches.find((d) => d.dispatchId === agent.linkedDispatchId)
-    const safeSubject = redactSensitiveText(linked?.subjectSnippet, 64)
+    const rawLinkedTitle =
+      (linked ? readOptionalStringField(linked, 'taskTitle') : null) ??
+      linked?.subjectSnippet ??
+      null
+    const safeSubject = redactSensitiveText(rawLinkedTitle, 64)
     if (safeSubject) {
       fullTitle = cleanChatTitle(safeSubject)
     }
@@ -519,6 +523,125 @@ function isLiveChildDispatch(item: LiveDispatchRecord): boolean {
   )
 }
 
+function readOptionalStringField(record: unknown, key: string): string | null {
+  if (!record || typeof record !== 'object') return null
+  const value = (record as Record<string, unknown>)[key]
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function formatPlainModelSource(
+  source: string | null | undefined,
+  locale: UiLocale
+): string | null {
+  const lower = (source ?? '').trim().toLowerCase()
+  if (!lower) return null
+  if (lower === 'hermes-session') {
+    return pickText(locale, 'Hermes session', 'Hermes 会话')
+  }
+  if (
+    lower.includes('session') ||
+    lower.includes('db') ||
+    lower.includes('sqlite') ||
+    lower.includes('domain') ||
+    lower === 'orca' ||
+    lower === 'orca-cli' ||
+    lower === 'worktree-ps'
+  ) {
+    return pickText(locale, 'Orca session', 'Orca 会话')
+  }
+  if (lower === 'stage-dispatch') {
+    return pickText(locale, 'stage-dispatch', '流程派发')
+  }
+  if (lower === 'admitted' || lower === 'runtime') {
+    return pickText(locale, 'Runtime', '实际运行')
+  }
+  if (lower === 'configured' || lower === 'worker-list') {
+    return pickText(locale, 'Configured', '派发配置')
+  }
+  return null
+}
+
+function normalizeDisplayEffort(
+  model: string | null,
+  effort: string | null | undefined
+): string | null {
+  const trimmed = effort?.trim() ?? ''
+  if (!trimmed) return null
+  const lower = trimmed.toLowerCase()
+  if (lower === 'default') return null
+  if (model) {
+    const modelLower = model.trim().toLowerCase()
+    if (modelLower.endsWith(`-${lower}`) || modelLower.endsWith(`#${lower}`)) {
+      return null
+    }
+  }
+  return trimmed
+}
+
+function formatDispatchAgentLabel(
+  item: LiveDispatchRecord,
+  linkedAgent: LiveAgentSession | null | undefined,
+  locale: UiLocale
+): string | null {
+  const rawAgent =
+    readOptionalStringField(item, 'agent') ||
+    readOptionalStringField(item, 'agentType') ||
+    linkedAgent?.agentType?.trim() ||
+    null
+  if (!rawAgent) return null
+  const head = rawAgent.includes('/') ? rawAgent.split('/')[0]!.trim() : rawAgent
+  if (!head) return null
+  const label = plainAgentTypeLabel(head, locale)
+  if (!label || label === 'Unknown' || label === '未知') return null
+  return pickText(locale, `${label} task`, `${label} 任务`)
+}
+
+function formatDispatchTitle(
+  item: LiveDispatchRecord,
+  linkedAgent: LiveAgentSession | null | undefined,
+  workspaceDisplayName: string | null | undefined,
+  locale: UiLocale
+): string {
+  const rawTaskTitle = readOptionalStringField(item, 'taskTitle')
+  if (rawTaskTitle) {
+    const safe = redactSensitiveText(rawTaskTitle, 120)
+    if (safe) {
+      const cleaned = cleanChatTitle(safe)
+      if (cleaned) return cleaned
+    }
+  }
+  const safeSubject = redactSensitiveText(item.subjectSnippet, 120)
+  if (safeSubject) {
+    return safeSubject
+  }
+  const directConvName = readOptionalStringField(item, 'conversationName')
+  if (directConvName) {
+    const safe = redactSensitiveText(directConvName, 120)
+    if (safe) {
+      const cleaned = cleanChatTitle(safe)
+      if (cleaned) return cleaned
+    }
+  }
+  const linkedConvName = linkedAgent?.conversationName?.trim() ?? ''
+  if (linkedConvName) {
+    const wsNameLower = workspaceDisplayName?.trim().toLowerCase() ?? ''
+    if (!wsNameLower || linkedConvName.toLowerCase() !== wsNameLower) {
+      const safe = redactSensitiveText(linkedConvName, 120)
+      if (safe) {
+        const cleaned = cleanChatTitle(safe)
+        if (cleaned) return cleaned
+      }
+    }
+  }
+  const agentLabel = formatDispatchAgentLabel(item, linkedAgent, locale)
+  if (agentLabel) {
+    return agentLabel
+  }
+  return pickText(locale, 'Unnamed Task', '未命名任务')
+}
+
 function formatChildTaskLabel(
   item: LiveDispatchRecord,
   allWorkspaces: readonly LiveWorkspaceView[],
@@ -537,8 +660,28 @@ function formatChildTaskLabel(
       return base
     }
   }
+  const rawTaskTitle = readOptionalStringField(item, 'taskTitle')
+  if (rawTaskTitle) {
+    const safe = redactSensitiveText(rawTaskTitle, 120)
+    if (safe) {
+      const cleaned = cleanChatTitle(safe)
+      if (cleaned) return cleaned
+    }
+  }
+  const safeSubject = redactSensitiveText(item.subjectSnippet, 120)
+  if (safeSubject) {
+    return safeSubject
+  }
+  const directConvName = readOptionalStringField(item, 'conversationName')
+  if (directConvName) {
+    const safe = redactSensitiveText(directConvName, 120)
+    if (safe) {
+      const cleaned = cleanChatTitle(safe)
+      if (cleaned) return cleaned
+    }
+  }
   return (
-    redactSensitiveText(item.subjectSnippet, 120) ||
+    formatDispatchAgentLabel(item, null, locale) ??
     pickText(locale, 'Unnamed Subtask', '未命名子任务')
   )
 }
@@ -560,10 +703,31 @@ function renderModelCard(
   locale: UiLocale
 ): OrcaNode {
   const stageDispatchLine = formatStageDispatchLine(workspace, locale)
+  const linkedDispatch = selected?.linkedDispatchId
+    ? (workspace.dispatches.find((d) => d.dispatchId === selected.linkedDispatchId) ?? null)
+    : null
   const resolvedModel =
-    selected?.stageAssessment.matchedModel?.trim() || selected?.model?.trim() || null
+    selected?.stageAssessment.matchedModel?.trim() ||
+    selected?.model?.trim() ||
+    linkedDispatch?.stageAssessment.matchedModel?.trim() ||
+    linkedDispatch?.model?.trim() ||
+    null
+  const resolvedEffort = normalizeDisplayEffort(
+    resolvedModel,
+    readOptionalStringField(selected, 'effort') ||
+      selected?.stageAssessment.matchedEffort?.trim() ||
+      linkedDispatch?.effort?.trim() ||
+      null
+  )
+  const resolvedSource = formatPlainModelSource(
+    selected?.modelSource ?? linkedDispatch?.modelSource ?? null,
+    locale
+  )
   const resolvedStage =
-    selected?.stageAssessment.stage ?? workspace.activeStageAssessment.stage ?? null
+    selected?.stageAssessment.stage ??
+    linkedDispatch?.stageAssessment.stage ??
+    workspace.activeStageAssessment.stage ??
+    null
   const liveChildDispatches = workspace.dispatches.filter(
     (d) =>
       d.workspace !== null &&
@@ -582,17 +746,42 @@ function renderModelCard(
       <Stack gap="xs">
         {resolvedModel ? (
           <>
-            <Text size="xs" weight="medium">
-              {pickText(locale, `Model: ${resolvedModel}`, `模型：${resolvedModel}`)}
-            </Text>
-            {resolvedStage ? (
-              <Text size="xs" muted={true}>
-                {pickText(
-                  locale,
-                  `Stage: ${STAGE_PILL_LABEL.en[resolvedStage]}`,
-                  `阶段：${STAGE_PILL_LABEL.zh[resolvedStage]}`
-                )}
+            {resolvedEffort ? (
+              <Row gap="xs" align="center" wrap={true}>
+                <Text size="xs" weight="medium">
+                  {pickText(locale, `Model: ${resolvedModel}`, `模型：${resolvedModel}`)}
+                </Text>
+                <Text size="xs" muted={true}>
+                  {`· ${resolvedEffort}`}
+                </Text>
+              </Row>
+            ) : (
+              <Text size="xs" weight="medium">
+                {pickText(locale, `Model: ${resolvedModel}`, `模型：${resolvedModel}`)}
               </Text>
+            )}
+            {resolvedStage || resolvedSource ? (
+              <Row gap="xs" align="center" wrap={true}>
+                {resolvedStage ? (
+                  <Text size="xs" muted={true}>
+                    {pickText(
+                      locale,
+                      `Stage: ${STAGE_PILL_LABEL.en[resolvedStage]}`,
+                      `阶段：${STAGE_PILL_LABEL.zh[resolvedStage]}`
+                    )}
+                  </Text>
+                ) : null}
+                {resolvedStage && resolvedSource ? (
+                  <Text size="xs" muted={true}>
+                    ·
+                  </Text>
+                ) : null}
+                {resolvedSource ? (
+                  <Text size="xs" muted={true}>
+                    {pickText(locale, `Source: ${resolvedSource}`, `来源：${resolvedSource}`)}
+                  </Text>
+                ) : null}
+              </Row>
             ) : null}
           </>
         ) : latestDispatchModel ? (
@@ -633,11 +822,15 @@ function renderModelCard(
               const childLabel = formatChildTaskLabel(item, allWorkspaces, locale)
               const rawChildModel =
                 item.stageAssessment.matchedModel?.trim() || item.model?.trim() || null
-              const childEffort = item.effort?.trim() || null
-              const childModelText = rawChildModel
+              const shortChildModel = rawChildModel ? formatShortModelName(rawChildModel) : null
+              const childEffort = normalizeDisplayEffort(
+                shortChildModel,
+                item.effort?.trim() || item.stageAssessment.matchedEffort?.trim() || null
+              )
+              const childModelText = shortChildModel
                 ? childEffort
-                  ? `${formatShortModelName(rawChildModel)} · ${childEffort}`
-                  : formatShortModelName(rawChildModel)
+                  ? `${shortChildModel} · ${childEffort}`
+                  : shortChildModel
                 : pickText(locale, 'Model not recorded', '模型未记录')
               const stageLabel = item.stageAssessment.stage
                 ? STAGE_PILL_LABEL[locale][item.stageAssessment.stage]
@@ -681,6 +874,8 @@ function renderModelCard(
 
 function renderDispatchesCard(
   dispatches: readonly LiveDispatchRecord[],
+  agents: readonly LiveAgentSession[],
+  workspaceDisplayName: string | null | undefined,
   locale: UiLocale
 ): OrcaNode {
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
@@ -704,15 +899,28 @@ function renderDispatchesCard(
               verdictLabel ??
               plainDispatchState(item.state, item.liveness, item.waitingOnHuman, locale)
             const statusTone = formatDispatchStatusTone(statusText)
-            const titleText =
-              redactSensitiveText(item.subjectSnippet, 120) ||
-              pickText(locale, 'Unnamed Task', '未命名任务')
-            const modelText = item.model?.trim()
-              ? pickText(
-                  locale,
-                  `Model: ${formatShortModelName(item.model)}`,
-                  `用的模型：${formatShortModelName(item.model)}`
+            const linkedAgent =
+              agents.find((a) => a.linkedDispatchId === item.dispatchId) ?? null
+            const titleText = formatDispatchTitle(item, linkedAgent, workspaceDisplayName, locale)
+            const rawModel =
+              item.model?.trim() || item.stageAssessment.matchedModel?.trim() || null
+            const shortModel = rawModel ? formatShortModelName(rawModel) : null
+            const inProgress =
+              isLiveChildDispatch(item) || statusText === 'Running' || statusText === '进行中'
+            const dispatchEffort = inProgress
+              ? normalizeDisplayEffort(
+                  shortModel,
+                  item.effort?.trim() || item.stageAssessment.matchedEffort?.trim() || null
                 )
+              : null
+            const modelText = shortModel
+              ? dispatchEffort
+                ? pickText(
+                    locale,
+                    `Model: ${shortModel} · ${dispatchEffort}`,
+                    `用的模型：${shortModel} · ${dispatchEffort}`
+                  )
+                : pickText(locale, `Model: ${shortModel}`, `用的模型：${shortModel}`)
               : pickText(locale, 'Model: Not recorded', '用的模型：模型未记录')
 
             return (
@@ -1012,7 +1220,12 @@ export function renderLiveTab(params: {
             locale
           )}
           {renderModelCard(displayedWorkspace, selectedAgent, snapshot?.workspaces ?? [], locale)}
-          {renderDispatchesCard(displayedWorkspace.dispatches, locale)}
+          {renderDispatchesCard(
+            displayedWorkspace.dispatches,
+            displayedWorkspace.agents,
+            displayedWorkspace.displayName,
+            locale
+          )}
           {snapshot && scope === 'all'
             ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
             : null}
