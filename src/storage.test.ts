@@ -13,6 +13,8 @@ import {
   MANAGED_BLOCK_SIGNATURE,
   MANAGED_BLOCK_START,
   ModelRouterError,
+  clearAccountQuotaCache,
+  collectAccountQuotas,
   collectDiagnostics,
   createSingleFlightCache,
   discoverHermesConfigModels,
@@ -20,6 +22,7 @@ import {
   hasStrictSignedBlock,
   inspectMarkers,
   normalizeRoutingInput,
+  parseAgyUsageOutput,
   parseOrcaAccountListOutput,
   parseOrcaAgentModelsOutput,
   readFromDisk,
@@ -28,6 +31,8 @@ import {
   renderManagedRuleBlock,
   renderRoutingJson,
   renderRoutingMarkdown,
+  setAccountQuotaRunnerForTest,
+  setAgyUsageRunnerForTest,
   setBeforeBackupPublishHookForTest,
   syncToDisk,
   upsertManagedBlock,
@@ -779,11 +784,13 @@ assert out_rej["terminated"] is True
 assert out_rej["abortFailover"] is False
 
 # 8. Managed antigravityAccounts quota preflight fallback (active > selected > first)
+import time as _t_preflight
+fresh_ts_ms = int(_t_preflight.time() * 1000)
 managed_limits = {
     "antigravity": {"status": "unavailable", "buckets": []},
     "antigravityAccounts": [
-        {"active": False, "selected": True, "rateLimits": {"buckets": [{"group": "Gemini Models", "usedPercent": 10}]}},
-        {"active": True, "selected": False, "rateLimits": {"buckets": [{"group": "Gemini Models", "usedPercent": 100}]}},
+        {"active": False, "selected": True, "rateLimits": {"updatedAt": fresh_ts_ms, "buckets": [{"group": "Gemini Models", "usedPercent": 10}]}},
+        {"active": True, "selected": False, "rateLimits": {"updatedAt": fresh_ts_ms, "buckets": [{"group": "Gemini Models", "usedPercent": 100}]}},
     ],
 }
 assert mod._preflight_block("antigravity", "gemini-2.5-pro", managed_limits) is not None
@@ -1153,7 +1160,8 @@ test('v2.4.0 managed antigravityAccounts quota fallback picks active/selected/fi
   assert.equal(parsed.fetchState, 'ok')
   assert.equal(parsed.providers.length, 1)
   assert.equal(parsed.providers[0]!.providerKey, 'antigravity')
-  assert.equal(parsed.providers[0]!.status, 'rate_limited')
+  // Multi-group aggregation: Gemini Models is still available (10% used), so channel stays 'ok'
+  assert.equal(parsed.providers[0]!.status, 'ok')
   assert.equal(parsed.providers[0]!.session?.usedPercent, 10)
   assert.equal(parsed.providers[0]!.buckets.length, 2)
   const serialized = JSON.stringify(parsed)
@@ -1424,6 +1432,7 @@ with tempfile.TemporaryDirectory() as td:
         env = {
             **os.environ,
             "ORCA_CLI_COMMAND": orca_cmd,
+            "AGY_BIN": os.path.join(td, "no-agy-bin-offline-test"),
             "ORCA_MODEL_ROUTING_JSON": cfg_path,
             "STAGE_DISPATCH_RUNS_DIR": os.path.join(td, runs_sub),
             "STAGE_DISPATCH_LOG": os.path.join(td, log_name),
@@ -1781,4 +1790,516 @@ print("PY_STAGE_DISPATCH_V241_OK")
     timeout: 30_000
   })
   assert.ok(out.includes('PY_STAGE_DISPATCH_V241_OK'))
+})
+
+test('antigravityAccounts fallback optimization: empty top-level ok falls back and prefers concrete data over empty active', () => {
+  const now = 1797842400000
+
+  // 1) Top-level status='ok' with NO windows and NO buckets falls back to managed account with real data;
+  //    empty active entry must NOT shadow selected entry with concrete buckets.
+  const payload = JSON.stringify({
+    ok: true,
+    result: {
+      rateLimits: {
+        antigravity: {
+          provider: 'antigravity',
+          status: 'ok',
+          session: null,
+          weekly: null,
+          monthly: null,
+          buckets: []
+        },
+        antigravityAccounts: [
+          {
+            active: true,
+            selected: false,
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              session: null,
+              weekly: null,
+              buckets: []
+            }
+          },
+          {
+            active: false,
+            selected: true,
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              buckets: [{ group: 'Gemini Models', windowMinutes: 300, usedPercent: 22 }],
+              updatedAt: now - 30_000
+            }
+          }
+        ]
+      }
+    }
+  })
+
+  const parsed = parseOrcaAccountListOutput(payload, { now, locale: 'en' })
+  assert.equal(parsed.fetchState, 'ok')
+  assert.equal(parsed.providers.length, 1)
+  assert.equal(parsed.providers[0]!.buckets.length, 1)
+  assert.equal(parsed.providers[0]!.buckets[0]!.usedPercent, 22)
+
+  // 2) Both active & selected empty -> picks first managed account with concrete data
+  const payloadFirstData = JSON.stringify({
+    ok: true,
+    result: {
+      rateLimits: {
+        antigravity: { provider: 'antigravity', status: 'ok' },
+        antigravityAccounts: [
+          { active: true, selected: false, rateLimits: { provider: 'antigravity', status: 'ok' } },
+          { active: false, selected: true, rateLimits: { provider: 'antigravity', status: 'ok' } },
+          {
+            active: false,
+            selected: false,
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              weekly: { usedPercent: 45, windowMinutes: 10080 }
+            }
+          }
+        ]
+      }
+    }
+  })
+
+  const parsedFirst = parseOrcaAccountListOutput(payloadFirstData, { now, locale: 'en' })
+  assert.equal(parsedFirst.providers.length, 1)
+  assert.equal(parsedFirst.providers[0]!.weekly?.usedPercent, 45)
+})
+
+test('multi-model-group bucket status aggregation eliminates cross-bucket rate_limited pollution while preserving single-group behavior', () => {
+  const now = 1797842400000
+
+  // 1) Two groups: Claude/GPT 100% exhausted, Gemini still healthy -> status MUST be 'ok' (even if raw status='rate_limited')
+  const partialExhausted = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'rate_limited',
+            buckets: [
+              { group: 'Gemini Models', windowMinutes: 300, usedPercent: 10 },
+              { group: 'Gemini Models', windowMinutes: 10080, usedPercent: 34 },
+              { group: 'Claude and GPT models', windowMinutes: 10080, usedPercent: 100 }
+            ]
+          }
+        }
+      }
+    }),
+    { now, locale: 'en' }
+  )
+  assert.equal(partialExhausted.providers[0]!.status, 'ok')
+
+  // 2) Two groups: BOTH groups have at least one 100% bucket -> status MUST be 'rate_limited'
+  const allExhausted = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            buckets: [
+              { group: 'Gemini Models', windowMinutes: 300, usedPercent: 100 },
+              { group: 'Gemini Models', windowMinutes: 10080, usedPercent: 34 },
+              { group: 'Claude and GPT models', windowMinutes: 10080, usedPercent: 100 }
+            ]
+          }
+        }
+      }
+    }),
+    { now, locale: 'en' }
+  )
+  assert.equal(allExhausted.providers[0]!.status, 'rate_limited')
+
+  // 3) Group inferred from `·` label prefix when `group` is empty
+  const labelPrefixMultiGroup = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            buckets: [
+              { name: 'Pool Alpha', windowMinutes: 300, usedPercent: 20 },
+              { name: 'Pool Beta', windowMinutes: 10080, usedPercent: 100 }
+            ]
+          }
+        }
+      }
+    }),
+    { now, locale: 'en' }
+  )
+  assert.equal(labelPrefixMultiGroup.providers[0]!.status, 'ok')
+
+  // 4) Single model group with 1 exhausted bucket -> stays 'rate_limited'
+  const singleGroup = parseOrcaAccountListOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            buckets: [
+              { group: 'Gemini Models', windowMinutes: 300, usedPercent: 100 },
+              { group: 'Gemini Models', windowMinutes: 10080, usedPercent: 20 }
+            ]
+          }
+        }
+      }
+    }),
+    { now, locale: 'en' }
+  )
+  assert.equal(singleGroup.providers[0]!.status, 'rate_limited')
+})
+
+test('direct agy usage --json parser & fallback: skips disabled buckets, respects triggers/forceRefresh/stale, upgrades failed orca, and preserves old updatedAt on error', async () => {
+  const now = 1797842400000
+  const agyPayload = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              {
+                name: '3p-5h',
+                window: '5h',
+                remaining_fraction: 1,
+                reset_time: '2026-12-22T18:00:00Z',
+                disabled: true
+              },
+              {
+                name: '3p-weekly',
+                window: 'weekly',
+                remaining_fraction: 0,
+                reset_time: '2026-12-28T00:00:00Z',
+                disabled: false
+              }
+            ]
+          },
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                name: '5h',
+                window: '5h',
+                remaining_fraction: 0.9,
+                reset_time: '2026-12-22T15:00:00Z',
+                disabled: false
+              },
+              {
+                name: 'weekly',
+                window: 'weekly',
+                remaining_fraction: 0.66,
+                reset_time: '2026-12-28T00:00:00Z'
+              }
+            ]
+          }
+        ]
+      }
+    }
+  })
+
+  // 1) Pure parseAgyUsageOutput checks: disabled skipped, windows picked from first non-exhausted group, bilingual labels, planType preserved
+  const parsedEn = parseAgyUsageOutput(agyPayload, {
+    now,
+    locale: 'en',
+    existing: {
+      providerKey: 'antigravity',
+      displayName: 'Antigravity',
+      status: 'unavailable',
+      statusLabel: 'Unavailable',
+      planType: 'Pro',
+      session: null,
+      weekly: null,
+      monthly: null,
+      prepaidBalance: null,
+      resetCreditsAvailable: null,
+      resetCreditsNextExpiresAt: null,
+      buckets: [],
+      updatedAt: now - 3_600_000
+    }
+  })
+  assert.ok(parsedEn)
+  assert.equal(parsedEn.status, 'ok')
+  assert.equal(parsedEn.planType, 'Pro')
+  assert.equal(parsedEn.updatedAt, now)
+  assert.equal(parsedEn.buckets.length, 3)
+  assert.equal(parsedEn.buckets.some((b) => b.windowName === '3p-5h'), false)
+  assert.equal(parsedEn.session?.usedPercent, 10)
+  assert.equal(parsedEn.session?.remainingPercent, 90)
+  assert.equal(parsedEn.session?.windowMinutes, 300)
+  assert.equal(parsedEn.session?.resetsAt, Date.parse('2026-12-22T15:00:00Z'))
+  assert.equal(parsedEn.session?.resetDescription, null)
+  assert.equal(parsedEn.weekly?.usedPercent, 34)
+  assert.equal(parsedEn.weekly?.remainingPercent, 66)
+  assert.equal(parsedEn.weekly?.windowMinutes, 10080)
+  assert.equal(parsedEn.buckets[0]!.label, 'Claude and GPT models · 7d')
+  assert.equal(parsedEn.buckets[1]!.label, 'Gemini Models · 5h')
+
+  const parsedZh = parseAgyUsageOutput(agyPayload, { now, locale: 'zh' })
+  assert.ok(parsedZh)
+  assert.equal(parsedZh.buckets[0]!.label, 'Claude / GPT 模型 · 周限')
+  assert.equal(parsedZh.buckets[1]!.label, 'Gemini 模型 · 5h')
+
+  // All disabled buckets -> returns null
+  const allDisabled = parseAgyUsageOutput(
+    JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        data: {
+          groups: [{ name: 'Claude and GPT models', buckets: [{ name: '3p-5h', window: '5h', remaining_fraction: 1, disabled: true }] }]
+        }
+      }
+    }),
+    { now }
+  )
+  assert.equal(allDisabled, null)
+
+  // 2) collectAccountQuotas integration tests with mocked runners
+  const cfgWithAgy = makeSampleConfig('zh', now)
+  const cfgWithoutAgy: RoutingConfig = {
+    ...cfgWithAgy,
+    stages: {
+      ...cfgWithAgy.stages,
+      build: {
+        strategy: 'primary_fallback',
+        models: [{ model: 'codex/gpt-5', effort: 'high' }],
+        note: ''
+      }
+    }
+  }
+
+  try {
+    // 2a) Fresh Orca snapshot (< 5m) does NOT call agy unless forceRefresh=true
+    let agyCalls = 0
+    const freshTs = now - 60_000
+    setAccountQuotaRunnerForTest(async () =>
+      JSON.stringify({
+        ok: true,
+        result: {
+          rateLimits: {
+            antigravity: {
+              provider: 'antigravity',
+              status: 'ok',
+              planType: 'Pro',
+              buckets: [{ group: 'Gemini Models', windowMinutes: 300, usedPercent: 55 }],
+              updatedAt: freshTs
+            }
+          }
+        }
+      })
+    )
+    setAgyUsageRunnerForTest(async () => {
+      agyCalls += 1
+      return agyPayload
+    })
+
+    const snapFresh = await collectAccountQuotas(cfgWithAgy, { now })
+    assert.equal(agyCalls, 0)
+    assert.equal(snapFresh.providers[0]!.buckets[0]!.usedPercent, 55)
+    assert.equal(snapFresh.providers[0]!.updatedAt, freshTs)
+
+    // Manual forceRefresh penetrates fresh Orca cache and invokes agy live
+    const snapForced = await collectAccountQuotas(cfgWithAgy, { now: now + 5000, forceRefresh: true })
+    assert.equal(agyCalls, 1)
+    assert.equal(snapForced.providers[0]!.updatedAt, now + 5000)
+    assert.equal(snapForced.providers[0]!.planType, 'Pro')
+    assert.equal(snapForced.providers[0]!.session?.usedPercent, 10)
+    assert.equal(snapForced.providers[0]!.status, 'ok')
+    assert.equal(snapForced.providers[0]!.buckets[0]!.label, 'Claude / GPT 模型 · 周限')
+
+    // 2b) Stale Orca snapshot (> 5m) automatically triggers agy fallback
+    clearAccountQuotaCache()
+    agyCalls = 0
+    const staleTs = now - 6 * 60 * 1000
+    setAccountQuotaRunnerForTest(async () =>
+      JSON.stringify({
+        ok: true,
+        result: {
+          rateLimits: {
+            antigravity: {
+              provider: 'antigravity',
+              status: 'ok',
+              planType: 'Ultra',
+              buckets: [{ group: 'Gemini Models', windowMinutes: 300, usedPercent: 80 }],
+              updatedAt: staleTs
+            }
+          }
+        }
+      })
+    )
+    const snapStaleRecovered = await collectAccountQuotas(cfgWithAgy, { now })
+    assert.equal(agyCalls, 1)
+    assert.equal(snapStaleRecovered.providers[0]!.updatedAt, now)
+    assert.equal(snapStaleRecovered.providers[0]!.planType, 'Ultra')
+    assert.equal(snapStaleRecovered.providers[0]!.session?.usedPercent, 10)
+
+    // 2c) Fail-safe fallback: agy throws -> retains Orca snapshot AND original stale updatedAt untouched!
+    clearAccountQuotaCache()
+    setAgyUsageRunnerForTest(async () => {
+      throw new Error('ENOENT agy not installed')
+    })
+    const snapFallbackOld = await collectAccountQuotas(cfgWithAgy, { now })
+    assert.equal(snapFallbackOld.fetchState, 'ok')
+    assert.equal(snapFallbackOld.providers[0]!.buckets[0]!.usedPercent, 80)
+    assert.equal(snapFallbackOld.providers[0]!.updatedAt, staleTs)
+
+    // 2d) orca account list fails + agy succeeds -> upgrades fetchState to 'ok' with antigravity entry
+    clearAccountQuotaCache()
+    setAccountQuotaRunnerForTest(async () => {
+      throw new Error('orca cli error')
+    })
+    setAgyUsageRunnerForTest(async () => agyPayload)
+    const snapOrcaFail = await collectAccountQuotas(cfgWithAgy, { now })
+    assert.equal(snapOrcaFail.fetchState, 'ok')
+    assert.equal(snapOrcaFail.providers.length, 1)
+    assert.equal(snapOrcaFail.providers[0]!.providerKey, 'antigravity')
+    assert.equal(snapOrcaFail.providers[0]!.updatedAt, now)
+
+    // 2e) Unreferenced antigravity / skipCliDiscovery / cached_only NEVER invoke agy
+    clearAccountQuotaCache()
+    agyCalls = 0
+    setAccountQuotaRunnerForTest(async () =>
+      JSON.stringify({ ok: true, result: { rateLimits: { codex: { status: 'ok', session: { usedPercent: 5, windowMinutes: 300 } } } } })
+    )
+    setAgyUsageRunnerForTest(async () => {
+      agyCalls += 1
+      return agyPayload
+    })
+    await collectAccountQuotas(cfgWithoutAgy, { now, forceRefresh: true })
+    assert.equal(agyCalls, 0)
+
+    await collectAccountQuotas(cfgWithAgy, { now, skipCliDiscovery: true })
+    assert.equal(agyCalls, 0)
+
+    clearAccountQuotaCache()
+    const snapCachedOnly = await collectAccountQuotas(cfgWithAgy, { now, probeMode: 'cached_only' })
+    assert.equal(snapCachedOnly.fetchState, 'skipped')
+    assert.equal(agyCalls, 0)
+  } finally {
+    setAccountQuotaRunnerForTest(null)
+    setAgyUsageRunnerForTest(null)
+    clearAccountQuotaCache()
+  }
+})
+
+test('stage-dispatch.py Antigravity preflight: stale/missing fallback to agy usage --json, disabled bucket skip, and full Gemini/Claude/GPT model matching', () => {
+  const scriptPath = path.resolve(process.cwd(), 'bin', 'stage-dispatch.py')
+  const pyCheck = `
+import importlib.util, json, os, sys, tempfile, time
+from unittest import mock
+
+script_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("stage_dispatch_agy", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+now_ms = int(time.time() * 1000)
+
+agy_json = json.dumps({
+    "status": "SUCCESS",
+    "command": {
+        "data": {
+            "groups": [
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"name": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "disabled": True},
+                        {"name": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "disabled": False},
+                    ],
+                },
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"name": "5h", "window": "5h", "remaining_fraction": 0.9, "disabled": False},
+                        {"name": "weekly", "window": "weekly", "remaining_fraction": 0.66, "disabled": False},
+                    ],
+                },
+            ]
+        }
+    },
+})
+
+with tempfile.TemporaryDirectory() as td:
+    call_log = os.path.join(td, "agy-calls.txt")
+    fake_agy = os.path.join(td, "fake-agy.py")
+    with open(fake_agy, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\\n"
+            "import sys\\n"
+            f"with open({call_log!r}, 'a', encoding='utf-8') as _f: _f.write(' '.join(sys.argv[1:]) + chr(10))\\n"
+            f"print({agy_json!r})\\n"
+        )
+    os.chmod(fake_agy, 0o755)
+
+    with mock.patch.dict(os.environ, {"AGY_BIN": fake_agy}):
+        # 1. Fresh Orca buckets (< 5m) -> uses Orca without calling agy
+        fresh_limits = {
+            "antigravity": {
+                "status": "ok",
+                "updatedAt": now_ms - 60_000,
+                "buckets": [
+                    {"group": "Gemini Models", "usedPercent": 100},
+                    {"group": "Claude and GPT models", "usedPercent": 15},
+                ],
+            }
+        }
+        for gem_model in ("gemini-4-neon", "gemini-4-carbon", "neon", "carbon", "helium", "hydrogen", "orchestrator", "orchestrator-neon"):
+            assert mod._preflight_block("antigravity", gem_model, fresh_limits) is not None, f"expected Gemini block for {gem_model}"
+        for cl_model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4", "opus", "sonnet", "haiku", "gpt-5"):
+            assert mod._preflight_block("antigravity", cl_model, fresh_limits) is None, f"unexpected block for {cl_model}"
+        assert not os.path.exists(call_log), "fresh Orca snapshot must not invoke agy"
+
+        # 2. Stale Orca snapshot (> 5m) -> triggers agy usage --json fallback;
+        #    disabled 3p-5h skipped, Claude/GPT weekly 100% blocks all Claude/GPT models, Gemini models pass
+        stale_limits = {
+            "antigravity": {"status": "unavailable", "buckets": []},
+            "antigravityAccounts": [
+                {"active": True, "selected": False, "rateLimits": {"updatedAt": now_ms - 60_000, "buckets": []}},
+                {
+                    "active": False,
+                    "selected": True,
+                    "rateLimits": {
+                        "updatedAt": now_ms - 400_000,
+                        "buckets": [{"group": "Gemini Models", "usedPercent": 100}],
+                    },
+                },
+            ],
+        }
+        buckets_from_agy = mod._antigravity_buckets(stale_limits)
+        assert len(buckets_from_agy) == 3, f"expected 3 non-disabled buckets, got {len(buckets_from_agy)}"
+        assert all(b.get("windowName") != "3p-5h" for b in buckets_from_agy)
+        for gem_model in ("gemini-4-neon", "gemini-4-carbon", "neon", "carbon", "helium", "hydrogen", "orchestrator"):
+            assert mod._preflight_block("antigravity", gem_model, stale_limits) is None, f"unexpected block for {gem_model}"
+        for cl_model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4", "opus", "sonnet", "haiku", "gpt-6.3-astra"):
+            assert mod._preflight_block("antigravity", cl_model, stale_limits) is not None, f"expected Claude/GPT block for {cl_model}"
+        assert os.path.exists(call_log)
+        assert "usage --json" in open(call_log, encoding="utf-8").read()
+
+        # 3. Missing limits (None / {}) also falls back to agy usage --json
+        assert mod._preflight_block("antigravity", "claude-sonnet-5-5", None) is not None
+        assert mod._preflight_block("antigravity", "gemini-4-neon", {}) is None
+
+    # 4. Missing/broken agy binary falls back gracefully to Orca's stale buckets without crashing
+    with mock.patch.dict(os.environ, {"AGY_BIN": os.path.join(td, "nonexistent-agy")}):
+        assert mod._preflight_block("antigravity", "gemini-4-neon", stale_limits) is not None
+        assert mod._preflight_block("antigravity", "gemini-4-neon", None) is None
+
+print("PY_STAGE_DISPATCH_AGY_OK")
+`
+  const out = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+  assert.ok(out.includes('PY_STAGE_DISPATCH_AGY_OK'))
 })

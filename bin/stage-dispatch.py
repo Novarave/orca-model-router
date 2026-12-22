@@ -954,19 +954,133 @@ def _used_percent(obj: dict) -> float:
         return 0.0
 
 
-def _antigravity_buckets(limits: dict) -> list[dict]:
-    """Read Antigravity quota buckets, falling back to managed antigravityAccounts."""
+AGY_STALE_THRESHOLD_MS = 300_000
+_AGY_CLAUDE_GPT_TOKENS = ("claude", "opus", "sonnet", "haiku", "gpt")
+_AGY_GEMINI_TOKENS = ("gemini", "neon", "carbon", "helium", "hydrogen", "orchestrator")
+
+
+def _find_agy_bin() -> str | None:
+    env_bin = (os.environ.get("AGY_BIN") or "").strip()
+    if env_bin:
+        return env_bin
+    for candidate in (
+        os.path.expanduser("~/.local/bin/agy"),
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("agy")
+
+
+def _parse_updated_at_ms(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if val != val or val <= 0 or val == float("inf"):
+        return None
+    return val * 1000.0 if val < 1e11 else val
+
+
+def _is_rate_limits_stale(rl: dict | None, now_ms: float | None = None) -> bool:
+    if not isinstance(rl, dict):
+        return True
+    updated_at = _parse_updated_at_ms(rl.get("updatedAt"))
+    if updated_at is None or updated_at <= 0:
+        return True
+    current_ms = (time.time() * 1000.0) if now_ms is None else now_ms
+    return (current_ms - updated_at) > AGY_STALE_THRESHOLD_MS
+
+
+def _parse_agy_usage_buckets(stdout: str) -> list[dict]:
+    text = (stdout or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return []
+    if not isinstance(parsed, dict) or parsed.get("status") != "SUCCESS":
+        return []
+    cmd_obj = parsed.get("command")
+    data_obj = cmd_obj.get("data") if isinstance(cmd_obj, dict) else None
+    groups = data_obj.get("groups") if isinstance(data_obj, dict) else None
+    if not isinstance(groups, list):
+        return []
+    window_minutes_map = {
+        "5h": 300,
+        "weekly": 10080,
+        "monthly": 43200,
+    }
+    buckets: list[dict] = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        group_name = str(grp.get("name") or "").strip()
+        raw_buckets = grp.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        for item in raw_buckets:
+            if not isinstance(item, dict):
+                continue
+            if item.get("disabled") is True:
+                continue
+            raw_frac = item.get("remaining_fraction")
+            if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float)):
+                continue
+            if raw_frac != raw_frac or raw_frac in (float("inf"), float("-inf")):
+                continue
+            clamped = max(0.0, min(1.0, float(raw_frac)))
+            remaining_pct = max(0, min(100, int(clamped * 100.0 + 0.5)))
+            used_pct = 100 - remaining_pct
+            win_str = str(item.get("window") or "").strip().lower()
+            win_name = str(item.get("name") or "").strip()
+            buckets.append({
+                "group": group_name,
+                "name": win_name or group_name,
+                "windowName": win_name,
+                "windowMinutes": window_minutes_map.get(win_str),
+                "usedPercent": used_pct,
+                "remainingPercent": remaining_pct,
+                "resetTime": item.get("reset_time") if isinstance(item.get("reset_time"), str) else None,
+            })
+    return buckets
+
+
+def _fetch_agy_usage_buckets(timeout: float = 8.0) -> list[dict]:
+    agy_bin = _find_agy_bin()
+    if not agy_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=os.environ.copy(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    return _parse_agy_usage_buckets(proc.stdout)
+
+
+def _select_antigravity_rate_limits(limits: dict | None) -> tuple[list[dict], dict | None]:
+    """Select Antigravity buckets and source rateLimits (top > active > selected > first)."""
+    if not isinstance(limits, dict):
+        return [], None
     top = limits.get("antigravity")
     if isinstance(top, dict):
         top_buckets = top.get("buckets")
         if isinstance(top_buckets, list):
-            valid_top = [b for b in top_buckets if isinstance(b, dict)]
+            valid_top = [b for b in top_buckets if isinstance(b, dict) and b.get("disabled") is not True]
             if valid_top:
-                return valid_top
+                return valid_top, top
     accounts = limits.get("antigravityAccounts")
     if not isinstance(accounts, list) or not accounts:
-        return []
-    candidates: list[tuple[bool, bool, list[dict]]] = []
+        return [], top if isinstance(top, dict) else None
+    candidates: list[tuple[bool, bool, list[dict], dict]] = []
     for item in accounts:
         if not isinstance(item, dict):
             continue
@@ -976,38 +1090,64 @@ def _antigravity_buckets(limits: dict) -> list[dict]:
         raw_buckets = rl.get("buckets")
         if not isinstance(raw_buckets, list) or not raw_buckets:
             continue
-        valid_buckets = [b for b in raw_buckets if isinstance(b, dict)]
+        valid_buckets = [b for b in raw_buckets if isinstance(b, dict) and b.get("disabled") is not True]
         if not valid_buckets:
             continue
-        candidates.append((item.get("active") is True, item.get("selected") is True, valid_buckets))
+        candidates.append((item.get("active") is True, item.get("selected") is True, valid_buckets, rl))
     if not candidates:
-        return []
+        return [], top if isinstance(top, dict) else None
     chosen = next((c for c in candidates if c[0]), None)
     if chosen is None:
         chosen = next((c for c in candidates if c[1]), None)
     if chosen is None:
         chosen = candidates[0]
-    return chosen[2]
+    return chosen[2], chosen[3]
 
 
-def _preflight_block(provider_key: str, model: str, limits: dict | None) -> str | None:
+def _antigravity_buckets(
+    limits: dict | None,
+    *,
+    allow_agy_fallback: bool = True,
+    now_ms: float | None = None,
+) -> list[dict]:
+    """Read Antigravity quota buckets, falling back to managed antigravityAccounts and `agy usage --json`."""
+    buckets, source_rl = _select_antigravity_rate_limits(limits)
+    if buckets and not _is_rate_limits_stale(source_rl, now_ms=now_ms):
+        return buckets
+    if allow_agy_fallback:
+        agy_buckets = _fetch_agy_usage_buckets()
+        if agy_buckets:
+            return agy_buckets
+    return buckets
+
+
+def _preflight_block(
+    provider_key: str,
+    model: str,
+    limits: dict | None,
+    *,
+    allow_agy_fallback: bool = True,
+) -> str | None:
     """Return a skip reason when local quota data already proves this model bucket is drained."""
-    if not isinstance(limits, dict) or not limits:
-        return None
     low = model.lower()
     if provider_key == "antigravity":
-        buckets = _antigravity_buckets(limits)
+        if any(tok in low for tok in _AGY_CLAUDE_GPT_TOKENS):
+            want_tokens = ("claude", "gpt")
+        elif any(tok in low for tok in _AGY_GEMINI_TOKENS):
+            want_tokens = ("gemini",)
+        else:
+            return None
+        buckets = _antigravity_buckets(limits, allow_agy_fallback=allow_agy_fallback)
         if not buckets:
             return None
-        want = "claude" if ("claude" in low or "gpt" in low or "opus" in low) else (
-            "gemini" if ("gemini" in low or "helium" in low) else None
-        )
-        if not want:
-            return None
         for b in buckets:
+            if b.get("disabled") is True:
+                continue
             label = f"{b.get('name', '')} {b.get('group', '')} {b.get('windowName', '')}".lower()
-            if want in label and _used_percent(b) >= 100:
+            if any(tok in label for tok in want_tokens) and _used_percent(b) >= 100:
                 return f"antigravity {b.get('name') or label.strip()} 100% used"
+        return None
+    if not isinstance(limits, dict) or not limits:
         return None
     if provider_key in {"codex", "claude"}:
         provider_limits = limits.get(provider_key)
@@ -2552,6 +2692,21 @@ def main() -> int:
             data = _orca_json(["account", "list"], timeout=45)
             if data and data.get("ok"):
                 limits = (data.get("result") or {}).get("rateLimits")
+            has_antigravity_target = any(
+                t.get("agent") == "antigravity" and _privacy_block(t, args.privacy) is None
+                for t in pool
+            )
+            if has_antigravity_target:
+                agy_buckets = _antigravity_buckets(limits, allow_agy_fallback=True)
+                if agy_buckets:
+                    merged_limits = dict(limits) if isinstance(limits, dict) else {}
+                    existing_agy = merged_limits.get("antigravity")
+                    merged_limits["antigravity"] = {
+                        **(existing_agy if isinstance(existing_agy, dict) else {}),
+                        "buckets": agy_buckets,
+                        "updatedAt": int(time.time() * 1000),
+                    }
+                    limits = merged_limits
 
         for target in pool:
             model = target["model"]
@@ -2585,7 +2740,12 @@ def main() -> int:
             elif target.get("agent"):
                 provider_key = target["agent"]
 
-            skip = _preflight_block(provider_key, target.get("targetModel") or model, limits)
+            skip = _preflight_block(
+                provider_key,
+                target.get("targetModel") or model,
+                limits,
+                allow_agy_fallback=False,
+            )
             if skip:
                 attempts.append(
                     {"index": target["index"], "model": model, "status": "skipped", "kind": "quota_preflight", "detail": skip}
