@@ -195,16 +195,16 @@ export const STAGE_STRATEGY_COPY_I18N: Record<
       parallel_split: {
         label: 'Parallel Split + Single Fallback',
         description:
-          'Split splittable modules across >=2 parallel sub-agents in isolated worktrees (preserving >=2 concurrency on failover; never edit the same file concurrently).',
+          'Split splittable modules across >=2 parallel sub-agents with no 2-way hard cap (elastic 2/3/4/5/6/7+ by complexity) in isolated worktrees (preserving >=2 elastic concurrency on failover; never edit the same file concurrently).',
         defaultNote:
-          'Split independent modules across >=2 parallel worktrees (preserve >=2 concurrency on failover); single tasks use #1 with instant failover.'
+          'Split independent modules across >=2 parallel worktrees with no 2-way hard cap (preserve >=2 elastic concurrency on failover); single tasks use #1 with instant failover.'
       },
       primary_fallback: {
         label: 'Primary + Ordered Fallback',
         description:
-          'Use #1 primary with ordered failover; still fan out >=2 parallel sub-agents on splittable non-overlapping modules (including after failover).',
+          'Use #1 primary with ordered failover; still fan out >=2 parallel sub-agents with no 2-way hard cap (elastic 2/3/4/5/6/7+ by complexity) on splittable non-overlapping modules (including after failover).',
         defaultNote:
-          'Run on #1 primary with instant failover; fan out >=2 parallel sub-agents when modules split cleanly without file overlap.'
+          'Run on #1 primary with instant failover; fan out >=2 parallel sub-agents with no 2-way hard cap when modules split cleanly without file overlap.'
       }
     },
     review: {
@@ -273,16 +273,16 @@ export const STAGE_STRATEGY_COPY_I18N: Record<
       parallel_split: {
         label: '多任务并行分流 + 单任务兜底',
         description:
-          '凡可无冲突拆分任务最低并发 2 路子 Agent（独立 worktree 互不重叠文件边界，兜底同样遵循）；单任务仅用 #1，限流再顺延。',
+          '凡可无冲突拆分任务最低并发 2 路且不设 2 路硬上限（按复杂度弹性 2/3/4/5/6/7+ 路，独立 worktree 互不重叠文件边界，兜底同样遵循）；单任务仅用 #1，限流再顺延。',
         defaultNote:
-          '可无冲突拆分任务最低并发 2 路独立 worktree 并行开发（兜底同样遵循）；单任务优先 #1 限流秒切'
+          '可无冲突拆分任务最低并发 2 路、不设 2 路硬上限，按复杂度弹性 2+ 路独立 worktree 并行开发（兜底同样遵循）；单任务优先 #1 限流秒切'
       },
       primary_fallback: {
         label: '主用 + 按序兜底',
         description:
-          '按「主用+兜底」顺位执行；凡可无冲突拆分任务同样遵循最低并发 2 路子 Agent（兜底同样遵循），仅极小单文件或强串行允许单路。',
+          '按「主用+兜底」顺位执行；凡可无冲突拆分任务同样遵循最低并发 2 路且不设 2 路硬上限（按复杂度弹性 2/3/4/5/6/7+ 路，兜底同样遵循），仅极小单文件或强串行允许单路。',
         defaultNote:
-          '开发与修复按 #1 主力与兜底顺位执行，可无冲突拆分任务最低并发 2 路子 Agent（兜底同样遵循）'
+          '开发与修复按 #1 主力与兜底顺位执行，可无冲突拆分任务最低并发 2 路、不设 2 路硬上限（按复杂度弹性 2+ 路，兜底同样遵循）'
       }
     },
     review: {

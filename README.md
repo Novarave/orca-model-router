@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md) | [Changelog](./CHANGELOG.md)
 
-A global 4-stage multi-model routing plugin for [Orca](https://orca.ai) (**v2.4.2**) that orchestrates multiple AI models across **Plan**, **Build**, **Review**, and **Ops** — with blank-guided first-run setup, live **English / 简体中文** switching, a crisp top-right version badge, a strictly aligned 4-tab UI, a **Live Route Monitor** enriched with read-only Orca session/task DB lookups and smart waiting-on-children stall suppression, **OpenCode** channel support, a hardened **stage automatic failover CLI runner (`bin/stage-dispatch.py`)** with `--mode`, `--privacy`, and atomic 10-round ledger caps, stale quota (>30m) warnings, official Antigravity effort mapping & quota circuit-breaker hardening, multi-provider quota overview, auto-generated stage notes, cross-family blind-review enforcement, and safe atomic global rule sync.
+A global 4-stage multi-model routing plugin for [Orca](https://orca.ai) (**v2.4.3**) that orchestrates multiple AI models across **Plan**, **Build**, **Review**, and **Ops** — with blank-guided first-run setup, live **English / 简体中文** switching, a crisp top-right version badge, a strictly aligned 4-tab UI, elastic `>=2` Stage 2 concurrency rules (no 2-way hard cap) with a **1–7 parallel-task Dispatch Simulator**, a **Live Route Monitor** enriched with read-only Orca session/task DB lookups and smart waiting-on-children stall suppression, **OpenCode** channel support, a hardened **stage automatic failover CLI runner (`bin/stage-dispatch.py`)** with `--mode`, `--privacy`, and atomic 10-round ledger caps, stale quota (>30m) warnings, official Antigravity effort mapping & quota circuit-breaker hardening, multi-provider quota overview, auto-generated stage notes, cross-family blind-review enforcement, and safe atomic global rule sync.
 
 ---
 
@@ -14,7 +14,7 @@ When working with multiple AI coding agents (Antigravity, Codex, Claude, OpenCod
 
 - **4-Stage Model Pools (0–4 models per stage)**:
   1. **Plan & Architect** — Clarify scope, assign L0–L3 risk tiers, freeze contracts, and run single-pass vision extraction.
-  2. **Build & Fix** — Implement features and tests with `>=2` concurrent sub-agents on the **same active model** (both primary `#1` and fallback `#2`/`#3`) across isolated worktrees whenever tasks split cleanly without file overlap (omit `--slot` and pass distinct `--name`; use `--slot 1/2` only for `parallel_split` across different models).
+  2. **Build & Fix** — Implement features and tests with **at least 2 concurrent sub-agents and no 2-way hard cap** (scaling dynamically to `2/3/4/5/6/7+` workers by task complexity and conflict-free splittable modules) on the **same active model** (both primary `#1` and fallback `#2`/`#3`) across isolated worktrees (omit `--slot` and pass distinct `--name`; use `--slot 1/2/...` only for `parallel_split` across different models).
   3. **Review & Gate** — Enforce **cross-family blind review** (never let the author's family audit its own code), with **Risk-Tiered** (L1/L2 single, L3 dual), **Always Dual**, or **Primary + Fallback** strategies, rejecting only on real-world triggerable P0/P1 defects (downgrading synthetic fuzz to P2 / Known Limitations), braking after 2 non-converging rounds, and capping loops at ≤10 rounds (stop immediately on pass).
   4. **Ops & Deploy** — Run deployments, compress long logs, and author zero-token health scripts without touching core business code.
 - **Fast Failover Discipline**: Documented rules for **0s instant failover** on explicit rate-limit/quota/auth errors and **90–120s stall detection** (verify clean workspace and terminated task before switching).
@@ -33,10 +33,11 @@ When working with multiple AI coding agents (Antigravity, Codex, Claude, OpenCod
   - Reads `~/.orca/model-routing.json` live and executes a spec strictly in your configured stage pool order (`#1 -> #2 -> #3 ...`), failing over automatically on quota, rate-limit, auth, or worker errors across Antigravity / Codex / Claude / OpenCode / Hermes — **never invoking models outside the pool**.
   - Supports `--mode {readonly,write,deploy}` (`deploy` forbids any auto-retry/failover after launch or ambiguous receipt; `write` + `current` warns `dirty_workspace_possible`), `--privacy {public,internal,secret}` (`secret` blocks non-official relays and fails closed if none remain), `--task-id <slug>` + `--accept-risk` with `fcntl.flock` (`0o600`, `O_NOFOLLOW`) atomic 10-round cap ledger, `--slot <1..N>`, `--name <worktree>`, `--base-branch <branch>`, `--task-title <title>`, `--in <dir>`, `--dry-run`, and `--json`, plus relative `--spec-file` resolution, Hermes isolation, quota bucket preflight, post-reply idle completion (`>= 90s`), and atomic live run records (`~/.orca/stage-dispatch-runs/*.json`).
 - **Official Antigravity Effort Mapping & Quota Circuit-Breaker Status**: Maps efforts outside Orca's static `{low, medium, high}` preflight (`xhigh`, `none`, `minimal`, `max`) to official composite model IDs (e.g. `--model <model>-xhigh` without `--effort`) consistently across `dispatch` JSON, Markdown handbooks, simulator commands, and `bin/stage-dispatch.py`, and highlights rate-limited or exhausted buckets with an inline circuit-breaker notice in **Status**.
-- **Multi-Provider Quota Overview, Stale (>30m) Warning & Header Pill**: Dynamically reads sanitized read-only quota percentages via `orca account list --json` (including managed Antigravity account pools and discovered OpenCode channels, with zero emails, tokens, keys, or paths), flags snapshots older than 30 minutes with a bilingual **May Be Stale** warning badge & refresh hint, and shows a compact header pill + crisp top-right version badge (`v2.4.2`, dynamically read from `orca-plugin.json`) alongside a collapsible **Global Sync Files** section.
+- **Multi-Provider Quota Overview, Stale (>30m) Warning & Header Pill**: Dynamically reads sanitized read-only quota percentages via `orca account list --json` (including managed Antigravity account pools and discovered OpenCode channels, with zero emails, tokens, keys, or paths), flags snapshots older than 30 minutes with a bilingual **May Be Stale** warning badge & refresh hint, and shows a compact header pill + crisp top-right version badge (`v2.4.3`, dynamically read from `orca-plugin.json`) alongside a collapsible **Global Sync Files** section.
 - **Auto-Generated Read-Only Stage Notes**: Stage notes are deterministically generated from each stage's ordered model pool and effort levels (`Primary: ... | Fallback: ...`) and update live whenever pools, efforts, ordering, or language change — preventing stale hand-written notes across panel, JSON, and Markdown.
 - **Automatic Local Model Discovery & Live Bilingual UI (`EN` ↔ `中文`)**: Auto-detects local Orca CLI models (`orca agent models --json`) and optional `~/.hermes/config.yaml` text models, supports one-click **Auto-Fill from Detected Models**, and switches all UI, live monitor labels, Markdown handbooks, and managed rule blocks between English and Simplified Chinese instantaneously.
-- **Interactive Dispatch Simulator & Hardened Atomic Disk Sync**: Preview exact L0–L3 dispatches from your unsaved draft, watch external config/rule changes read-only with SHA-256 self-write deduplication, enforce `0o600` canonical permissions + home-directory/symlink fences + dual `(updatedAt + SHA-256)` optimistic locking, and remove managed blocks cleanly before uninstalling.
+- **Interactive Dispatch Simulator (1–7 Parallel Tasks) & Hardened Atomic Disk Sync**: Preview exact L0–L3 dispatches (supporting **1–7 parallel subtasks** with strict integer validation) from your unsaved draft, watch external config/rule changes read-only with SHA-256 self-write deduplication, enforce `0o600` canonical permissions + home-directory/symlink fences + dual `(updatedAt + SHA-256)` optimistic locking, and remove managed blocks cleanly before uninstalling.
+- **What's New in v2.4.3**: Clarified Stage 2 Build concurrency across EN/ZH handbooks, managed rule blocks, and strategy copy as **minimum 2 concurrent sub-agents with no 2-way hard cap** (elastic `2/3/4/5/6/7+` workers by task complexity and conflict-free splittable modules, omitting `--slot` on the same active model and passing `--slot 1/2/...` only for `parallel_split`, including on failover), and expanded the Dispatch Simulator parallel-task selector & validation from `1–3` to **`1–7`** tasks. See [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -70,7 +71,7 @@ orca plugin install .
 orca plugin dev load .
 ```
 
-> **Upgrading from v1.0.0 / v2.3.x / v2.4.0 / v2.4.1**: v2.4.2 keeps the exact same minimal read-only capabilities (`storage:own`, `notifications:show`, `workspace:read`, `agent:read`). We bump the patch version on every update and display it directly in the panel header from `orca-plugin.json`. After upgrading, click **Sync Now** (or run `Model Router: Sync Global Routing Files Now`) to refresh `~/.orca/model-routing.md` and managed global rule blocks.
+> **Upgrading from v1.0.0 / v2.3.x / v2.4.0 / v2.4.1 / v2.4.2**: v2.4.3 keeps the exact same minimal read-only capabilities (`storage:own`, `notifications:show`, `workspace:read`, `agent:read`). We bump the patch version on every update and display it directly in the panel header from `orca-plugin.json`. After upgrading, click **Sync Now** (or run `Model Router: Sync Global Routing Files Now`) to refresh `~/.orca/model-routing.md` and managed global rule blocks.
 
 ---
 
@@ -96,7 +97,7 @@ orca plugin dev load .
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --spec-file '/path/to/spec.md' --repo '<repo>'
 
-   # Concurrent same-model Build (>=2 workers on active model): omit --slot, pass distinct --name
+   # Concurrent same-model Build (min 2, elastic 2/3/4/5/6/7+ workers on active model): omit --slot, pass distinct --name
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --name feat-api --spec-file '/path/to/api-spec.md' --repo '<repo>'
 
@@ -106,7 +107,7 @@ orca plugin dev load .
 
    # Deploy / secret privacy / 10-round ledger guards
    python3 <plugin-dir>/bin/stage-dispatch.py \
-     --stage ops --mode deploy --privacy secret --task-id release-v242 \
+     --stage ops --mode deploy --privacy secret --task-id release-v243 \
      --spec-file '/path/to/deploy-spec.md' --repo '<repo>'
    ```
 7. **Monitor Live Progress**: Open the **Live** tab (or click the **Live** status bar item) to follow active chats, resolved models, child subtasks, review verdicts, external Hermes CLI tasks, and stall alerts.

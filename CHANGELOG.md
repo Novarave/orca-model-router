@@ -4,6 +4,18 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.3] - 2026-12-22
+
+### Elastic `>=2` Build Concurrency Rule & 1–7 Parallel-Task Dispatch Simulator / 弹性 ≥2 路并发规则与派发模拟器 1–7 路
+- **Elastic `>=2` Stage ② Concurrency Copy (`src/domain/presets-rules.ts`, `src/storage/render.ts`, `src/i18n.ts`)**:
+  - Updated bilingual EN/ZH strategy summaries, Markdown handbooks, and `<= 20`-line managed rule blocks to state that Stage ② Build concurrency has a **minimum of 2 concurrent sub-agents with no 2-way hard cap**, scaling dynamically by task complexity and conflict-free splittable modules (`2/3/4/5/6/7+` workers; omit `--slot` by default to run on the same active model with distinct `--name <worktree>`, pass `--slot 1/2/...` only for intentional cross-model `parallel_split`; fallback models follow the same rule with no hard cap).
+  - 同步更新中英双语策略说明、Markdown 工程手册与 ≤20 行全局受管区块：明确 ② 开发与修复为**最低并发 2 路、不设 2 路硬上限**，按任务复杂度与可无冲突拆分的模块数自动调配（`2/3/4/5/6/7+` 路均可；默认各路不传 `--slot` 同走当前命中模型并传独立 `--name`，仅主动跨模型分流 `parallel_split` 时传 `--slot 1/2/…`，兜底同样遵循且不设硬上限）。
+- **Dispatch Simulator 1–7 Parallel Tasks (`src/panel/view-secondary.tsx`, `src/panel/actions-helpers.ts`)**:
+  - Expanded bilingual `PARALLEL_TASK_OPTIONS` / `getParallelTaskOptions` to `1–7` parallel subtasks and tightened `handleSimulatorParallelTasksChange` validation to strictly accept integers `1`–`7` while rejecting malformed or out-of-range inputs (`0`, `8`, `-1`, `4abc`, `4.5`, empty string).
+  - 将派发模拟器中英双语并行任务选项扩展至 `1–7` 路，并将 `handleSimulatorParallelTasksChange` 校验更新为严格放行 `1–7` 整数（拒绝越界与畸形输入）。
+
+---
+
 ## [2.4.2] - 2026-12-22
 
 ### Suppress False Stall Alarms When Waiting on Healthy Live Child Tasks / 修复等待活跃子任务时的假停滞误报

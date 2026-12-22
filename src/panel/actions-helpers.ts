@@ -818,10 +818,9 @@ export function handleSimulatorAuthorChange(value: string): void {
 }
 
 export function handleSimulatorParallelTasksChange(value: string): void {
-  const parsed = Number.parseInt(value, 10)
-  if (parsed === 1 || parsed === 2 || parsed === 3) {
-    set(simulatorParallelTasksAtom, parsed)
-  }
+  const trimmed = value.trim()
+  if (!/^[1-7]$/.test(trimmed)) return
+  set(simulatorParallelTasksAtom, Number.parseInt(trimmed, 10))
 }
 
 export function handleDiscardChanges(): void {

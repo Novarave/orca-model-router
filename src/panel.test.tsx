@@ -3,10 +3,13 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from './live/types'
 import type { RoutingSaveInput } from './protocol'
 import * as panel from './panel'
-import { getModelSortGroup } from './panel/actions-helpers'
+import { getModelSortGroup, handleSimulatorParallelTasksChange } from './panel/actions-helpers'
+import { readPanelState } from './panel/state'
 import {
+  PARALLEL_TASK_OPTIONS,
   QUOTA_STALE_THRESHOLD_MS,
   formatStaleAgeText,
+  getParallelTaskOptions,
   isQuotaSnapshotStale
 } from './panel/view-secondary'
 import { formatSyncGlobalRulesSwitchLabel } from './panel/view-stages'
@@ -1550,8 +1553,6 @@ test('v2.4.1 quota snapshot >30m stale warning: pure boundary checks, bilingual 
 })
 
 test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH with fixed badge widths and keeps real stall alerts red', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.2')
-
   const wsWaiting = makeLiveWorkspaceFixture({
     worktreeId: 'ws-waiting',
     repo: 'app-repo',
@@ -1617,8 +1618,8 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
   try {
     await ui.settled()
 
-    // Top-right version badge updates dynamically to v2.4.2
-    assert.ok(ui.find({ type: 'Badge', text: 'v2.4.2' }))
+    // Top-right version badge updates dynamically from PLUGIN_VERSION
+    assert.ok(ui.find({ type: 'Badge', text: `v${PLUGIN_VERSION}` }))
 
     // EN: workspace summary header badge + main chat status badge show calm accent "Waiting on children", zero red stalled text
     const liveTreeEn = findTabSubtree(ui.tree(), 'live')
@@ -1696,6 +1697,134 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
     assert.ok(stalledBadgesEn.length >= 2)
     assert.equal(stalledBadgesEn[0]?.props.tone, 'danger')
     assert.ok(ui.find({ text: 'No progress for 2m 20s — may be stalled' }))
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
+  assert.equal(PLUGIN_VERSION, '2.4.3')
+  assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
+    { value: '1', label: '1 task (single)' },
+    { value: '2', label: '2 parallel tasks' },
+    { value: '3', label: '3 parallel tasks' },
+    { value: '4', label: '4 parallel tasks' },
+    { value: '5', label: '5 parallel tasks' },
+    { value: '6', label: '6 parallel tasks' },
+    { value: '7', label: '7 parallel tasks' }
+  ])
+  assert.deepEqual(PARALLEL_TASK_OPTIONS.zh, [
+    { value: '1', label: '1 路单任务' },
+    { value: '2', label: '2 路并行' },
+    { value: '3', label: '3 路并行' },
+    { value: '4', label: '4 路并行' },
+    { value: '5', label: '5 路并行' },
+    { value: '6', label: '6 路并行' },
+    { value: '7', label: '7 路并行' }
+  ])
+  assert.deepEqual(getParallelTaskOptions('en'), [...PARALLEL_TASK_OPTIONS.en])
+  assert.deepEqual(getParallelTaskOptions('zh'), [...PARALLEL_TASK_OPTIONS.zh])
+
+  const cfg: RoutingConfig = {
+    schemaVersion: 3,
+    locale: 'en',
+    syncGlobalRules: true,
+    updatedAt: 1766121600000,
+    stages: {
+      plan: {
+        strategy: 'risk_tiered',
+        models: [{ model: 'claude/claude-opus-4', effort: 'high' }],
+        note: ''
+      },
+      build: {
+        strategy: 'parallel_split',
+        models: [
+          { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' },
+          { model: 'antigravity/gemini-2.5-flash', effort: 'high' },
+          { model: 'codex/gpt-5', effort: 'high' },
+          { model: 'claude/claude-opus-4', effort: 'high' }
+        ],
+        note: ''
+      },
+      review: {
+        strategy: 'risk_tiered',
+        models: [{ model: 'codex/gpt-5', effort: 'high' }],
+        note: ''
+      },
+      ops: {
+        strategy: 'primary_fallback',
+        models: [{ model: 'antigravity/gemini-2.5-flash', effort: 'default' }],
+        note: ''
+      }
+    }
+  }
+  cfg.dispatch = buildDispatchMap(cfg.stages)
+
+  const ui = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({
+            config: cfg,
+            discoveredModels: SAMPLE_DISCOVERED,
+            syncState: 'synced_global'
+          })
+      }
+    })
+  })
+  try {
+    await ui.settled()
+    assert.ok(ui.find({ type: 'Badge', text: 'v2.4.3' }))
+
+    await ui.select({ label: 'Navigation' }, 'memory')
+    await ui.select({ label: 'Stage' }, 'build')
+    await ui.select({ label: 'Risk Tier' }, 'L2')
+
+    const parallelSelectEn = ui.find({ type: 'Select', label: 'Parallel subtasks' })
+    assert.ok(parallelSelectEn)
+    assert.deepEqual(parallelSelectEn.props.options, [...PARALLEL_TASK_OPTIONS.en])
+
+    // Selecting 4 dispatches all 4 distinct models in the build pool
+    await ui.select({ label: 'Parallel subtasks' }, '4')
+    assert.equal(readPanelState().simulatorParallelTasks, 4)
+    assert.equal(ui.find({ type: 'Select', label: 'Parallel subtasks' })?.props.value, '4')
+    assert.ok(ui.find({ text: /#4 claude\/claude-opus-4 \(Parallel/ }))
+    assert.ok(ui.find({ text: /Parallel split active \(4 independent subtasks/ }))
+
+    // Selecting 5, 6, 7 persists state & Select value while keeping Math.min(parallelTasks, available.length) semantics
+    for (const count of [5, 6, 7] as const) {
+      await ui.select({ label: 'Parallel subtasks' }, String(count))
+      assert.equal(readPanelState().simulatorParallelTasks, count)
+      assert.equal(
+        ui.find({ type: 'Select', label: 'Parallel subtasks' })?.props.value,
+        String(count)
+      )
+      assert.ok(ui.find({ text: /#4 claude\/claude-opus-4 \(Parallel/ }))
+      assert.ok(ui.find({ text: /Parallel split active \(4 independent subtasks/ }))
+    }
+
+    // Switch live to ZH and confirm localized 1-7 options & preserved selection
+    await ui.press({ type: 'Button', text: '中文' })
+    const parallelSelectZh = ui.find({ type: 'Select', label: '并行任务数' })
+    assert.ok(parallelSelectZh)
+    assert.deepEqual(parallelSelectZh.props.options, [...PARALLEL_TASK_OPTIONS.zh])
+    assert.equal(parallelSelectZh.props.value, '7')
+    assert.ok(ui.find({ text: /#4 claude\/claude-opus-4 \(并行分流/ }))
+    assert.ok(ui.find({ text: /已启用横向并行分流（4 路独立子任务/ }))
+
+    // Valid whitespace-padded integer updates state
+    handleSimulatorParallelTasksChange(' 6 ')
+    assert.equal(readPanelState().simulatorParallelTasks, 6)
+
+    // Out-of-range or malformed inputs are strictly ignored without mutating state
+    for (const invalid of ['0', '8', '-1', '4abc', '4.5', '', ' ', '10', ' 8 ']) {
+      handleSimulatorParallelTasksChange(invalid)
+      assert.equal(readPanelState().simulatorParallelTasks, 6)
+    }
 
     assert.deepEqual(ui.errors, [])
     assert.deepEqual(ui.warnings, [])

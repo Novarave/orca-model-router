@@ -602,19 +602,41 @@ test('v2.4.0 strategies & min-2 concurrency rule: all 4 stages unlock risk_tiere
     const enCopy = buildStrategyCopy(strategy, 'en')
     const zhCopy = buildStrategyCopy(strategy, 'zh')
     assert.ok(enCopy.blockSummary.includes('at least 2 concurrent sub-agents'))
+    assert.ok(enCopy.blockSummary.includes('no 2-way hard cap'))
+    assert.ok(enCopy.blockSummary.includes('2/3/4/5/6/7+'))
     assert.ok(enCopy.blockSummary.includes('fallback models follow the same min-2 concurrency rule'))
+    assert.ok(enCopy.blockSummary.includes('no hard cap'))
     assert.ok(enCopy.blockSummary.includes('omit `--slot`'))
     assert.ok(enCopy.blockSummary.includes('--name'))
     assert.ok(enCopy.blockSummary.includes('parallel_split'))
+    assert.ok(enCopy.blockSummary.includes('--slot 1/2/...'))
+    assert.equal(enCopy.blockSummary.includes('`--slot 1/2`'), false)
     assert.ok(enCopy.l2BuildCell.includes('min 2 concurrent sub-agents'))
+    assert.ok(enCopy.l2BuildCell.includes('no 2-way hard cap'))
+    assert.ok(enCopy.l2BuildCell.includes('2/3/4/5/6/7+'))
     assert.ok(enCopy.l3BuildCell.includes('min 2 concurrent sub-agents'))
+    assert.ok(enCopy.l3BuildCell.includes('no 2-way hard cap'))
+    assert.ok(enCopy.l3BuildCell.includes('2/3/4/5/6/7+'))
+
     assert.ok(zhCopy.blockSummary.includes('最低并发 2 路'))
+    assert.ok(zhCopy.blockSummary.includes('不设 2 路硬上限'))
+    assert.ok(zhCopy.blockSummary.includes('不设硬上限'))
+    assert.ok(zhCopy.blockSummary.includes('按任务复杂度与可无冲突拆分的模块数自动调配'))
+    assert.ok(zhCopy.blockSummary.includes('2/3/4/5/6/7+'))
     assert.ok(zhCopy.blockSummary.includes('兜底同样遵循'))
-    assert.ok(zhCopy.blockSummary.includes('不传 `--slot`'))
-    assert.ok(zhCopy.blockSummary.includes('--name'))
+    assert.ok(zhCopy.blockSummary.includes('默认各路均不传 `--slot`'))
+    assert.ok(zhCopy.blockSummary.includes('--name <worktree名>'))
     assert.ok(zhCopy.blockSummary.includes('parallel_split'))
+    assert.ok(zhCopy.blockSummary.includes('--slot 1/2/…'))
+    assert.equal(zhCopy.blockSummary.includes('`--slot 1/2`'), false)
     assert.ok(zhCopy.l2BuildCell.includes('最低并发 2 路'))
+    assert.ok(zhCopy.l2BuildCell.includes('按复杂度弹性 2+ 路'))
+    assert.ok(zhCopy.l2BuildCell.includes('不设 2 路硬上限'))
+    assert.ok(zhCopy.l2BuildCell.includes('2/3/4/5/6/7+'))
     assert.ok(zhCopy.l3BuildCell.includes('最低并发 2 路'))
+    assert.ok(zhCopy.l3BuildCell.includes('按复杂度弹性 2+ 路'))
+    assert.ok(zhCopy.l3BuildCell.includes('不设 2 路硬上限'))
+    assert.ok(zhCopy.l3BuildCell.includes('2/3/4/5/6/7+'))
     for (const field of [
       enCopy.blockSummary,
       enCopy.l2BuildCell,
@@ -624,6 +646,7 @@ test('v2.4.0 strategies & min-2 concurrency rule: all 4 stages unlock risk_tiere
       zhCopy.l3BuildCell
     ]) {
       assert.equal(/hermes/i.test(field), false)
+      assert.equal(field.includes('`--slot 1/2`'), false)
     }
   }
 })

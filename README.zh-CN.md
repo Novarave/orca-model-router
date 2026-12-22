@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md)
 
-面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.2**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、支持只读 Orca 本地会话/任务库增强与等待活跃子任务假停滞防误报的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
+面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.3**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、Stage ② **弹性 ≥2 路并发规则（不设 2 路硬上限）与 1–7 路派发模拟器**、支持只读 Orca 本地会话/任务库增强与等待活跃子任务假停滞防误报的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
 
 ---
 
@@ -14,7 +14,7 @@
 
 - **4 阶段多模型池（每阶段支持 0–4 个模型，按需自由配置）**：
   1. **① 需求与架构（Plan）**：澄清需求边界、划分 L0–L3 风险等级、冻结契约、单次识图转文字清单。
-  2. **② 开发与修复（Build）**：规则 1 按 `primary_fallback`（`#1 → #2 → #3`）择优；规则 2 凡可无冲突拆分任务，无论主用或兜底均使用**同一当前命中模型**按**最低并发 ≥2 路**子 Agent 隔离开发（默认不传 `--slot`、传独立 `--name` 与互不重叠文件边界；仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2`）。
+  2. **② 开发与修复（Build）**：规则 1 按 `primary_fallback`（`#1 → #2 → #3`）择优；规则 2 凡可无冲突拆分任务，无论主用或兜底均使用**同一当前命中模型**按**最低并发 2 路、不设 2 路硬上限**（按任务复杂度与可无冲突拆分的模块数自动调配 `2/3/4/5/6/7+` 路子 Agent）隔离开发（默认各路均不传 `--slot`、传独立 `--name` 与互不重叠文件边界；仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2/…`）。
   3. **③ 审核与终审（Review）**：强制**跨家族只读盲审**（绝不让同家族模型自审），支持**按风险分级**（L1/L2 单审、L3 并行双审）、**全员双审**与**主用+兜底**；仅因真实使用可触发的 P0/P1 打回（对抗性 fuzz 降级为 P2 / 已知限制不阻断），连续 2 轮无收敛立即刹车，按需最多 10 轮硬上限（放行即停）。
   4. **④ 杂活与部署（Ops）**：承接部署验证、长日志压缩与 0-Token 确定性巡检脚本，不越权修改核心业务代码。
 - **快速切换熔断规范**：遇明确限流/余额不足/认证错误 **0 秒等待**立即顺延切换；连续 **90–120 秒**无进展判定假死，先核查工作区无半成品冲突并确认旧任务已终止后再切换下一顺位模型。
@@ -33,10 +33,11 @@
   - 实时读取 `~/.orca/model-routing.json`，严格按阶段池 `#1 → #2 → #3 …` 顺序执行，遇额度/限流/认证/Worker 失败自动顺延池内下一模型（跨 Antigravity / Codex / Claude / OpenCode / Hermes），**绝不使用池外模型**。
   - 支持 `--mode {readonly,write,deploy}`（`deploy` 启动或回执异常一律禁止自动顺延重试并记录 `deploy_no_auto_retry`；`write` + `current` 提示 `dirty_workspace_possible`）、`--privacy {public,internal,secret}`（`secret` 拦截非官方中转并在无可用官方渠道时 fail-closed）、`--task-id <slug>` + `--accept-risk`（同级 `fcntl.flock` `0o600` / `O_NOFOLLOW` 原子预占与回填，严守 10 轮硬上限）、`--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`，同时保留相对 `--spec-file` 解析、Hermes 隔离、额度预检、空闲自动收口与实时运行记录写入。
 - **Antigravity 官方推理档位映射与额度熔断提示**：当推理强度超出 Orca 静态预校验集合 `{low, medium, high}`（如 `xhigh` / `none` / `minimal` / `max`）时，在 `dispatch` JSON、Markdown 手册、派发模拟器与 `bin/stage-dispatch.py` 中统一映射为官方复合模型 ID（如 `--model <model>-xhigh` 并省略 `--effort`）；当渠道触发限流或额度桶归零时，状态页内联展示熔断保护提示。
-- **全渠道脱敏额度总览、超 30 分钟过期提醒与顶栏版本徽章**：只读解析本地 `orca account list --json` 自动发现所有活跃订阅渠道（含 Antigravity 托管账号池与已发现 OpenCode 通道）的剩余百分比与重置倒计时（零邮箱、零密钥、零令牌），对超过 30 分钟未刷新的额度快照展示标黄 **「可能已过期」** 徽章与刷新指引；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.2`）与额度胶囊。
+- **全渠道脱敏额度总览、超 30 分钟过期提醒与顶栏版本徽章**：只读解析本地 `orca account list --json` 自动发现所有活跃订阅渠道（含 Antigravity 托管账号池与已发现 OpenCode 通道）的剩余百分比与重置倒计时（零邮箱、零密钥、零令牌），对超过 30 分钟未刷新的额度快照展示标黄 **「可能已过期」** 徽章与刷新指引；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.3`）与额度胶囊。
 - **阶段备注全自动生成**：各阶段 `note` 由模型池（主用 / 兜底 + 推理强度）实时确定性推导，面板中只读展示并随模型/档位/顺序/语言切换即时更新，彻底消除过时手写备注。
 - **自动发现本机模型 + 完整中英双语实时切换（`EN` ↔ `中文`）**：自动探测本机 Orca CLI 模型及可选 `~/.hermes/config.yaml` 文本模型，支持一键「按本机已装模型自动填充参考」，顶栏一键实时切换全部 UI、实时监控文案、Markdown 手册与受管规则区块语言。
-- **交互式派发模拟器与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
+- **交互式派发模拟器（支持 1–7 路）与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令（支持 **1–7 路并行任务数**切换与严格整数校验）；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
+- **v2.4.3 更新说明**：明确 Stage ② 开发与修复为**最低并发 2 路、不设 2 路硬上限**，按任务复杂度与可无冲突拆分的模块数自动调配（`2/3/4/5/6/7+` 路均可；默认各路不传 `--slot` 同走当前命中模型，仅主动跨模型分流 `parallel_split` 传 `--slot 1/2/…`，兜底同样遵循）；同步将派发模拟器并行任务数选项与输入校验由 `1–3` 路扩展至 **`1–7` 路**。完整历史变更见 [更新日志](./CHANGELOG.md)。
 
 ---
 
@@ -70,7 +71,7 @@ orca plugin install .
 orca plugin dev load .
 ```
 
-> **从 v1.0.0 / v2.3.x / v2.4.0 / v2.4.1 升级提示**：v2.4.2 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。每次功能或修复更新均严格递增补丁版本号，并直接从 `orca-plugin.json` 动态渲染在面板顶栏右上角。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
+> **从 v1.0.0 / v2.3.x / v2.4.0 / v2.4.1 / v2.4.2 升级提示**：v2.4.3 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。每次功能或修复更新均严格递增补丁版本号，并直接从 `orca-plugin.json` 动态渲染在面板顶栏右上角。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
 
 ---
 
@@ -96,17 +97,17 @@ orca plugin dev load .
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --spec-file '/path/to/spec.md' --repo '<repo>'
 
-   # 同模型多路并发开发（默认不传 --slot，各路传独立 --name 同走当前顺位模型）
+   # 同模型多路并发开发（最低 2 路、按复杂度弹性 2/3/4/5/6/7+ 路：默认不传 --slot，各路传独立 --name 同走当前顺位模型）
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --name feat-api --spec-file '/path/to/api-spec.md' --repo '<repo>'
 
-   # 仅主动横向分摊不同模型（parallel_split）时传 --slot 1 / 2 / …
+   # 仅主动横向分摊不同模型（parallel_split）时传 --slot 1/2/…
    python3 <plugin-dir>/bin/stage-dispatch.py \
      --stage build --slot 2 --name feat-ui --spec-file '/path/to/ui-spec.md' --repo '<repo>'
 
    # 部署防重试 / secret 隐私拦截 / 10 轮账本上限护栏
    python3 <plugin-dir>/bin/stage-dispatch.py \
-     --stage ops --mode deploy --privacy secret --task-id release-v242 \
+     --stage ops --mode deploy --privacy secret --task-id release-v243 \
      --spec-file '/path/to/deploy-spec.md' --repo '<repo>'
    ```
 7. **查看实时监控**：切换到「实时」标签页（或点击底部状态栏实时监控入口），实时查看当前项目聊天状态、模型归属、子任务调用模型、审核结论、外部 Hermes 任务与停滞告警。

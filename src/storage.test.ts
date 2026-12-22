@@ -1333,31 +1333,57 @@ test('v2.4.0 OpenCode CLI discovery, AGENTS.md sync/cleanup, conditional Hermes 
   })
 })
 
-test('v2.4.1 rendered handbooks and <=20-line managed blocks clarify same-model >=2 concurrency (omit --slot, distinct --name)', () => {
-  const enCfg = makeSampleConfig('en')
-  enCfg.stages.build.strategy = 'primary_fallback'
-  const zhCfg = makeSampleConfig('zh')
-  zhCfg.stages.build.strategy = 'primary_fallback'
+test('v2.4.3 rendered handbooks and <=20-line managed blocks enforce elastic >=2 same-model concurrency (no 2-way hard cap, 2/3/4/5/6/7+, omit --slot, --slot 1/2/...)', () => {
+  for (const buildStrategy of ['primary_fallback', 'parallel_split'] as const) {
+    const enCfg = makeSampleConfig('en')
+    enCfg.stages.build.strategy = buildStrategy
+    const zhCfg = makeSampleConfig('zh')
+    zhCfg.stages.build.strategy = buildStrategy
 
-  const enBlock = renderManagedRuleBlock(enCfg)
-  const zhBlock = renderManagedRuleBlock(zhCfg)
-  assert.ok(enBlock.split('\n').length <= 20)
-  assert.ok(zhBlock.split('\n').length <= 20)
-  assert.ok(enBlock.includes('omit `--slot`'))
-  assert.ok(enBlock.includes('distinct `--name'))
-  assert.ok(enBlock.includes('parallel_split'))
-  assert.ok(zhBlock.includes('不传 `--slot`'))
-  assert.ok(zhBlock.includes('--name'))
-  assert.ok(zhBlock.includes('parallel_split'))
+    const enBlock = renderManagedRuleBlock(enCfg)
+    const zhBlock = renderManagedRuleBlock(zhCfg)
+    const enMd = renderRoutingMarkdown(enCfg)
+    const zhMd = renderRoutingMarkdown(zhCfg)
 
-  const enMd = renderRoutingMarkdown(enCfg)
-  const zhMd = renderRoutingMarkdown(zhCfg)
-  assert.ok(enMd.includes('Rule 1 (Model Selection)'))
-  assert.ok(enMd.includes('Rule 2 (Concurrency)'))
-  assert.ok(enMd.includes('same active model'))
-  assert.ok(zhMd.includes('规则 1（选模型）'))
-  assert.ok(zhMd.includes('规则 2（并发路数）'))
-  assert.ok(zhMd.includes('同一当前命中模型'))
+    assert.ok(enBlock.split('\n').length <= 20)
+    assert.ok(zhBlock.split('\n').length <= 20)
+
+    assert.ok(enMd.includes('Rule 1 (Model Selection)'))
+    assert.ok(enMd.includes('Rule 2 (Concurrency)'))
+    assert.ok(enMd.includes('same active model'))
+    assert.ok(enMd.includes('never treat 2 as a ceiling'))
+    for (const doc of [enMd, enBlock]) {
+      assert.ok(doc.includes('no 2-way hard cap'))
+      assert.ok(doc.includes('no hard cap'))
+      assert.ok(doc.includes('2/3/4/5/6/7+'))
+      assert.ok(doc.includes('omit `--slot`'))
+      assert.ok(doc.includes('distinct `--name'))
+      assert.ok(doc.includes('parallel_split'))
+      assert.ok(doc.includes('--slot 1/2/...'))
+      assert.equal(doc.includes('`--slot 1/2`'), false)
+      assert.equal(/hermes/i.test(doc), false)
+    }
+
+    assert.ok(zhMd.includes('② 开发与修复并发硬规则（最低 2 路、不设硬上限，主用与兜底均遵循）'))
+    assert.ok(zhMd.includes('严禁误当成限制死 2 路'))
+    assert.ok(zhMd.includes('规则 1（选模型）'))
+    assert.ok(zhMd.includes('规则 2（并发路数）'))
+    assert.ok(zhMd.includes('同一当前命中模型'))
+    for (const doc of [zhMd, zhBlock]) {
+      assert.ok(doc.includes('最低 2 路'))
+      assert.ok(doc.includes('最低并发 2 路'))
+      assert.ok(doc.includes('不设硬上限'))
+      assert.ok(doc.includes('不设 2 路硬上限'))
+      assert.ok(doc.includes('2/3/4/5/6/7+'))
+      assert.ok(doc.includes('兜底同样遵循'))
+      assert.ok(doc.includes('均不传 `--slot`'))
+      assert.ok(doc.includes('--name <worktree名>'))
+      assert.ok(doc.includes('parallel_split'))
+      assert.ok(doc.includes('--slot 1/2/…'))
+      assert.equal(doc.includes('`--slot 1/2`'), false)
+      assert.equal(/hermes/i.test(doc), false)
+    }
+  }
 })
 
 test('v2.4.1 stage-dispatch.py hardening: deploy no-auto-retry, privacy=secret, concurrent 9+2 & 8+3 atomic ledger, symlink lock fail-closed, and SECRET_REDACT_RE', () => {

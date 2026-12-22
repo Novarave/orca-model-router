@@ -247,36 +247,36 @@ export function buildStrategyCopy(
     return {
       blockSummary: pickText(
         locale,
-        'Build runs in primary-with-fallback order (#1 primary, failing over #2 -> #3 on quota/rate-limit/circuit-breaker) with at least 2 concurrent sub-agents on the same active model for conflict-free splittable tasks (omit `--slot` and pass distinct `--name <worktree>` with non-overlapping file boundaries, never editing the same file concurrently; only pass `--slot 1/2` when intentionally splitting across different models in `parallel_split`; fallback models follow the same min-2 concurrency rule; single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
-        '② 按「主用+兜底」顺序执行（优先 #1 主用，无额度/限流/熔断再按序顺延 #2→#3），凡可无冲突拆分任务须用同一当前命中模型最低并发 2 路子 Agent（默认各路均不传 `--slot` 以免拆给备用模型，分别传不同 `--name <worktree名>` 与互不重叠文件边界、绝不重复写同文件；仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2`；兜底同样遵循最低并发 2 路），仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
+        'Build runs in primary-with-fallback order (#1 primary, failing over #2 -> #3 on quota/rate-limit/circuit-breaker) with at least 2 concurrent sub-agents and no 2-way hard cap on the same active model for conflict-free splittable tasks, scaling dynamically by task complexity and splittable modules (2/3/4/5/6/7+ workers; omit `--slot` and pass distinct `--name <worktree>` with non-overlapping file boundaries, never editing the same file concurrently; only pass `--slot 1/2/...` when intentionally splitting across different models in `parallel_split`; fallback models follow the same min-2 concurrency rule with no hard cap; single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
+        '② 按「主用+兜底」顺序执行（优先 #1 主用，无额度/限流/熔断再按序顺延 #2→#3），凡可无冲突拆分任务须用同一当前命中模型最低并发 2 路且不设 2 路硬上限，按任务复杂度与可无冲突拆分的模块数自动调配子 Agent 数量（2/3/4/5/6/7+ 路均可；默认各路均不传 `--slot` 以免拆给备用模型，分别传不同 `--name <worktree名>` 与互不重叠文件边界、绝不重复写同文件；仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2/…`；兜底同样遵循最低并发 2 路且不设硬上限），仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
       ),
       l2BuildCell: pickText(
         locale,
-        'Build #1 primary-fallback · min 2 concurrent sub-agents on same active model (omit `--slot`, distinct `--name`, conflict-free split; fallback follows same rule)',
-        '② #1 顺序主备 · 同模型最低并发 2 路子 Agent（默认各路不传 `--slot`、独立 `--name`，无冲突拆分，兜底同样遵循）'
+        'Build #1 primary-fallback · min 2 concurrent sub-agents, elastic 2+ by complexity on same active model (no 2-way hard cap, 2/3/4/5/6/7+ workers; omit `--slot`, distinct `--name`, conflict-free split; fallback follows same rule)',
+        '② #1 顺序主备 · 同模型最低并发 2 路、按复杂度弹性 2+ 路（不设 2 路硬上限，2/3/4/5/6/7+ 路均可；默认各路不传 `--slot`、独立 `--name`，无冲突拆分，兜底同样遵循）'
       ),
       l3BuildCell: pickText(
         locale,
-        'Build #1 primary-fallback · min 2 concurrent sub-agents on same active model + full tests (omit `--slot`; fallback follows same rule)',
-        '② #1 顺序主备 · 同模型最低并发 2 路子 Agent + 完整自测（默认各路不传 `--slot`，兜底同样遵循）'
+        'Build #1 primary-fallback · min 2 concurrent sub-agents, elastic 2+ by complexity on same active model + full tests (no 2-way hard cap, 2/3/4/5/6/7+ workers; omit `--slot`; fallback follows same rule)',
+        '② #1 顺序主备 · 同模型最低并发 2 路、按复杂度弹性 2+ 路 + 完整自测（不设 2 路硬上限，2/3/4/5/6/7+ 路均可；默认各路不传 `--slot`，兜底同样遵循）'
       )
     }
   }
   return {
     blockSummary: pickText(
       locale,
-      'Build splits multi-module tasks with at least 2 concurrent sub-agents on conflict-free splittable tasks (Plan freezes shared contracts and partitions isolated worktrees & non-overlapping file boundaries first; never edit the same file concurrently; omit `--slot` with distinct `--name <worktree>` to run the same active model concurrently, and pass `--slot 1/2` only when intentionally splitting across different models in `parallel_split`); fallback models follow the same min-2 concurrency rule (single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
-      '② 多模块横向并行分流，凡可无冲突拆分任务最低并发 2 路子 Agent（并行前由 ① 冻结契约并划分独立 worktree 与互不重叠文件边界、绝不重复写同文件；默认各路均不传 `--slot` 同走当前顺位模型、分别传不同 `--name <worktree名>`，仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2`），限流/熔断顺延备选后兜底同样遵循最低并发 2 路，仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
+      'Build splits multi-module tasks with at least 2 concurrent sub-agents and no 2-way hard cap on conflict-free splittable tasks, scaling dynamically by task complexity and splittable modules (2/3/4/5/6/7+ workers; Plan freezes shared contracts and partitions isolated worktrees & non-overlapping file boundaries first; never edit the same file concurrently; omit `--slot` with distinct `--name <worktree>` to run the same active model concurrently, and pass `--slot 1/2/...` only when intentionally splitting across different models in `parallel_split`); fallback models follow the same min-2 concurrency rule with no hard cap (single-worker only for tiny single-file or strictly serial tasks with a stated reason)',
+      '② 多模块横向并行分流，凡可无冲突拆分任务最低并发 2 路且不设 2 路硬上限，按任务复杂度与可无冲突拆分的模块数自动调配子 Agent 数量（2/3/4/5/6/7+ 路均可；并行前由 ① 冻结契约并划分独立 worktree 与互不重叠文件边界、绝不重复写同文件；默认各路均不传 `--slot` 同走当前顺位模型、分别传不同 `--name <worktree名>`，仅主动横向分摊不同模型 `parallel_split` 时才传 `--slot 1/2/…`），限流/熔断顺延备选后兜底同样遵循最低并发 2 路且不设硬上限，仅极小单文件或强串行无法无冲突拆分时允许单路并说明原因'
     ),
     l2BuildCell: pickText(
       locale,
-      'Parallel split · min 2 concurrent sub-agents (distinct `--name`, `--slot 1/2` only when splitting across different models; conflict-free split; fallback follows same rule; never edit same file)',
-      '多模块并行分流 · 最低并发 2 路子 Agent（独立 `--name`、仅横向分摊不同模型传 `--slot 1/2`，无冲突拆分，兜底同样遵循，绝不重复写同文件）'
+      'Parallel split · min 2 concurrent sub-agents, elastic 2+ by complexity (no 2-way hard cap, 2/3/4/5/6/7+ workers; distinct `--name`, `--slot 1/2/...` only when splitting across different models; conflict-free split; fallback follows same rule; never edit same file)',
+      '多模块并行分流 · 最低并发 2 路、按复杂度弹性 2+ 路（不设 2 路硬上限，2/3/4/5/6/7+ 路均可；独立 `--name`、仅横向分摊不同模型传 `--slot 1/2/…`，无冲突拆分，兜底同样遵循，绝不重复写同文件）'
     ),
     l3BuildCell: pickText(
       locale,
-      'Parallel split · min 2 concurrent sub-agents + full test suite (fallback follows same rule)',
-      '② 并行分流 · 最低并发 2 路子 Agent + 完整自测（兜底同样遵循）'
+      'Parallel split · min 2 concurrent sub-agents, elastic 2+ by complexity + full test suite (no 2-way hard cap, 2/3/4/5/6/7+ workers; fallback follows same rule)',
+      '② 并行分流 · 最低并发 2 路、按复杂度弹性 2+ 路 + 完整自测（不设 2 路硬上限，2/3/4/5/6/7+ 路均可；兜底同样遵循）'
     )
   }
 }

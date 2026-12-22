@@ -153,12 +153,29 @@ function getRiskOptions(locale: UiLocale): { value: RiskLevel; label: string }[]
   ]
 }
 
-function getParallelTaskOptions(locale: UiLocale): { value: string; label: string }[] {
-  return [
-    { value: '1', label: pickText(locale, '1 task (single)', '1 路单任务') },
-    { value: '2', label: pickText(locale, '2 parallel tasks', '2 路并行') },
-    { value: '3', label: pickText(locale, '3 parallel tasks', '3 路并行') }
+export const PARALLEL_TASK_OPTIONS: Record<UiLocale, readonly { value: string; label: string }[]> = {
+  en: [
+    { value: '1', label: '1 task (single)' },
+    { value: '2', label: '2 parallel tasks' },
+    { value: '3', label: '3 parallel tasks' },
+    { value: '4', label: '4 parallel tasks' },
+    { value: '5', label: '5 parallel tasks' },
+    { value: '6', label: '6 parallel tasks' },
+    { value: '7', label: '7 parallel tasks' }
+  ],
+  zh: [
+    { value: '1', label: '1 路单任务' },
+    { value: '2', label: '2 路并行' },
+    { value: '3', label: '3 路并行' },
+    { value: '4', label: '4 路并行' },
+    { value: '5', label: '5 路并行' },
+    { value: '6', label: '6 路并行' },
+    { value: '7', label: '7 路并行' }
   ]
+} as const
+
+export function getParallelTaskOptions(locale: UiLocale): { value: string; label: string }[] {
+  return PARALLEL_TASK_OPTIONS[locale].map((opt) => ({ ...opt }))
 }
 
 function formatResolvedRole(role: ResolvedTarget['role'], locale: UiLocale): string {

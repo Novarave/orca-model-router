@@ -461,3 +461,78 @@ test('v2.4.0 worker OpenCode integration: accepts native efforts on empty CLI ef
     env.cleanup()
   }
 })
+
+test('v2.4.3 worker save writes bilingual elastic >=2 concurrency rules (no 2-way hard cap, 2/3/4/5/6/7+, <=20-line managed block) to disk', async () => {
+  const env = createIsolatedEnv()
+  try {
+    const geminiDir = path.join(env.homeDir, '.gemini')
+    fs.mkdirSync(geminiDir, { recursive: true })
+    const geminiPath = path.join(geminiDir, 'GEMINI.md')
+    fs.writeFileSync(geminiPath, '# Personal Rules\n', 'utf8')
+
+    const host = mockHost({ capabilities: ['storage:own', 'notifications:show'] })
+    const mounted = await mountWorker(worker, { host })
+    try {
+      const stages = {
+        plan: {
+          strategy: 'risk_tiered' as const,
+          models: [{ model: 'claude/claude-opus-4', effort: 'high' as const }],
+          note: ''
+        },
+        build: {
+          strategy: 'primary_fallback' as const,
+          models: [
+            { model: 'antigravity/gemini-2.5-pro', effort: 'xhigh' as const },
+            { model: 'claude/claude-sonnet-4', effort: 'high' as const }
+          ],
+          note: ''
+        },
+        review: {
+          strategy: 'risk_tiered' as const,
+          models: [{ model: 'codex/gpt-5', effort: 'high' as const }],
+          note: ''
+        },
+        ops: { strategy: 'primary_fallback' as const, models: [], note: '' }
+      }
+
+      const savedEn = await mounted.request('routing.save', {
+        locale: 'en',
+        syncGlobalRules: true,
+        stages,
+        expectedUpdatedAt: null
+      })
+      const mdPath = path.join(env.homeDir, '.orca', 'model-routing.md')
+      const enGemini = fs.readFileSync(geminiPath, 'utf8')
+      const enMd = fs.readFileSync(mdPath, 'utf8')
+      assert.match(enGemini, /no hard cap/)
+      assert.match(enGemini, /no 2-way hard cap/)
+      assert.match(enGemini, /2\/3\/4\/5\/6\/7\+/)
+      assert.match(enGemini, /--slot 1\/2\/\.\.\./)
+      assert.equal(enGemini.includes('`--slot 1/2`'), false)
+      assert.match(enMd, /never treat 2 as a ceiling/)
+      assert.match(enMd, /2\/3\/4\/5\/6\/7\+/)
+
+      await mounted.request('routing.save', {
+        locale: 'zh',
+        syncGlobalRules: true,
+        stages,
+        expectedUpdatedAt: savedEn.config.updatedAt,
+        expectedSha256: savedEn.diagnostics.configSha256 ?? undefined
+      })
+      const zhGemini = fs.readFileSync(geminiPath, 'utf8')
+      const zhMd = fs.readFileSync(mdPath, 'utf8')
+      assert.match(zhGemini, /不设硬上限/)
+      assert.match(zhGemini, /不设 2 路硬上限/)
+      assert.match(zhGemini, /2\/3\/4\/5\/6\/7\+/)
+      assert.match(zhGemini, /--slot 1\/2\/…/)
+      assert.equal(zhGemini.includes('`--slot 1/2`'), false)
+      assert.match(zhMd, /② 开发与修复并发硬规则（最低 2 路、不设硬上限，主用与兜底均遵循）/)
+      assert.match(zhMd, /严禁误当成限制死 2 路/)
+      assert.match(zhMd, /2\/3\/4\/5\/6\/7\+/)
+    } finally {
+      await mounted.deactivate()
+    }
+  } finally {
+    env.cleanup()
+  }
+})
