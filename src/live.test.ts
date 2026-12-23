@@ -2679,3 +2679,1083 @@ test('v2.4.2 waiting-on-children false stall suppression: healthy children suppr
     clearLiveCollectorCache()
   }
 })
+
+test('v2.4.6 worktree ps pagination: --limit 1000 initial fetch, bounded truncated follow-up, graceful failure fallback, and row #205 focus accuracy', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_200_000_000
+  const stages = makeSampleStages('en')
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-v246-page-'))
+
+  const build205Worktrees = (): Array<Record<string, unknown>> => {
+    const list: Array<Record<string, unknown>> = []
+    for (let i = 1; i <= 205; i += 1) {
+      if (i === 198) {
+        list.push({
+          worktreeId: 'repo-ops::/workspace/store-ops-demo',
+          repoId: 'repo-ops',
+          repo: 'store-ops-demo',
+          displayName: 'main',
+          path: '/workspace/store-ops-demo',
+          branch: 'main',
+          status: 'working',
+          isActive: false,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-ops-198',
+              orcaSessionId: 'sess-ops-198',
+              agentType: 'antigravity',
+              state: 'working',
+              updatedAt: now - 5_000,
+              children: []
+            }
+          ]
+        })
+      } else if (i === 205) {
+        list.push({
+          worktreeId: 'repo-proxy::/workspace/proxy-manager-demo',
+          repoId: 'repo-proxy',
+          repo: 'proxy-manager-demo',
+          displayName: 'main',
+          path: '/workspace/proxy-manager-demo',
+          branch: 'main',
+          status: 'idle',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: []
+        })
+      } else {
+        list.push({
+          worktreeId: `repo-filler-${i}::/workspace/filler-${i}`,
+          repoId: `repo-filler-${i}`,
+          repo: `filler-${i}`,
+          displayName: `filler-${i}`,
+          path: `/workspace/filler-${i}`,
+          branch: 'main',
+          status: 'idle',
+          isActive: false,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: []
+        })
+      }
+    }
+    return list
+  }
+
+  try {
+    const all205 = build205Worktrees()
+
+    // Case 1: Initial --limit 1000 fetches all 205 rows and selects row #205 over active row #198
+    const callsCase1: string[][] = []
+    const runnerCase1: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          callsCase1.push([...args])
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { worktrees: all205, truncated: false, totalCount: 205 }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap1 = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-proxy::/workspace/proxy-manager-demo',
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: runnerCase1,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(callsCase1.length, 1)
+    assert.deepEqual(callsCase1[0], ['worktree', 'ps', '--limit', '1000', '--json'])
+    assert.equal(snap1.focusedWorkspaceId, 'repo-proxy::/workspace/proxy-manager-demo')
+    assert.equal(snap1.workspaces[0]?.worktreeId, 'repo-proxy::/workspace/proxy-manager-demo')
+    assert.equal(snap1.workspaces[0]?.repo, 'proxy-manager-demo')
+    assert.equal(snap1.workspaces[0]?.isFocused, true)
+    assert.equal(snap1.worktreeTruncated, undefined)
+
+    // Case 2: Initial call reports truncated: true (200 rows returned of 205) -> bounded follow-up fetches 205 rows
+    clearLiveCollectorCache()
+    const callsCase2: string[][] = []
+    const runnerCase2: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          callsCase2.push([...args])
+          if (callsCase2.length === 1) {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: { worktrees: all205.slice(0, 200), truncated: true, totalCount: 205 }
+              })
+            }
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { worktrees: all205, truncated: false, totalCount: 205 }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap2 = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-proxy::/workspace/proxy-manager-demo',
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: runnerCase2,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(callsCase2.length, 2)
+    assert.deepEqual(callsCase2[0], ['worktree', 'ps', '--limit', '1000', '--json'])
+    assert.deepEqual(callsCase2[1], ['worktree', 'ps', '--limit', '2000', '--json'])
+    assert.equal(snap2.focusedWorkspaceId, 'repo-proxy::/workspace/proxy-manager-demo')
+    assert.equal(snap2.workspaces[0]?.repo, 'proxy-manager-demo')
+    assert.equal(snap2.worktreeTruncated, undefined)
+
+    // Case 3: Follow-up fetch times out -> gracefully retains initial 200 entries, sets worktreeTruncated: true,
+    // and NEVER misidentifies row #198 ("main") as focused row #205
+    clearLiveCollectorCache()
+    const callsCase3: string[][] = []
+    const runnerCase3: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          callsCase3.push([...args])
+          if (callsCase3.length === 1) {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: { worktrees: all205.slice(0, 200), truncated: true, totalCount: 2500 }
+              })
+            }
+          }
+          throw new Error('ETIMEDOUT: follow-up worktree ps timed out')
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap3 = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-proxy::/workspace/proxy-manager-demo',
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: runnerCase3,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(callsCase3.length, 2)
+    assert.deepEqual(callsCase3[1], ['worktree', 'ps', '--limit', '2500', '--json'])
+    assert.equal(snap3.cliAvailable, true)
+    assert.equal(snap3.worktreeTruncated, true)
+    assert.equal(snap3.focusedWorkspaceId, null)
+    assert.equal(snap3.workspaces.some((w) => w.isFocused), false)
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('v2.4.6 anti-misidentification focus resolution: non-empty missing focusedWorkspaceId never cross-matches main, ambiguous null-id returns null, and normalized path/same-repo fallback works', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_210_000_000
+  const stages = makeSampleStages('en')
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-v246-focus-'))
+
+  const makeRunner = (worktrees: Array<Record<string, unknown>>): LiveCommandRunner => ({
+    async exec(bin, args) {
+      if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { stdout: JSON.stringify({ ok: true, result: { worktrees } }) }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return { stdout: JSON.stringify({ ok: true, result: { workers: [] } }) }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+      }
+      throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+    }
+  })
+
+  try {
+    // Case 0: Priority 1 — isActive: true from un-truncated `worktree ps` takes priority even when host context points elsewhere
+    const isActivePrioritySnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-other::/workspace/other-app',
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: makeRunner([
+        {
+          worktreeId: 'repo-other::/workspace/other-app',
+          repoId: 'repo-other',
+          repo: 'other-app',
+          displayName: 'main',
+          path: '/workspace/other-app',
+          branch: 'main',
+          status: 'idle',
+          isActive: false,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: []
+        },
+        {
+          worktreeId: 'repo-active::/workspace/active-app',
+          repoId: 'repo-active',
+          repo: 'active-app',
+          displayName: 'main',
+          path: '/workspace/active-app',
+          branch: 'main',
+          status: 'working',
+          isActive: true,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-active',
+              orcaSessionId: 'sess-active',
+              agentType: 'antigravity',
+              state: 'working',
+              updatedAt: now - 3_000,
+              children: []
+            }
+          ]
+        }
+      ]),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(isActivePrioritySnap.focusedWorkspaceId, 'repo-active::/workspace/active-app')
+    assert.equal(isActivePrioritySnap.workspaces[0]?.worktreeId, 'repo-active::/workspace/active-app')
+    assert.equal(isActivePrioritySnap.workspaces[0]?.isFocused, true)
+
+    // Case 1: When no row has isActive, non-empty focusedWorkspaceId missing from worktrees NEVER falls through to unrelated repo's "main"
+    clearLiveCollectorCache()
+    const missingIdSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-external::/workspace/external-app',
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: makeRunner([
+        {
+          worktreeId: 'repo-other::/workspace/other-app',
+          repoId: 'repo-other',
+          repo: 'other-app',
+          displayName: 'main',
+          path: '/workspace/other-app',
+          branch: 'main',
+          status: 'working',
+          isActive: false,
+          isMainWorktree: true,
+          workspaceKind: 'worktree',
+          childWorktreeIds: [],
+          agents: [
+            {
+              paneKey: 'pane-other',
+              orcaSessionId: 'sess-other',
+              agentType: 'antigravity',
+              state: 'working',
+              updatedAt: now - 3_000,
+              children: []
+            }
+          ]
+        }
+      ]),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(missingIdSnap.focusedWorkspaceId, null)
+    assert.equal(missingIdSnap.focusedDisplayName, null)
+    assert.equal(missingIdSnap.workspaces[0]?.isFocused, false)
+
+    // Case 2: Null focusedWorkspaceId + multiple "main" displayNames (even when one is active) -> returns null rather than guessing
+    clearLiveCollectorCache()
+    const multiMainWorktrees = [
+      {
+        worktreeId: 'repo-a::/workspace/repo-a',
+        repoId: 'repo-a',
+        repo: 'repo-a',
+        displayName: 'main',
+        path: '/workspace/repo-a',
+        branch: 'main',
+        status: 'working',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: [
+          {
+            paneKey: 'pane-a',
+            orcaSessionId: 'sess-a',
+            agentType: 'codex',
+            state: 'working',
+            updatedAt: now - 2_000,
+            children: []
+          }
+        ]
+      },
+      {
+        worktreeId: 'repo-b::/workspace/repo-b',
+        repoId: 'repo-b',
+        repo: 'repo-b',
+        displayName: 'main',
+        path: '/workspace/repo-b',
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      }
+    ]
+    const ambiguousMainSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: null,
+      focusedDisplayName: 'main',
+      stages,
+      locale: 'en',
+      runner: makeRunner(multiMainWorktrees),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(ambiguousMainSnap.focusedWorkspaceId, null)
+    assert.equal(ambiguousMainSnap.workspaces.some((w) => w.isFocused), false)
+
+    // Case 3: When no row has isActive, normalized trailing-slash path match, child-to-parent match, and same-repoId fallback work
+    clearLiveCollectorCache()
+    const richWorktrees = [
+      {
+        worktreeId: 'repo-a::/workspace/repo-a',
+        repoId: 'repo-a',
+        repo: 'repo-a',
+        displayName: 'main',
+        path: '/workspace/repo-a',
+        branch: 'main',
+        status: 'working',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: ['repo-a::/workspace/repo-a/child-listed'],
+        agents: []
+      },
+      {
+        worktreeId: 'repo-b::/workspace/repo-b-feat',
+        repoId: 'repo-b',
+        repo: 'repo-b',
+        displayName: 'feat-b',
+        path: '/workspace/repo-b-feat',
+        branch: 'feat/b',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      },
+      {
+        worktreeId: 'repo-b::/workspace/repo-b',
+        repoId: 'repo-b',
+        repo: 'repo-b',
+        displayName: 'main',
+        path: '/workspace/repo-b',
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      }
+    ]
+
+    const normPathSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: '/workspace/repo-b/',
+      stages,
+      locale: 'en',
+      runner: makeRunner(richWorktrees),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(normPathSnap.focusedWorkspaceId, 'repo-b::/workspace/repo-b')
+
+    clearLiveCollectorCache()
+    const sameRepoFallbackSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-b::/workspace/repo-b-unlisted-child',
+      stages,
+      locale: 'en',
+      runner: makeRunner(richWorktrees),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(sameRepoFallbackSnap.focusedWorkspaceId, 'repo-b::/workspace/repo-b')
+
+    clearLiveCollectorCache()
+    const childToParentSnap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-a::/workspace/repo-a/child-listed',
+      stages,
+      locale: 'en',
+      runner: makeRunner(richWorktrees),
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+    assert.equal(childToParentSnap.focusedWorkspaceId, 'repo-a::/workspace/repo-a')
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('v2.4.6 stage-dispatch full-path matching & truncation protection: pure stage-dispatch run ranks above 45 dead historical child worktrees and never false-matches sibling paths', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_220_000_000
+  const stages = makeSampleStages('en')
+
+  // 1) Pure unit verification of pickActiveStageDispatchRun full-path vs short-name matching
+  const pathRun: StageDispatchRunRecord = {
+    runId: 'run-alpha-path',
+    stage: 'build',
+    repo: 'path:/workspace/alpha/',
+    status: 'running',
+    startedAt: now - 15_000,
+    updatedAt: now - 2_000,
+    current: { index: 1, model: 'opencode/provider-a/kimi-k3-pro', dispatchId: null }
+  }
+  const shortRun: StageDispatchRunRecord = {
+    runId: 'run-beta-short',
+    stage: 'review',
+    repo: 'name:beta',
+    status: 'running',
+    startedAt: now - 12_000,
+    updatedAt: now - 1_000,
+    current: { index: 1, model: 'codex/gpt-5', dispatchId: null }
+  }
+
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [pathRun],
+      { repo: 'alpha', displayName: 'main', path: '/workspace/alpha' },
+      now
+    )?.runId,
+    'run-alpha-path'
+  )
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [pathRun],
+      { repo: 'alpha-2', displayName: 'main', path: '/workspace/alpha-2' },
+      now
+    ),
+    null
+  )
+  // Two clones with identical basename ("alpha") at different full paths must never collide
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [pathRun],
+      { repo: 'alpha', displayName: 'alpha', path: '/workspace/clone-2/alpha' },
+      now
+    ),
+    null
+  )
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [shortRun],
+      { repo: 'beta', displayName: 'main', path: '/workspace/beta' },
+      now
+    )?.runId,
+    'run-beta-short'
+  )
+
+  // 2) Full collector test: 1 focused idle workspace + 45 dead historical child worktrees (with settled dispatches)
+  //    + /workspace/alpha (pure stage-dispatch OpenCode run, 0 Orca agents) + /workspace/alpha-2 (must NOT match)
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-v246-stage-'))
+  try {
+    fs.writeFileSync(
+      path.join(runsDir, 'run-alpha.json'),
+      JSON.stringify({
+        runId: 'run-alpha-live',
+        stage: 'build',
+        repo: '/workspace/alpha',
+        status: 'running',
+        startedAt: now - 20_000,
+        updatedAt: now - 1_500,
+        current: { index: 1, model: 'opencode/provider-a/kimi-k3-pro', dispatchId: null }
+      }),
+      'utf8'
+    )
+
+    const worktrees: Array<Record<string, unknown>> = [
+      {
+        worktreeId: 'repo-home::/workspace/home-idle',
+        repoId: 'repo-home',
+        repo: 'home-idle',
+        displayName: 'home-idle',
+        path: '/workspace/home-idle',
+        branch: 'main',
+        status: 'idle',
+        isActive: true,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      }
+    ]
+    const workers: Array<Record<string, unknown>> = []
+    for (let i = 1; i <= 45; i += 1) {
+      const padded = String(i).padStart(2, '0')
+      const wsId = `repo-dead-${padded}::/workspace/aaa-dead-child-${padded}`
+      worktrees.push({
+        worktreeId: wsId,
+        repoId: `repo-dead-${padded}`,
+        repo: `aaa-dead-child-${padded}`,
+        displayName: `aaa-dead-child-${padded}`,
+        path: `/workspace/aaa-dead-child-${padded}`,
+        branch: `feat/dead-${padded}`,
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      })
+      workers.push({
+        dispatchId: `disp_dead_${padded}`,
+        taskId: `task_dead_${padded}`,
+        state: 'succeeded',
+        liveness: 'exited',
+        agent: 'codex/gpt-5',
+        workspace: wsId
+      })
+    }
+    worktrees.push(
+      {
+        worktreeId: 'repo-alpha::/workspace/alpha',
+        repoId: 'repo-alpha',
+        repo: 'alpha',
+        displayName: 'zzz-alpha',
+        path: '/workspace/alpha',
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      },
+      {
+        worktreeId: 'repo-alpha2::/workspace/alpha-2',
+        repoId: 'repo-alpha2',
+        repo: 'alpha-2',
+        displayName: 'alpha-2',
+        path: '/workspace/alpha-2',
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      }
+    )
+
+    const runner: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { stdout: JSON.stringify({ ok: true, result: { worktrees } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const dispatchId = args[3]!
+          const matched = workers.find((w) => w.dispatchId === dispatchId)
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                dispatchId,
+                taskId: matched?.taskId ?? 'task_dead',
+                state: 'succeeded',
+                stage: 'settled',
+                liveness: 'exited',
+                workspace: matched?.workspace ?? null
+              }
+            })
+          }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-home::/workspace/home-idle',
+      stages,
+      locale: 'en',
+      runner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+
+    assert.equal(snap.workspaces.length, 40)
+    const alphaWs = snap.workspaces.find((w) => w.worktreeId === 'repo-alpha::/workspace/alpha')
+    assert.ok(alphaWs)
+    assert.equal(alphaWs.hasActiveStageDispatch, true)
+    assert.equal(alphaWs.activeStageAssessment.stage, 'build')
+    assert.equal(alphaWs.activeStageAssessment.stageDispatch, true)
+    // Focused is index 0; pure stage-dispatch alpha must outrank all 45 dead historical worktrees at index 1
+    assert.equal(snap.workspaces[1]?.worktreeId, 'repo-alpha::/workspace/alpha')
+
+    const alpha2Ws = snap.workspaces.find((w) => w.worktreeId === 'repo-alpha2::/workspace/alpha-2')
+    assert.equal(alpha2Ws?.hasActiveStageDispatch, undefined)
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('v2.4.6 parent-child active task deduplication (childActiveCount) & pinnedWorkspaceId truncation and byte-budget protection', async () => {
+  clearLiveCollectorCache()
+  const now = 1_800_230_000_000
+  const stages = makeSampleStages('en')
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-v246-pin-'))
+
+  try {
+    // Active unlinked stage-dispatch run specifically targeting child c4
+    fs.writeFileSync(
+      path.join(runsDir, 'run-c4.json'),
+      JSON.stringify({
+        runId: 'run-c4-live',
+        stage: 'ops',
+        repo: '/workspace/parent-a/c4',
+        status: 'running',
+        startedAt: now - 10_000,
+        updatedAt: now - 1_000,
+        current: { index: 1, model: 'hermes/provider-b/deepseek-v4-flash', dispatchId: null }
+      }),
+      'utf8'
+    )
+
+    const worktrees: Array<Record<string, unknown>> = [
+      {
+        worktreeId: 'repo-focus::/workspace/focused-app',
+        repoId: 'repo-focus',
+        repo: 'focused-app',
+        displayName: 'focused-app',
+        path: '/workspace/focused-app',
+        branch: 'main',
+        status: 'idle',
+        isActive: true,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      },
+      {
+        worktreeId: 'repo-parent::/workspace/parent-a',
+        repoId: 'repo-parent',
+        repo: 'parent-a',
+        displayName: 'parent-a',
+        path: '/workspace/parent-a',
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: ['repo-parent::/workspace/parent-a/c1'],
+        agents: []
+      },
+      // c1: listed in childWorktreeIds -> disp_c1_shared is already counted in parent-a.activeAgentCount,
+      //     plus unlinked working agent on c1 -> must NOT double count (+0 extra)
+      {
+        worktreeId: 'repo-parent::/workspace/parent-a/c1',
+        repoId: 'repo-parent',
+        repo: 'parent-a',
+        displayName: 'c1',
+        path: '/workspace/parent-a/c1',
+        branch: 'feat/c1',
+        status: 'working',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: [
+          {
+            paneKey: 'pane-c1-unlinked',
+            orcaSessionId: 'sess-c1-unlinked',
+            agentType: 'antigravity',
+            state: 'working',
+            updatedAt: now - 4_000,
+            children: []
+          }
+        ]
+      },
+      // c2: linked via reverse parentWorktreeId (different repoId so not auto-matched into parent-a.matchedDispatches)
+      //     has live dispatch disp_c2_only + working agent linked to disp_c2_only -> counts ONCE (+1, not +2!)
+      {
+        worktreeId: 'repo-c2::/workspace/parent-a/c2',
+        repoId: 'repo-c2',
+        repo: 'parent-a',
+        displayName: 'c2',
+        path: '/workspace/parent-a/c2',
+        branch: 'feat/c2',
+        status: 'working',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        parentWorktreeId: 'repo-parent::/workspace/parent-a',
+        childWorktreeIds: [],
+        agents: [
+          {
+            paneKey: 'pane-c2-linked',
+            orcaSessionId: 'sess-c2-linked',
+            agentType: 'codex',
+            state: 'working',
+            prompt: 'Your task ID is: task_c2_only\n=== TASK ===\nImplement c2',
+            updatedAt: now - 3_000,
+            children: []
+          }
+        ]
+      },
+      // c3: same repoId as parent-a, no live dispatches, 1 direct unlinked working agent -> counts ONCE (+1)
+      {
+        worktreeId: 'repo-parent::/workspace/parent-a/c3',
+        repoId: 'repo-parent',
+        repo: 'parent-a',
+        displayName: 'c3',
+        path: '/workspace/parent-a/c3',
+        branch: 'feat/c3',
+        status: 'working',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: [
+          {
+            paneKey: 'pane-c3-direct',
+            orcaSessionId: 'sess-c3-direct',
+            agentType: 'antigravity',
+            state: 'working',
+            updatedAt: now - 2_000,
+            children: []
+          }
+        ]
+      },
+      // c4: linked via reverse parentWorktreeId, 0 Orca agents, 0 dispatches, 1 unlinked active stageRun -> counts ONCE (+1)
+      {
+        worktreeId: 'repo-c4::/workspace/parent-a/c4',
+        repoId: 'repo-c4',
+        repo: 'parent-a',
+        displayName: 'c4',
+        path: '/workspace/parent-a/c4',
+        branch: 'feat/c4',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: false,
+        workspaceKind: 'worktree',
+        parentWorktreeId: 'repo-parent::/workspace/parent-a',
+        childWorktreeIds: [],
+        agents: []
+      }
+    ]
+
+    // Add 42 extra idle workspaces + 1 idle pinned workspace at the alphabetical tail
+    for (let i = 1; i <= 42; i += 1) {
+      const padded = String(i).padStart(2, '0')
+      worktrees.push({
+        worktreeId: `repo-idle-${padded}::/workspace/aaa-idle-${padded}`,
+        repoId: `repo-idle-${padded}`,
+        repo: `aaa-idle-${padded}`,
+        displayName: `aaa-idle-${padded}`,
+        path: `/workspace/aaa-idle-${padded}`,
+        branch: 'main',
+        status: 'idle',
+        isActive: false,
+        isMainWorktree: true,
+        workspaceKind: 'worktree',
+        childWorktreeIds: [],
+        agents: []
+      })
+    }
+    worktrees.push({
+      worktreeId: 'repo-pin::/workspace/zzzz-pinned-project',
+      repoId: 'repo-pin',
+      repo: 'zzzz-pinned-project',
+      displayName: 'zzzz-pinned-project',
+      path: '/workspace/zzzz-pinned-project',
+      branch: 'main',
+      status: 'idle',
+      isActive: false,
+      isMainWorktree: true,
+      workspaceKind: 'worktree',
+      childWorktreeIds: [],
+      agents: []
+    })
+
+    const workers = [
+      {
+        dispatchId: 'disp_c1_shared',
+        taskId: 'task_c1_shared',
+        state: 'ready',
+        liveness: 'live',
+        agent: 'antigravity/gemini-2.5-pro',
+        workspace: 'repo-parent::/workspace/parent-a/c1'
+      },
+      {
+        dispatchId: 'disp_c2_only',
+        taskId: 'task_c2_only',
+        state: 'ready',
+        liveness: 'live',
+        agent: 'codex/gpt-5',
+        terminal: 'pane-c2-linked',
+        workspace: 'repo-c2::/workspace/parent-a/c2'
+      }
+    ]
+
+    const runner: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') return { stdout: 'PID ELAPSED COMMAND\n' }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { stdout: JSON.stringify({ ok: true, result: { worktrees } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return { stdout: JSON.stringify({ ok: true, result: { workers } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const dispatchId = args[3]!
+          const base = workers.find((w) => w.dispatchId === dispatchId)!
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                dispatchId,
+                taskId: base.taskId,
+                state: base.state,
+                stage: 'input_accepted',
+                liveness: base.liveness,
+                terminal: base.terminal ?? null,
+                workspace: base.workspace
+              }
+            })
+          }
+        }
+        throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
+      }
+    }
+
+    const snap = await collectLiveMonitorSnapshot({
+      focusedWorkspaceId: 'repo-focus::/workspace/focused-app',
+      pinnedWorkspaceId: 'repo-pin::/workspace/zzzz-pinned-project',
+      stages,
+      locale: 'en',
+      runner,
+      orcaBin: 'orca',
+      nowMs: now,
+      stageRunsDir: runsDir
+    })
+
+    assert.equal(snap.workspaces.length, 40)
+    assert.equal(snap.focusedWorkspaceId, 'repo-focus::/workspace/focused-app')
+    assert.equal(snap.pinnedWorkspaceId, 'repo-pin::/workspace/zzzz-pinned-project')
+    // Pinned idle workspace is ranked right after focused and survives slice(0, 40)
+    assert.equal(snap.workspaces[0]?.worktreeId, 'repo-focus::/workspace/focused-app')
+    assert.equal(snap.workspaces[1]?.worktreeId, 'repo-pin::/workspace/zzzz-pinned-project')
+
+    const parentA = snap.workspaces.find((w) => w.worktreeId === 'repo-parent::/workspace/parent-a')
+    assert.ok(parentA)
+    assert.equal(parentA.parentWorktreeId, null)
+    assert.equal(parentA.activeAgentCount, 1) // disp_c1_shared counted once on parent
+    assert.equal(parentA.childActiveCount, 3) // c2 dispatch (+1) + c3 unlinked agent (+1) + c4 stageRun (+1); c1 NOT double-counted
+
+    const c1 = snap.workspaces.find((w) => w.worktreeId === 'repo-parent::/workspace/parent-a/c1')
+    const c2 = snap.workspaces.find((w) => w.worktreeId === 'repo-c2::/workspace/parent-a/c2')
+    const c3 = snap.workspaces.find((w) => w.worktreeId === 'repo-parent::/workspace/parent-a/c3')
+    assert.equal(c1?.parentWorktreeId, 'repo-parent::/workspace/parent-a')
+    assert.equal(c2?.parentWorktreeId, 'repo-parent::/workspace/parent-a')
+    assert.equal(c3?.parentWorktreeId, 'repo-parent::/workspace/parent-a')
+
+    // Byte-budget protection tests for pinnedWorkspaceId
+    const makeRichWorkspace = (
+      id: string,
+      isFocused: boolean,
+      snippetPadLen: number
+    ): LiveMonitorSnapshot['workspaces'][number] => ({
+      worktreeId: id,
+      repo: id,
+      displayName: id,
+      path: `/workspace/${id}`,
+      branch: 'main',
+      status: 'working',
+      isFocused,
+      workspaceKind: 'worktree',
+      parentWorktreeId: null,
+      agents: [
+        {
+          paneKey: `pane-${id}`,
+          orcaSessionId: `sess-${id}`,
+          agentType: 'antigravity',
+          state: 'working',
+          conversationName: `Chat ${id}`,
+          promptSnippet: `Prompt ${'p'.repeat(snippetPadLen)}`,
+          toolName: 'patch',
+          toolInputSnippet: `Tool ${'t'.repeat(snippetPadLen)}`,
+          lastMessageSnippet: `Message ${'m'.repeat(snippetPadLen)}`,
+          stateStartedAt: now - 10_000,
+          updatedAt: now - 2_000,
+          elapsedMs: 10_000,
+          idleMs: 2_000,
+          stallLevel: 'none',
+          stageAssessment: { stage: 'build', confidence: 'exact', reason: 'exact' },
+          isChild: false,
+          childrenCount: 0
+        }
+      ],
+      dispatches: [
+        {
+          dispatchId: `disp-${id}`,
+          taskId: `task-${id}`,
+          runId: null,
+          workspace: id,
+          workspaceRepo: id,
+          state: 'ready',
+          stage: 'input_accepted',
+          liveness: 'live',
+          waitingOnHuman: null,
+          model: 'antigravity/gemini-2.5-pro',
+          effort: 'high',
+          modelSource: 'runtime',
+          verdict: null,
+          subjectSnippet: `Subject ${'s'.repeat(snippetPadLen)}`,
+          progressSnippet: `Progress ${'g'.repeat(snippetPadLen)}`,
+          from: null,
+          followUpOf: null,
+          stageAssessment: { stage: 'build', confidence: 'exact', reason: 'exact' }
+        }
+      ],
+      activeStageAssessment: { stage: 'build', confidence: 'exact', reason: 'exact' },
+      activeAgentCount: 1,
+      stalledCount: 0,
+      waitingCount: 0,
+      latestVerdict: null
+    })
+
+    // Normal oversize: non-protected workspaces blow past budget, pinned + focused keep 100% of snippets/agents/dispatches
+    const normalOversizeSnap: LiveMonitorSnapshot = {
+      generatedAt: now,
+      focusedWorkspaceId: 'ws-focused',
+      focusedDisplayName: 'ws-focused',
+      pinnedWorkspaceId: 'ws-pinned',
+      cliAvailable: true,
+      unavailableReason: null,
+      workspaces: [
+        makeRichWorkspace('ws-focused', true, 120),
+        makeRichWorkspace('ws-pinned', false, 120),
+        ...Array.from({ length: 12 }, (_, idx) => makeRichWorkspace(`ws-other-${idx}`, false, 600))
+      ],
+      hermesProcesses: [],
+      statusBarText: 'ws-focused · 2.Build',
+      statusBarTone: 'accent',
+      statusBarTooltip: 'ws-focused'
+    }
+    const normalBudget = 8 * 1024
+    assert.ok(Buffer.byteLength(JSON.stringify(normalOversizeSnap), 'utf8') > normalBudget)
+    const normalTrimmed = enforceSnapshotByteBudget(normalOversizeSnap, normalBudget)
+    assert.ok(Buffer.byteLength(JSON.stringify(normalTrimmed), 'utf8') <= normalBudget)
+    const keptPinned = normalTrimmed.workspaces.find((w) => w.worktreeId === 'ws-pinned')
+    const keptFocused = normalTrimmed.workspaces.find((w) => w.worktreeId === 'ws-focused')
+    assert.ok(keptPinned)
+    assert.ok(keptFocused)
+    assert.ok(keptPinned.agents[0]?.toolInputSnippet?.startsWith('Tool ttt'))
+    assert.ok(keptPinned.agents[0]?.promptSnippet?.startsWith('Prompt ppp'))
+    assert.ok(keptPinned.agents[0]?.lastMessageSnippet?.startsWith('Message mmm'))
+    assert.ok(keptPinned.dispatches[0]?.subjectSnippet?.startsWith('Subject sss'))
+    assert.ok(keptPinned.dispatches[0]?.progressSnippet?.startsWith('Progress ggg'))
+    assert.ok(keptFocused.agents[0]?.toolInputSnippet?.startsWith('Tool ttt'))
+
+    // Extreme Pass-4 (a): focused + pinned alone exceed budget -> pinned trimmed BEFORE focused, focused stays intact
+    const pass4PinFirstSnap: LiveMonitorSnapshot = {
+      ...normalOversizeSnap,
+      workspaces: [
+        makeRichWorkspace('ws-focused', true, 150),
+        makeRichWorkspace('ws-pinned', false, 1200)
+      ]
+    }
+    const pass4PinFirstBudget = 5 * 1024
+    assert.ok(Buffer.byteLength(JSON.stringify(pass4PinFirstSnap), 'utf8') > pass4PinFirstBudget)
+    const pass4PinFirstOut = enforceSnapshotByteBudget(pass4PinFirstSnap, pass4PinFirstBudget)
+    assert.ok(Buffer.byteLength(JSON.stringify(pass4PinFirstOut), 'utf8') <= pass4PinFirstBudget)
+    const p4Focused = pass4PinFirstOut.workspaces.find((w) => w.worktreeId === 'ws-focused')
+    const p4Pinned = pass4PinFirstOut.workspaces.find((w) => w.worktreeId === 'ws-pinned')
+    assert.ok(p4Focused)
+    assert.ok(p4Pinned)
+    assert.ok(p4Focused.agents[0]?.toolInputSnippet?.startsWith('Tool ttt'))
+    assert.equal(p4Pinned.agents[0]?.toolInputSnippet ?? null, null)
+
+    // Extreme Pass-4 (b): both focused and pinned huge -> hard <= maxBytes invariant ALWAYS holds
+    const pass4ExtremeSnap: LiveMonitorSnapshot = {
+      ...normalOversizeSnap,
+      workspaces: [
+        makeRichWorkspace('ws-focused', true, 4000),
+        makeRichWorkspace('ws-pinned', false, 4000)
+      ]
+    }
+    const pass4ExtremeBudget = 2 * 1024
+    const pass4ExtremeOut = enforceSnapshotByteBudget(pass4ExtremeSnap, pass4ExtremeBudget)
+    assert.ok(Buffer.byteLength(JSON.stringify(pass4ExtremeOut), 'utf8') <= pass4ExtremeBudget)
+    assert.equal(pass4ExtremeOut.workspaces.some((w) => w.isFocused), true)
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})

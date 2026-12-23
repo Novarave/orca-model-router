@@ -75,6 +75,7 @@ declare module 'orca' {
     'live.get': {
       input?: {
         workspaceId?: string
+        pinnedWorkspaceId?: string | null
         includeAll?: boolean
         forceRefresh?: boolean
       }

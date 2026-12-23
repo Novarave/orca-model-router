@@ -2536,3 +2536,204 @@ test('invokeCodexUsageProbe without ~/.codex/auth.json avoids sync TDZ Reference
     fs.rmSync(tempHome, { recursive: true, force: true })
   }
 })
+
+test('stage-dispatch.py: fast 0s escalation failover stops live worker on inbox failure and fails over in <2s', () => {
+  const scriptPath = path.resolve(process.cwd(), 'bin', 'stage-dispatch.py')
+  const td = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-router-esc-failover-'))
+  try {
+    const specPath = path.join(td, 'spec.md')
+    const routingPath = path.join(td, 'routing.json')
+    const runsDir = path.join(td, 'runs')
+    const logPath = path.join(td, 'dispatch.log')
+    const stateDir = path.join(td, 'mock-state')
+    const callLog = path.join(stateDir, 'calls.log')
+    const startCountFile = path.join(stateDir, 'start-count.txt')
+    const stoppedFlag = path.join(stateDir, 'ctx_esc_1.stopped')
+    const fakeOrca = path.join(td, 'fake-orca.sh')
+
+    fs.mkdirSync(stateDir, { recursive: true })
+    fs.writeFileSync(specPath, '# escalation failover test spec\n', 'utf8')
+    fs.writeFileSync(
+      routingPath,
+      JSON.stringify({
+        stages: {
+          build: {
+            models: [
+              { model: 'antigravity/gemini-2.5-pro', effort: 'high' },
+              { model: 'antigravity/gemini-2.5-flash', effort: 'medium' }
+            ]
+          }
+        },
+        dispatch: {}
+      }),
+      'utf8'
+    )
+
+    const freshNow = Date.now()
+    fs.writeFileSync(
+      fakeOrca,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'sub="${1:-} ${2:-}"',
+        'if [[ "$sub" == "account list" ]]; then',
+        `  echo '{"ok":true,"result":{"rateLimits":{"antigravity":{"status":"ok","updatedAt":${freshNow},"buckets":[{"group":"Gemini Models","usedPercent":10}]}}}}'`,
+        '  exit 0',
+        'fi',
+        'if [[ "$sub" == "orchestration worker-start" ]]; then',
+        `  count=0`,
+        `  if [[ -f "${startCountFile}" ]]; then count=$(cat "${startCountFile}"); fi`,
+        `  count=$((count + 1))`,
+        `  echo "$count" > "${startCountFile}"`,
+        `  echo "start:ctx_esc_\${count}" >> "${callLog}"`,
+        `  echo "{\\"ok\\":true,\\"result\\":{\\"dispatchId\\":\\"ctx_esc_\${count}\\"}}"`,
+        '  exit 0',
+        'fi',
+        'if [[ "$sub" == "orchestration worker-stop" ]]; then',
+        '  did=""',
+        '  while [[ $# -gt 0 ]]; do',
+        '    if [[ "$1" == "--dispatch" ]]; then did="${2:-}"; shift 2; continue; fi',
+        '    shift',
+        '  done',
+        `  echo "stop:\${did}" >> "${callLog}"`,
+        '  if [[ "$did" == "ctx_esc_1" ]]; then',
+        `    touch "${stoppedFlag}"`,
+        '  fi',
+        '  echo \'{"ok":true,"result":{"state":"stopped"}}\'',
+        '  exit 0',
+        'fi',
+        'if [[ "$sub" == "orchestration worker-show" ]]; then',
+        '  did=""',
+        '  while [[ $# -gt 0 ]]; do',
+        '    if [[ "$1" == "--dispatch" ]]; then did="${2:-}"; shift 2; continue; fi',
+        '    shift',
+        '  done',
+        '  if [[ "$did" == "ctx_esc_1" ]]; then',
+        `    if [[ -f "${stoppedFlag}" ]]; then`,
+        '      echo \'{"ok":true,"result":{"dispatchId":"ctx_esc_1","state":"stopped","liveness":"exited"}}\'',
+        '    else',
+        '      echo \'{"ok":true,"result":{"dispatchId":"ctx_esc_1","state":"ready","liveness":"live"}}\'',
+        '    fi',
+        '    exit 0',
+        '  fi',
+        '  echo \'{"ok":true,"result":{"dispatchId":"ctx_esc_2","state":"succeeded","liveness":"exited"}}\'',
+        '  exit 0',
+        'fi',
+        'if [[ "$sub" == "orchestration inbox" ]]; then',
+        '  echo \'{"ok":true,"result":{"messages":[{"type":"escalation","subject":"Worker has made no progress","body":"Waiting on model","payload":{"dispatchId":"ctx_esc_1","modelWait":"waiting"}},{"type":"escalation","subject":"Worker stopped on an error without reporting","body":"Error: FAILED_PRECONDITION (code 400): User location is not supported for the API use.","payload":{"dispatchId":"ctx_esc_1","turnOutcome":"failure","error":"FAILED_PRECONDITION (code 400): User location is not supported for the API use."}}]}}\'',
+        '  exit 0',
+        'fi',
+        'echo \'{"ok":true,"result":{}}\''
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+
+    const t0 = Date.now()
+    const stdout = execFileSync(
+      'python3',
+      [
+        '-B',
+        scriptPath,
+        '--stage',
+        'build',
+        '--spec-file',
+        specPath,
+        '--worktree',
+        'current',
+        '--timeout',
+        '60',
+        '--poll',
+        '5',
+        '--json'
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          ...process.env,
+          PYTHONDONTWRITEBYTECODE: '1',
+          ORCA_CLI_COMMAND: fakeOrca,
+          ORCA_MODEL_ROUTING_JSON: routingPath,
+          STAGE_DISPATCH_RUNS_DIR: runsDir,
+          STAGE_DISPATCH_LOG: logPath,
+          STAGE_DISPATCH_SKIP_CODEX_LIVE: '1',
+          AGY_BIN: path.join(td, 'nonexistent-agy')
+        }
+      }
+    )
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 2000, `expected <2000ms escalation failover, took ${elapsedMs}ms`)
+
+    const res = JSON.parse(stdout) as {
+      ok: boolean
+      usedModel: string
+      dispatchId: string
+      attempts: Array<{
+        model: string
+        ok: boolean
+        kind: string
+        stopConfirmed?: boolean
+        dispatchId?: string
+      }>
+    }
+    assert.equal(res.ok, true)
+    assert.equal(res.usedModel, 'antigravity/gemini-2.5-flash')
+    assert.equal(res.dispatchId, 'ctx_esc_2')
+    assert.equal(res.attempts.length, 2)
+    assert.equal(res.attempts[0]?.ok, false)
+    assert.equal(res.attempts[0]?.kind, 'quota')
+    assert.equal(res.attempts[0]?.stopConfirmed, true)
+    assert.equal(res.attempts[0]?.dispatchId, 'ctx_esc_1')
+    assert.equal(res.attempts[1]?.ok, true)
+    assert.equal(res.attempts[1]?.kind, 'ok')
+    assert.equal(res.attempts[1]?.dispatchId, 'ctx_esc_2')
+
+    const calls = fs.readFileSync(callLog, 'utf8').trim().split('\n')
+    assert.ok(calls.includes('stop:ctx_esc_1'), `expected worker-stop on ctx_esc_1, got ${calls.join(', ')}`)
+    assert.ok(
+      calls.indexOf('stop:ctx_esc_1') < calls.indexOf('start:ctx_esc_2'),
+      `expected worker-stop on ctx_esc_1 before launching target #2, got ${calls.join(', ')}`
+    )
+
+    // Direct helper checks: progress-only stall ignored, usage limit matched, fail-open on bad inbox
+    const pyCheck = `
+import importlib.util, sys
+from unittest import mock
+spec = importlib.util.spec_from_file_location("sd_esc", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with mock.patch.object(mod, "_orca_json", return_value={
+    "ok": True,
+    "result": {"messages": [
+        {"type": "escalation", "subject": "Worker has made no progress", "body": "Still waiting", "payload": {"dispatchId": "ctx_a", "modelWait": "waiting"}},
+        {"type": "escalation", "subject": "Worker stopped on an error without reporting", "body": "boom", "payload": {"dispatchId": "ctx_other", "turnOutcome": "failure", "error": "other worker error"}},
+    ]},
+}):
+    assert mod._check_orca_worker_escalation("ctx_a") == (False, "")
+
+with mock.patch.object(mod, "_orca_json", return_value={
+    "ok": True,
+    "result": {"messages": [
+        {"type": "escalation", "subject": "Worker hit its usage limit", "body": "The worker reached its usage limit.", "payload": {"dispatchId": "ctx_u"}},
+    ]},
+}):
+    hit, detail = mod._check_orca_worker_escalation("ctx_u")
+    assert hit is True
+    assert mod.FAILED_WORKER_QUOTA_RE.search(detail) is not None
+
+with mock.patch.object(mod, "_orca_json", return_value=None):
+    assert mod._check_orca_worker_escalation("ctx_a") == (False, "")
+
+print("PY_ESCALATION_HELPER_OK")
+`
+    const pyOut = execFileSync('python3', ['-B', '-c', pyCheck, scriptPath], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+    })
+    assert.ok(pyOut.includes('PY_ESCALATION_HELPER_OK'))
+  } finally {
+    fs.rmSync(td, { recursive: true, force: true })
+  }
+})

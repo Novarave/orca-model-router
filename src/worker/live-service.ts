@@ -25,12 +25,23 @@ export const LIVE_STATUS_BAR_ID = 'live-route'
 const ACTIVE_POLL_INTERVAL_MS = 4_000
 const IDLE_POLL_INTERVAL_MS = 10_000
 const MIN_CACHE_AGE_MS = 1_500
+const TRANSIENT_CLI_FALLBACK_MAX_AGE_MS = 15_000
 const WORKSPACE_EVENT_DEBOUNCE_MS = 150
 const AGENT_EVENT_DEBOUNCE_MS = 300
 const LIFECYCLE_EVENT_DEBOUNCE_MS = 400
 const OPEN_LIVE_INTENT_TTL_MS = 15_000
+const MAX_LIVE_GET_FOCUS_RETRIES = 3
 
 let customLiveRunnerForTest: LiveCommandRunner | null = null
+let customNowForTest: (() => number) | null = null
+
+function currentNowMs(): number {
+  return customNowForTest ? customNowForTest() : Date.now()
+}
+
+export function setLiveNowForTest(clock: (() => number) | null): void {
+  customNowForTest = clock
+}
 
 export function setLiveCommandRunnerForTest(runner: LiveCommandRunner | null): void {
   customLiveRunnerForTest = runner
@@ -50,6 +61,7 @@ export function shouldStartLiveMonitor(): boolean {
 export interface LiveMonitorController {
   handleLiveGet: (input?: {
     workspaceId?: string
+    pinnedWorkspaceId?: string | null
     includeAll?: boolean
     forceRefresh?: boolean
   }) => Promise<LiveMonitorSnapshot>
@@ -58,6 +70,10 @@ export interface LiveMonitorController {
   start: () => Disposable[]
   triggerRefresh: (force?: boolean) => void
   dispose: () => void
+}
+
+function normalizeOptionalId(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
 
 function readCurrentStagesAndLocale(): {
@@ -80,18 +96,26 @@ function readCurrentStagesAndLocale(): {
   return { stages: empty.stages, locale: empty.locale }
 }
 
-function snapshotHasActiveWork(snapshot: LiveMonitorSnapshot): boolean {
+export function snapshotHasActiveWork(snapshot: LiveMonitorSnapshot): boolean {
   if (snapshot.hermesProcesses.length > 0) return true
   return snapshot.workspaces.some(
-    (w) => w.activeAgentCount > 0 || w.waitingCount > 0 || w.stalledCount > 0
+    (w) =>
+      w.activeAgentCount > 0 ||
+      (w.childActiveCount ?? 0) > 0 ||
+      w.hasActiveStageDispatch === true ||
+      w.activeStageAssessment?.stageDispatch === true ||
+      w.waitingCount > 0 ||
+      w.stalledCount > 0
   )
 }
 
-function computeIdleSnapshotKey(snapshot: LiveMonitorSnapshot): string {
+export function computeIdleSnapshotKey(snapshot: LiveMonitorSnapshot): string {
   return JSON.stringify({
     cliAvailable: snapshot.cliAvailable,
     unavailableReason: snapshot.unavailableReason,
     focusedWorkspaceId: snapshot.focusedWorkspaceId,
+    pinnedWorkspaceId: snapshot.pinnedWorkspaceId ?? null,
+    worktreeTruncated: snapshot.worktreeTruncated ?? false,
     statusBarText: snapshot.statusBarText,
     statusBarTone: snapshot.statusBarTone,
     hermesPids: snapshot.hermesProcesses.map((p) => p.pid),
@@ -99,6 +123,10 @@ function computeIdleSnapshotKey(snapshot: LiveMonitorSnapshot): string {
       id: w.worktreeId,
       focused: w.isFocused,
       active: w.activeAgentCount,
+      childActive: w.childActiveCount ?? 0,
+      stageDispatch: w.hasActiveStageDispatch ?? false,
+      stage: w.activeStageAssessment?.stage ?? null,
+      matchedModel: w.activeStageAssessment?.matchedModel ?? null,
       waiting: w.waitingCount,
       stalled: w.stalledCount,
       verdict: w.latestVerdict,
@@ -118,12 +146,14 @@ function computeIdleSnapshotKey(snapshot: LiveMonitorSnapshot): string {
 function makeIsolatedUnavailableSnapshot(
   focusedWorkspaceId: string | null,
   focusedDisplayName: string | null,
-  locale: UiLocale
+  locale: UiLocale,
+  pinnedWorkspaceId: string | null = null
 ): LiveMonitorSnapshot {
   const base: LiveMonitorSnapshot = {
-    generatedAt: Date.now(),
+    generatedAt: currentNowMs(),
     focusedWorkspaceId,
     focusedDisplayName,
+    pinnedWorkspaceId,
     cliAvailable: false,
     unavailableReason: pickText(
       locale,
@@ -153,24 +183,38 @@ export function createLiveMonitorController(
   orca: OrcaWorkerApi,
   epoch: number
 ): LiveMonitorController {
+  type CollectResult = {
+    snapshot: LiveMonitorSnapshot
+    collectedFocusSeq: number
+  }
+
   let disposed = false
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
-  let inFlightCollect: Promise<LiveMonitorSnapshot> | null = null
+  let inFlightCollect: Promise<CollectResult> | null = null
+  let inFlightPinnedId: string | null = null
+  let inFlightFocusSeq = -1
+  let inFlightAllowTransientFallback = false
   let latestSnapshot: LiveMonitorSnapshot | null = null
   let lastCollectedAt = 0
+  let lastCollectedPinnedId: string | null = null
+  let lastCollectedFocusSeq = -1
   let lastStatusBarKey: string | null = null
   let lastBroadcastIdleKey: string | null = null
+  let focusSeq = 0
+  let lastAuthoritativeFocusSeq = -1
   let cachedFocusedWorkspaceId: string | null = null
   let cachedFocusedDisplayName: string | null = null
+  let activePinnedWorkspaceId: string | null = null
   let pendingLiveTabAt: number | null = null
   let pendingFollowUpRefresh = false
   let pendingFollowUpForceBroadcast = false
+  let pendingFollowUpDisallowFallback = false
   const eventDisposables: Disposable[] = []
 
   const isAlive = (): boolean => !disposed && isEpochActive(epoch)
 
-  const consumeOpenLiveIntentInternal = (nowMs = Date.now()): boolean => {
+  const consumeOpenLiveIntentInternal = (nowMs = currentNowMs()): boolean => {
     if (pendingLiveTabAt === null) {
       return false
     }
@@ -193,6 +237,7 @@ export function createLiveMonitorController(
   const readFocusedContext = async (): Promise<{
     workspaceId: string | null
     displayName: string | null
+    resolvedFocusSeq: number
   }> => {
     const canReadWorkspace =
       orca.host.has('workspace.readContext') &&
@@ -202,25 +247,46 @@ export function createLiveMonitorController(
     if (!canReadWorkspace) {
       return {
         workspaceId: cachedFocusedWorkspaceId,
-        displayName: cachedFocusedDisplayName
+        displayName: cachedFocusedDisplayName,
+        resolvedFocusSeq: focusSeq
       }
     }
 
+    const reqFocusSeq = focusSeq
     try {
       const ctx = await orca.host.call('workspace.readContext')
-      if (ctx) {
-        if (!ctx.workspaceId) {
+      if (!isAlive()) {
+        return {
+          workspaceId: cachedFocusedWorkspaceId,
+          displayName: cachedFocusedDisplayName,
+          resolvedFocusSeq: reqFocusSeq
+        }
+      }
+      if (focusSeq !== reqFocusSeq) {
+        return {
+          workspaceId: cachedFocusedWorkspaceId,
+          displayName: cachedFocusedDisplayName,
+          resolvedFocusSeq: lastAuthoritativeFocusSeq === focusSeq ? focusSeq : reqFocusSeq
+        }
+      }
+      const nextId =
+        ctx && typeof ctx.workspaceId === 'string' ? ctx.workspaceId.trim() : ''
+      const nextName =
+        ctx && typeof ctx.displayName === 'string' ? ctx.displayName.trim() : ''
+      if (nextId.length > 0) {
+        cachedFocusedWorkspaceId = nextId
+        cachedFocusedDisplayName = nextName || null
+      } else {
+        if (ctx && !ctx.workspaceId) {
           orca.log(
             'model-router: live focus context has no workspaceId (displayName=' +
               String(ctx.displayName) +
               ')'
           )
         }
-        cachedFocusedWorkspaceId = ctx.workspaceId ?? null
-        cachedFocusedDisplayName = ctx.displayName || null
-      } else {
-        cachedFocusedWorkspaceId = null
-        cachedFocusedDisplayName = null
+        if (cachedFocusedWorkspaceId === null && nextName.length > 0) {
+          cachedFocusedDisplayName = nextName
+        }
       }
     } catch {
       // Preserve last known focused workspace if host call fails transiently
@@ -228,7 +294,8 @@ export function createLiveMonitorController(
 
     return {
       workspaceId: cachedFocusedWorkspaceId,
-      displayName: cachedFocusedDisplayName
+      displayName: cachedFocusedDisplayName,
+      resolvedFocusSeq: reqFocusSeq
     }
   }
 
@@ -318,7 +385,8 @@ export function createLiveMonitorController(
         forceRefresh: true,
         broadcast: true,
         forceBroadcast: false,
-        updateStatusBar: true
+        updateStatusBar: true,
+        allowTransientFallback: true
       }).then(
         () => scheduleNextPoll(latestSnapshot),
         () => scheduleNextPoll(latestSnapshot)
@@ -329,79 +397,210 @@ export function createLiveMonitorController(
 
   const collectNow = async (opts: {
     workspaceIdOverride?: string
+    pinnedWorkspaceId?: string | null
     forceRefresh?: boolean
     broadcast?: boolean
     forceBroadcast?: boolean
     updateStatusBar?: boolean
-  }): Promise<LiveMonitorSnapshot> => {
-    const now = Date.now()
+    awaitFollowUpOnPinMismatch?: boolean
+    allowTransientFallback?: boolean
+  }): Promise<CollectResult> => {
+    const now = currentNowMs()
+    const effectivePinnedId = normalizeOptionalId(
+      opts.pinnedWorkspaceId !== undefined ? opts.pinnedWorkspaceId : activePinnedWorkspaceId
+    )
+    const focusMatchesCache =
+      latestSnapshot !== null &&
+      lastCollectedFocusSeq === focusSeq &&
+      (cachedFocusedWorkspaceId === null
+        ? latestSnapshot.focusedWorkspaceId === null
+        : latestSnapshot.focusedWorkspaceId === cachedFocusedWorkspaceId)
+
     if (
       !opts.forceRefresh &&
       !opts.workspaceIdOverride &&
       latestSnapshot !== null &&
+      focusMatchesCache &&
+      effectivePinnedId === lastCollectedPinnedId &&
       now - lastCollectedAt < MIN_CACHE_AGE_MS
     ) {
-      return latestSnapshot
+      return { snapshot: latestSnapshot, collectedFocusSeq: focusSeq }
     }
 
     if (inFlightCollect !== null && !opts.workspaceIdOverride) {
-      if (opts.forceRefresh || opts.broadcast) {
+      const pinMismatch = effectivePinnedId !== inFlightPinnedId
+      const fallbackMismatch =
+        opts.allowTransientFallback === false && inFlightAllowTransientFallback === true
+      const focusMismatch = focusSeq !== inFlightFocusSeq
+      if (opts.forceRefresh || opts.broadcast || pinMismatch || fallbackMismatch || focusMismatch) {
         pendingFollowUpRefresh = true
-        if (opts.forceBroadcast) {
+        if (opts.forceBroadcast || focusMismatch || (pinMismatch && opts.broadcast)) {
           pendingFollowUpForceBroadcast = true
         }
+        if (fallbackMismatch || opts.allowTransientFallback === false) {
+          pendingFollowUpDisallowFallback = true
+        }
+      }
+      if ((pinMismatch || fallbackMismatch || focusMismatch) && opts.awaitFollowUpOnPinMismatch) {
+        const prior = inFlightCollect
+        await prior.catch(() => undefined)
+        if (!isAlive()) {
+          return {
+            snapshot: makeIsolatedUnavailableSnapshot(
+              cachedFocusedWorkspaceId,
+              cachedFocusedDisplayName,
+              readCurrentStagesAndLocale().locale,
+              effectivePinnedId
+            ),
+            collectedFocusSeq: focusSeq
+          }
+        }
+        if (
+          inFlightCollect !== null &&
+          inFlightPinnedId === effectivePinnedId &&
+          inFlightFocusSeq === focusSeq &&
+          (opts.allowTransientFallback !== false || inFlightAllowTransientFallback === false)
+        ) {
+          return inFlightCollect
+        }
+        return collectNow({
+          ...opts,
+          forceRefresh: true,
+          pinnedWorkspaceId: effectivePinnedId,
+          awaitFollowUpOnPinMismatch: false
+        })
       }
       return inFlightCollect
     }
 
-    const run = (async (): Promise<LiveMonitorSnapshot> => {
+    const runPinnedId = effectivePinnedId
+    const runAllowTransientFallback = opts.allowTransientFallback === true
+    const run = (async (): Promise<CollectResult> => {
       const ctx = await readFocusedContext()
       const targetWorkspaceId = opts.workspaceIdOverride ?? ctx.workspaceId
       const targetDisplayName = opts.workspaceIdOverride ? null : ctx.displayName
+      const postReadFocusSeq = opts.workspaceIdOverride ? focusSeq : ctx.resolvedFocusSeq
+      if (!opts.workspaceIdOverride && inFlightCollect === run) {
+        inFlightFocusSeq = postReadFocusSeq
+      }
       const { stages, locale } = readCurrentStagesAndLocale()
 
       if (!shouldStartLiveMonitor()) {
-        return makeIsolatedUnavailableSnapshot(targetWorkspaceId, targetDisplayName, locale)
+        return {
+          snapshot: makeIsolatedUnavailableSnapshot(
+            targetWorkspaceId,
+            targetDisplayName,
+            locale,
+            runPinnedId
+          ),
+          collectedFocusSeq: focusSeq
+        }
       }
 
-      const snapshot = await collectLiveMonitorSnapshot({
+      const rawSnapshot = await collectLiveMonitorSnapshot({
         focusedWorkspaceId: targetWorkspaceId,
         focusedDisplayName: targetDisplayName,
+        pinnedWorkspaceId: runPinnedId,
         stages,
         locale,
+        nowMs: currentNowMs(),
         runner: customLiveRunnerForTest ?? undefined,
         shouldCommit: isAlive
       })
 
+      const snapshot: LiveMonitorSnapshot =
+        rawSnapshot.pinnedWorkspaceId === undefined
+          ? { ...rawSnapshot, pinnedWorkspaceId: runPinnedId }
+          : rawSnapshot
+
+      const markFocusStaleFollowUp = (): void => {
+        pendingFollowUpRefresh = true
+        pendingFollowUpForceBroadcast = true
+        if (opts.allowTransientFallback === false) {
+          pendingFollowUpDisallowFallback = true
+        }
+      }
+
       if (isAlive() && !opts.workspaceIdOverride) {
-        latestSnapshot = snapshot
-        lastCollectedAt = Date.now()
+        if (focusSeq !== postReadFocusSeq) {
+          markFocusStaleFollowUp()
+          return { snapshot, collectedFocusSeq: postReadFocusSeq }
+        }
+
+        const commitNow = currentNowMs()
+        const canFallbackToLatest =
+          opts.allowTransientFallback === true &&
+          snapshot.cliAvailable === false &&
+          latestSnapshot !== null &&
+          latestSnapshot.cliAvailable === true &&
+          commitNow - lastCollectedAt <= TRANSIENT_CLI_FALLBACK_MAX_AGE_MS &&
+          targetWorkspaceId !== null &&
+          latestSnapshot.focusedWorkspaceId === targetWorkspaceId &&
+          cachedFocusedWorkspaceId === targetWorkspaceId
+
+        if (canFallbackToLatest && latestSnapshot !== null) {
+          const fallbackSnapshot = latestSnapshot
+          if (opts.updateStatusBar) {
+            await maybePushLiveStatusBar(fallbackSnapshot, locale)
+          }
+          if (!isAlive() || focusSeq !== postReadFocusSeq) {
+            if (isAlive()) {
+              markFocusStaleFollowUp()
+            }
+            return { snapshot: fallbackSnapshot, collectedFocusSeq: postReadFocusSeq }
+          }
+          lastCollectedFocusSeq = postReadFocusSeq
+          if (opts.broadcast) {
+            maybeBroadcastLiveSnapshot(fallbackSnapshot, opts.forceBroadcast === true)
+          }
+          return { snapshot: fallbackSnapshot, collectedFocusSeq: postReadFocusSeq }
+        }
+
         if (opts.updateStatusBar) {
           await maybePushLiveStatusBar(snapshot, locale)
         }
+        if (!isAlive() || focusSeq !== postReadFocusSeq) {
+          if (isAlive()) {
+            markFocusStaleFollowUp()
+          }
+          return { snapshot, collectedFocusSeq: postReadFocusSeq }
+        }
+        latestSnapshot = snapshot
+        lastCollectedAt = currentNowMs()
+        lastCollectedPinnedId = runPinnedId
+        lastCollectedFocusSeq = postReadFocusSeq
         if (opts.broadcast) {
           maybeBroadcastLiveSnapshot(snapshot, opts.forceBroadcast === true)
         }
       }
 
-      return snapshot
+      return { snapshot, collectedFocusSeq: postReadFocusSeq }
     })()
 
     if (!opts.workspaceIdOverride) {
       inFlightCollect = run
+      inFlightPinnedId = runPinnedId
+      inFlightFocusSeq = focusSeq
+      inFlightAllowTransientFallback = runAllowTransientFallback
       const clearInFlight = (): void => {
         if (inFlightCollect === run) {
           inFlightCollect = null
+          inFlightPinnedId = null
+          inFlightFocusSeq = -1
+          inFlightAllowTransientFallback = false
         }
         if (pendingFollowUpRefresh && isAlive() && shouldStartLiveMonitor()) {
           const followUpForceBroadcast = pendingFollowUpForceBroadcast
+          const disallowFallback = pendingFollowUpDisallowFallback
           pendingFollowUpRefresh = false
           pendingFollowUpForceBroadcast = false
+          pendingFollowUpDisallowFallback = false
           void collectNow({
             forceRefresh: true,
             broadcast: true,
             forceBroadcast: followUpForceBroadcast,
-            updateStatusBar: true
+            updateStatusBar: true,
+            allowTransientFallback: !disallowFallback
           }).then(
             () => scheduleNextPoll(latestSnapshot),
             () => scheduleNextPoll(latestSnapshot)
@@ -428,7 +627,8 @@ export function createLiveMonitorController(
         forceRefresh: true,
         broadcast: true,
         forceBroadcast: false,
-        updateStatusBar: true
+        updateStatusBar: true,
+        allowTransientFallback: true
       }).then(
         () => scheduleNextPoll(latestSnapshot),
         () => scheduleNextPoll(latestSnapshot)
@@ -439,22 +639,83 @@ export function createLiveMonitorController(
 
   return {
     async handleLiveGet(input) {
+      if (input && 'pinnedWorkspaceId' in input) {
+        activePinnedWorkspaceId = normalizeOptionalId(input.pinnedWorkspaceId)
+      } else if (input?.includeAll === false) {
+        activePinnedWorkspaceId = null
+      }
       const pendingOpenLiveTab = consumeOpenLiveIntentInternal()
-      const snapshot = await collectNow({
+      const collectOpts = {
         workspaceIdOverride: input?.workspaceId,
+        pinnedWorkspaceId: activePinnedWorkspaceId,
         forceRefresh: input?.forceRefresh === true,
         broadcast: false,
-        updateStatusBar: shouldStartLiveMonitor() && !input?.workspaceId
-      })
-      return pendingOpenLiveTab ? { ...snapshot, pendingOpenLiveTab: true } : snapshot
+        updateStatusBar: shouldStartLiveMonitor() && !input?.workspaceId,
+        awaitFollowUpOnPinMismatch: true,
+        allowTransientFallback: input?.forceRefresh !== true
+      }
+      let result = await collectNow(collectOpts)
+      let retryCount = 0
+      while (
+        !input?.workspaceId &&
+        isAlive() &&
+        shouldStartLiveMonitor() &&
+        result.collectedFocusSeq !== focusSeq &&
+        retryCount < MAX_LIVE_GET_FOCUS_RETRIES
+      ) {
+        retryCount += 1
+        const retryPinnedId = activePinnedWorkspaceId
+        if (
+          inFlightCollect !== null &&
+          inFlightPinnedId === retryPinnedId &&
+          inFlightFocusSeq === focusSeq &&
+          (collectOpts.allowTransientFallback !== false ||
+            inFlightAllowTransientFallback === false)
+        ) {
+          result = await inFlightCollect
+        } else {
+          result = await collectNow({
+            ...collectOpts,
+            pinnedWorkspaceId: retryPinnedId,
+            forceRefresh: true
+          })
+        }
+      }
+      if (
+        !input?.workspaceId &&
+        isAlive() &&
+        shouldStartLiveMonitor() &&
+        result.collectedFocusSeq !== focusSeq
+      ) {
+        if (pendingOpenLiveTab) {
+          pendingLiveTabAt = currentNowMs()
+        }
+        pendingFollowUpRefresh = true
+        pendingFollowUpForceBroadcast = true
+        if (collectOpts.allowTransientFallback === false) {
+          pendingFollowUpDisallowFallback = true
+        }
+        if (inFlightCollect === null) {
+          scheduleDebouncedRefresh(0)
+        }
+        throw Object.assign(
+          new Error(
+            'Focused workspace changed repeatedly during live refresh; stale snapshot rejected.'
+          ),
+          { code: 'focus_superseded' }
+        )
+      }
+      return pendingOpenLiveTab
+        ? { ...result.snapshot, pendingOpenLiveTab: true }
+        : result.snapshot
     },
 
-    markOpenLiveIntent(nowMs = Date.now()) {
+    markOpenLiveIntent(nowMs = currentNowMs()) {
       if (!isAlive()) return
       pendingLiveTabAt = nowMs
     },
 
-    consumeOpenLiveIntent(nowMs = Date.now()) {
+    consumeOpenLiveIntent(nowMs = currentNowMs()) {
       if (!isAlive()) return false
       return consumeOpenLiveIntentInternal(nowMs)
     },
@@ -502,9 +763,15 @@ export function createLiveMonitorController(
         const payload = raw as {
           context?: { workspaceId?: string; displayName?: string } | null
         } | null
-        if (payload && 'context' in payload) {
-          cachedFocusedWorkspaceId = payload.context?.workspaceId ?? null
-          cachedFocusedDisplayName = payload.context?.displayName ?? null
+        focusSeq += 1
+        const nextId = normalizeOptionalId(payload?.context?.workspaceId)
+        const nextName = normalizeOptionalId(payload?.context?.displayName)
+        if (nextId !== null) {
+          cachedFocusedWorkspaceId = nextId
+          cachedFocusedDisplayName = nextName
+          lastAuthoritativeFocusSeq = focusSeq
+        } else if (cachedFocusedWorkspaceId === null && nextName !== null) {
+          cachedFocusedDisplayName = nextName
         }
         scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
       })
@@ -517,7 +784,26 @@ export function createLiveMonitorController(
         scheduleDebouncedRefresh(LIFECYCLE_EVENT_DEBOUNCE_MS)
       })
 
-      safeSubscribe('workspace.removed', () => {
+      safeSubscribe('workspace.removed', (raw) => {
+        const payload = raw as {
+          workspaceId?: string
+          worktreeId?: string
+          context?: { workspaceId?: string } | null
+        } | null
+        const removedId =
+          normalizeOptionalId(payload?.workspaceId) ??
+          normalizeOptionalId(payload?.worktreeId) ??
+          normalizeOptionalId(payload?.context?.workspaceId)
+        if (
+          removedId !== null &&
+          cachedFocusedWorkspaceId !== null &&
+          removedId === cachedFocusedWorkspaceId
+        ) {
+          focusSeq += 1
+          lastAuthoritativeFocusSeq = focusSeq
+          cachedFocusedWorkspaceId = null
+          cachedFocusedDisplayName = null
+        }
         scheduleDebouncedRefresh(LIFECYCLE_EVENT_DEBOUNCE_MS)
       })
 
@@ -525,7 +811,8 @@ export function createLiveMonitorController(
         forceRefresh: true,
         broadcast: true,
         forceBroadcast: false,
-        updateStatusBar: true
+        updateStatusBar: true,
+        allowTransientFallback: true
       }).then(
         () => scheduleNextPoll(latestSnapshot),
         () => scheduleNextPoll(latestSnapshot)
@@ -539,12 +826,24 @@ export function createLiveMonitorController(
       disposed = true
       clearTimers()
       inFlightCollect = null
+      inFlightPinnedId = null
+      inFlightFocusSeq = -1
+      inFlightAllowTransientFallback = false
       latestSnapshot = null
+      lastCollectedAt = 0
+      lastCollectedPinnedId = null
+      lastCollectedFocusSeq = -1
       lastStatusBarKey = null
       lastBroadcastIdleKey = null
+      focusSeq = 0
+      lastAuthoritativeFocusSeq = -1
+      activePinnedWorkspaceId = null
+      cachedFocusedWorkspaceId = null
+      cachedFocusedDisplayName = null
       pendingLiveTabAt = null
       pendingFollowUpRefresh = false
       pendingFollowUpForceBroadcast = false
+      pendingFollowUpDisallowFallback = false
       for (const disposable of eventDisposables) {
         try {
           disposable.dispose()

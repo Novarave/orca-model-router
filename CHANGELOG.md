@@ -4,6 +4,29 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.6] - 2026-12-24
+
+### Live Monitor Large-Workspace Focus Fix, "Current Project" Force-Refresh, "All Active" Top Drill-Down & Background Task Visibility / 实时监控超 200 工作区焦点修复、「当前项目」强制刷新、「全部活跃」顶部详情下钻与后台任务准确展示
+- **Un-Truncated `worktree ps` Focus & Cross-Repo Disambiguation (`src/live/collector.ts`, `src/worker/live-service.ts`)**:
+  - Raised `worktree ps` enumeration limits (up to 1000–5000 worktrees, 16 MiB buffer) and hardened focus matching (`wt.isActive` first on un-truncated list, then `focusedWorkspaceId` with strict anti-cross-repo contagion, plus monotonic `focusSeq` & last-known-good focus retention) so workspaces beyond 200 worktrees never lose focus or misidentify cross-repo `"main"` branches, while honoring `pinnedWorkspaceId` byte-budget protection when inspecting a specific project.
+  - 放宽 `worktree ps` 枚举上限（支持 1000–5000 工作区与 16 MiB 缓冲）并加固焦点解析与保鲜（未截断 `wt.isActive` 优先、非空 `focusedWorkspaceId` 严禁跨仓回退同名 `"main"`、单调 `focusSeq` 防乱序回盖与侧边栏失焦保鲜），彻底修复超过 200 个工作区时丢失当前焦点及跨仓库 `"main"` 误识别问题；同时在查看特定项目时通过 `pinnedWorkspaceId` 保护其完整上下文不被字节预算裁剪。
+- **Reliable "Current Project" Force-Refresh & Generation-Coalesced Queue (`src/panel/state.ts`, `src/panel/actions-helpers.ts`)**:
+  - Replaced busy-load early drops in `loadLiveSnapshot` with a generation-coalesced queue so rapid clicks while a refresh is in flight are merged and executed immediately after the active request finishes without out-of-order overwrites.
+  - Clicking **Current Project** (`当前项目`) now always exits drill-down, unpins any stale chat tab, resets workspace selection to the focused workspace, and triggers `live.get` with `forceRefresh: true` even when already on the `current` scope.
+  - 将 `loadLiveSnapshot` 的并发早退丢弃替换为带代数序号的合并队列，杜绝刷新进行中点击被静默吞掉或乱序覆盖；无论当前是否已在「当前项目」视图，点击「当前项目」均立即退出下钻、取消过期聊天固定并携带 `forceRefresh: true` 强制刷新。
+- **"All Active" Top-of-Viewport Drill-Down Inspection & Idle Worktree Decluttering (`src/panel/view-live.tsx`, `src/panel/state.ts`, `src/panel.tsx`)**:
+  - Clicking any project in **All Active → All Projects** immediately brings its full detail cards (`Project Summary`, `Most Recent Chat`, `Active Model`, `Dispatched Tasks`) to the top of the panel with a `Project Details` / `Back to Project List` (`项目详情` / `返回项目列表`) bar, requests `pinnedWorkspaceId` for full snippets, and enforces a strict anti-swap guard so background `live.updated` broadcasts never kick you back to another project (rendering a clear `Loading or Project Closed` callout if the selected project disappears).
+  - Split **All Projects** into truly active/focused workspaces first plus at most 8 recent idle worktrees inline, collapsing any remaining historical idle worktrees into a closed `Recent Idle Worktrees (N)` (`近期已结束工作区（N）`) drawer so dozens of settled child worktrees never bury details below the fold.
+  - 在「全部活跃 → 所有项目」中点击任意项目后，立即在面板最顶部展示该项目详情卡片及「项目详情 / 返回项目列表」导航栏，并携带 `pinnedWorkspaceId` 请求完整摘要且严格防止后台广播偷偷跳回其他项目（项目加载中或已关闭时展示明确提示）；同时将历史已结束工作区折叠收纳至默认收起的「近期已结束工作区（N）」抽屉，彻底解决列表过长导致点选后看不到详情的问题。
+- **Accurate Background Child-Worktree & `stage-dispatch` Activity Display (`src/panel/view-live.tsx`)**:
+  - Added `computeWorkspaceRunningTaskCount` and updated `formatWorkspacePlainStatus`, `renderProjectSummaryCard`, and `renderCurrentChatCard` so projects whose main chat finished its turn (`done`) while child worktrees (`childActiveCount > 0`) or `stage-dispatch` runs (`hasActiveStageDispatch`) are still active clearly report **Working** (`正在工作`), background/sub-task counts, and active background dispatch details instead of `0 active chat(s)` / `Idle`.
+  - 新增 `computeWorkspaceRunningTaskCount` 并同步更新工作区状态徽章、项目概览与当前聊天卡片：当主聊天本轮已结束（`done`）但仍有子工作区或 `stage-dispatch` 后台任务在运行时，准确展示「正在工作」、后台/子任务运行数与派发模型摘要，不再误显「0 个聊天在运行」或「没有在运行」。
+- **0-Second Orca Worker `escalation` Failover (`bin/stage-dispatch.py`)**:
+  - `_run_orca_target` now polls `orca orchestration inbox` for failure escalations (`turnOutcome == "failure"`, `error`, `hit its usage limit`, `User location is not supported`) matching the active `dispatchId`, stopping the failed worker and failing over to the next configured model immediately instead of waiting for the 1800s timeout.
+  - `stage-dispatch.py` 轮询期间新增检查 `orca orchestration inbox` 的 `escalation` 故障事件（如地区不支持 `FAILED_PRECONDITION`、额度耗尽、`turnOutcome == "failure"`），命中后 0 秒停机并顺延下一模型，彻底消除 1800 秒超时干等。
+
+---
+
 ## [2.4.5] - 2026-12-22
 
 ### 3-Minute Auto Quota Sync, Live Codex/Antigravity Quota Recovery & OpenCode Review Failover Fixes / 3 分钟后台自动同步额度、Codex/Antigravity 实时额度探测与 OpenCode 审核容错修复

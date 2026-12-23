@@ -89,6 +89,11 @@ export interface LiveWorkspaceView {
   status: string
   isFocused: boolean
   workspaceKind: string
+  parentWorktreeId?: string | null
+  /** Count of active child-worktree tasks owned by this project (deduplicated by dispatchId, excluding tasks already counted in activeAgentCount). */
+  childActiveCount?: number
+  /** True when an active stage-dispatch.py run (e.g. OpenCode/Hermes) is running for this workspace. */
+  hasActiveStageDispatch?: boolean
   agents: LiveAgentSession[]
   dispatches: LiveDispatchRecord[]
   activeStageAssessment: LiveStageAssessment
@@ -109,5 +114,7 @@ export interface LiveMonitorSnapshot {
   statusBarText: string
   statusBarTone: LiveStatusBarTone
   statusBarTooltip: string
+  pinnedWorkspaceId?: string | null
+  worktreeTruncated?: boolean
   pendingOpenLiveTab?: boolean
 }

@@ -666,7 +666,7 @@ test('v2.4.1 version single source of truth: PLUGIN_VERSION dynamically matches 
     version: string
   }
   assert.equal(PLUGIN_VERSION, manifest.version)
-  assert.equal(PLUGIN_VERSION, '2.4.5')
+  assert.equal(PLUGIN_VERSION, '2.4.6')
   assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
   const versionSource = fs.readFileSync(path.join(repoRoot, 'src', 'version.ts'), 'utf8')
   assert.ok(versionSource.includes('orca-plugin.json'))

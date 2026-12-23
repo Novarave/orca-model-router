@@ -99,6 +99,8 @@ _QUOTA_PHRASE_PAT = (
     r"|\b(?:model|server|service)\s+is\s+(?:currently\s+)?overloaded\b"
     r"|\bmodel\s+unavailable\b"
     r"|\ball\s+accounts\s+are\s+temporarily\s+unavailable\b"
+    r"|\buser\s+location\s+is\s+not\s+supported\b"
+    r"|\bfailed_precondition\b[^\r\n]{0,120}\b(?:location|region|country|not\s+supported)\b"
     r"|(?:额度|配额|余额|次数)(?:已用尽|已耗尽|不足|超限|已达上限)"
     r"|(?:触发限流|请求过于频繁|超出(?:调用|速率|配额|额度)限制|认证失败|无效的?\s*API\s*Key)"
     r")"
@@ -2136,6 +2138,62 @@ def _worker_snippet(dispatch_id: str) -> str:
     return text[:1200]
 
 
+def _check_orca_worker_escalation(dispatch_id: str) -> tuple[bool, str]:
+    """Check Orca orchestration inbox for terminal failure escalations matching dispatch_id.
+
+    Returns (True, redacted_summary) when a definite failure escalation is found so callers
+    can fail over immediately instead of waiting for the full worker timeout. Fails open
+    (False, "") if the inbox command is unavailable or returns unexpected JSON.
+    """
+    did = str(dispatch_id or "").strip()
+    if not did:
+        return False, ""
+    data = _orca_json(["orchestration", "inbox", "--limit", "30"], timeout=15)
+    if not isinstance(data, dict) or not data.get("ok"):
+        return False, ""
+    res = data.get("result")
+    messages = res.get("messages") if isinstance(res, dict) else None
+    if not isinstance(messages, list):
+        return False, ""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if str(msg.get("type") or "").strip().lower() != "escalation":
+            continue
+        payload = msg.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("dispatchId") or "").strip() != did:
+            continue
+        subject = str(msg.get("subject") or "").strip()
+        body = str(msg.get("body") or "").strip()
+        raw_err = payload.get("error")
+        if isinstance(raw_err, dict):
+            err_text = str(raw_err.get("message") or json.dumps(raw_err, ensure_ascii=False)).strip()
+        elif raw_err is None:
+            err_text = ""
+        else:
+            err_text = str(raw_err).strip()
+        turn_outcome = str(payload.get("turnOutcome") or "").strip().lower()
+        subj_low = subject.lower()
+        combined_low = f"{subject} {body}".lower()
+        is_terminal_escalation = (
+            turn_outcome == "failure"
+            or bool(err_text)
+            or "usage limit" in combined_low
+            or "stopped on an error" in subj_low
+        )
+        if not is_terminal_escalation:
+            continue
+        parts = [p for p in (subject, err_text or body) if p]
+        raw_summary = " | ".join(parts) if parts else "worker escalation failure"
+        redacted = EXTRA_SECRET_RE.sub("[REDACTED]", _redact_detail(raw_summary))
+        if len(redacted) > 500:
+            redacted = redacted[:500].rstrip()
+        return True, redacted
+    return False, ""
+
+
 _AGY_LEVEL_SUFFIX_RE = re.compile(r"^(.+)[-:](none|minimal|low|medium|high|xhigh|max)$", re.IGNORECASE)
 _AGY_STATIC_EFFORTS = {"low", "medium", "high"}
 _AGY_COMPOSITE_EFFORTS = {"none", "minimal", "xhigh", "max"}
@@ -2437,6 +2495,8 @@ def _run_orca_target(
     last_liveness = ""
     last_task_id = ""
     idle_complete = False
+    escalated = False
+    esc_detail = ""
     while time.time() < deadline:
         show = _orca_json(["orchestration", "worker-show", "--dispatch", dispatch_id], timeout=60)
         r = (show or {}).get("result") or {}
@@ -2449,6 +2509,9 @@ def _run_orca_target(
         if liveness:
             last_liveness = liveness
         if liveness in EXITED_LIVENESS or state in SUCCESS_STATES or state in FAILURE_TERMINAL:
+            break
+        escalated, esc_detail = _check_orca_worker_escalation(str(dispatch_id))
+        if escalated:
             break
         # An interactive worker may finish its final answer without calling worker_done.
         # Treat "assistant final text + idle >= idle_done" as completed to avoid duplicate retries.
@@ -2511,6 +2574,62 @@ def _run_orca_target(
             ),
             "elapsed": round(time.time() - started, 1),
         }
+
+    if escalated:
+        kind = "quota" if FAILED_WORKER_QUOTA_RE.search(esc_detail) else "error"
+        http_code = _extract_safe_http_code(esc_detail) if kind == "quota" else None
+        if mode == "readonly":
+            try:
+                _orca_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], timeout=5)
+            except Exception:
+                pass
+            out_esc_ro: dict = {
+                "ok": False,
+                "dispatchId": dispatch_id,
+                "state": last_state,
+                "kind": kind,
+                "terminated": False,
+                "abortFailover": False,
+                "detail": f"worker {dispatch_id} escalated (reason={kind}): {esc_detail}; readonly mode 0s failover",
+                "elapsed": round(time.time() - started, 1),
+            }
+            if http_code:
+                out_esc_ro["httpCode"] = http_code
+            return out_esc_ro
+        stopped, stop_note = _stop_and_confirm_orca_worker(
+            dispatch_id,
+            confirm_timeout=effective_stop_timeout,
+            poll=poll,
+        )
+        if not stopped:
+            return {
+                "ok": False,
+                "dispatchId": dispatch_id,
+                "state": last_state,
+                "kind": "unconfirmed_stop",
+                "terminated": False,
+                "stopConfirmed": False,
+                "abortFailover": True,
+                "detail": (
+                    f"worker {dispatch_id} escalated (reason={kind}): {esc_detail}; "
+                    f"{stop_note}; aborting failover"
+                ),
+                "elapsed": round(time.time() - started, 1),
+            }
+        out_esc: dict = {
+            "ok": False,
+            "dispatchId": dispatch_id,
+            "state": last_state,
+            "kind": kind,
+            "terminated": True,
+            "stopConfirmed": True,
+            "abortFailover": False,
+            "detail": f"worker {dispatch_id} escalated (reason={kind}): {esc_detail}; {stop_note}",
+            "elapsed": round(time.time() - started, 1),
+        }
+        if http_code:
+            out_esc["httpCode"] = http_code
+        return out_esc
 
     ok = last_state in SUCCESS_STATES or idle_complete
     if ok:

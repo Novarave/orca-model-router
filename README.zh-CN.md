@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md)
 
-面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.5**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、Stage ② **弹性 ≥2 路并发规则（不设 2 路硬上限）与 1–7 路派发模拟器**、支持只读 Orca 本地会话/任务库增强与等待活跃子任务假停滞防误报的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、**每 3 分钟后台自动同步额度**、**Codex OAuth 与 Antigravity (`agy usage --json`) 实时额度直连兜底（重置券秒恢复）**、全渠道具体日期时间重置显示与逐模型独立额度徽章、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
+面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.6**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、Stage ② **弹性 ≥2 路并发规则（不设 2 路硬上限）与 1–7 路派发模拟器**、支持只读 Orca 本地会话/任务库增强、不截断大工作区焦点追踪（1000–5000 工作区）、「全部活跃」顶部项目详情下钻、后台子工作区/`stage-dispatch` 准确状态显示与等待活跃子任务假停滞防误报的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、**每 3 分钟后台自动同步额度**、**Codex OAuth 与 Antigravity (`agy usage --json`) 实时额度直连兜底（重置券秒恢复）**、全渠道具体日期时间重置显示与逐模型独立额度徽章、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
 
 ---
 
@@ -26,18 +26,18 @@
 - **完全空白开箱引导与 4 页统一对齐 UI**：零私人模型预设、零硬编码中转渠道；首次打开时 4 个阶段均为空白且**零磁盘写入**，直到你点击「保存并全局生效」。支持简洁 4 标签导航（`阶段分配` / `实时` / `状态` / `规则`）、固定列宽严格垂直对齐、统一语义配色与字号、闭环流程条以及随时一键「清空全部」。
 - **实时监控看板与独立双状态栏（「实时」标签页）**：
   - 自动监听 Orca 的 `workspace.changed`、`agent.status.changed`、`workspace.created` 与 `workspace.removed` 事件，切换项目时自动跟随。
-  - 展示当前项目聊天状态（支持多聊天固定与自动跟随、26 字完整标题与脱敏悬浮提示、去除重复状态文字）、阶段归类（`精确` / `推断` / `未知`）、智能 ≥90s 警告 / ≥120s 告警停滞检测（父会话等待当前项目内健康活跃子任务时自动转为温和的「等待子任务」状态，避免假停滞红框误报）、**在「正在用哪个模型」下方直显活跃子任务调用模型与档位**、审核结论（`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`）、外部 `hermes chat` 命令行任务（含 `--provider custom` 叶子匹配），并支持切换「当前项目 / 全部活跃」。
+  - 展示当前项目聊天状态（支持多聊天固定与自动跟随、26 字完整标题与脱敏悬浮提示、去除重复状态文字）、阶段归类（`精确` / `推断` / `未知`）、智能 ≥90s 警告 / ≥120s 告警停滞检测（父会话等待当前项目内健康活跃子任务时自动转为温和的「等待子任务」状态，避免假停滞红框误报）、**在「正在用哪个模型」下方直显活跃子任务调用模型与档位**、**准确展示后台子工作区与 `stage-dispatch` 运行数**（主聊天已结束时不再误显 0 个运行/空闲）、审核结论（`APPROVED` / `PASS` / `NEEDS_FIX` / `BLOCK` / `ESCALATION`）、外部 `hermes chat` 命令行任务（含 `--provider custom` 叶子匹配），并支持「当前项目」随时解固强制刷新（带并发合并队列不吞点击）与「全部活跃」顶部项目详情下钻（含 `pinnedWorkspaceId` 预算保护、防后台广播跳回与历史已结束工作区折叠抽屉）。
   - **Orca 与 Hermes 只读会话库模型/标题增强**：严格只读查询本地 `agent-session-domain.db`（仅 `json_extract` 抽取 `provider` / `model` / `effort`，零 PII）补全主聊天真实模型与推理档位，并从 `orchestration.db`（仅 `task_title` / `display_name`，绝不读取 `spec` / `result`）补全真实任务标题；同时保留 `~/.hermes/orca-sessions/*.json` 与 `~/.hermes/state.db` 只读查询，数据库缺失或加锁时优雅降级。
   - **独立双底部状态栏**：`active-route` 展示全局路由与同步健康，`live-route` 实时展示当前焦点项目阶段、待确认或停滞秒数（点击直达「实时」标签页）。
 - **加固版阶段自动兜底派发器（`bin/stage-dispatch.py`）与 OpenCode 通道支持**：
   - 实时读取 `~/.orca/model-routing.json`，严格按阶段池 `#1 → #2 → #3 …` 顺序执行，遇额度/限流/认证/Worker 失败自动顺延池内下一模型（跨 Antigravity / Codex / Claude / OpenCode / Hermes），**绝不使用池外模型**。
   - 支持 `--mode {readonly,write,deploy}`（`deploy` 启动或回执异常一律禁止自动顺延重试并记录 `deploy_no_auto_retry`；`write` + `current` 提示 `dirty_workspace_possible`）、`--privacy {public,internal,secret}`（`secret` 拦截非官方中转并在无可用官方渠道时 fail-closed）、`--task-id <slug>` + `--accept-risk`（同级 `fcntl.flock` `0o600` / `O_NOFOLLOW` 原子预占与回填，严守 10 轮硬上限）、`--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`，同时保留相对 `--spec-file` 解析、Hermes 隔离、额度预检、空闲自动收口与实时运行记录写入。
 - **Antigravity 官方推理档位映射与额度熔断提示**：当推理强度超出 Orca 静态预校验集合 `{low, medium, high}`（如 `xhigh` / `none` / `minimal` / `max`）时，在 `dispatch` JSON、Markdown 手册、派发模拟器与 `bin/stage-dispatch.py` 中统一映射为官方复合模型 ID（如 `--model <model>-xhigh` 并省略 `--effort`）；当渠道触发限流或额度桶归零时，状态页内联展示熔断保护提示。
-- **全渠道脱敏额度总览、3 分钟自动同步、Codex/Antigravity 实时直连兜底与逐模型独立徽章**：按 **每 3 分钟后台自动静默刷新** 节奏只读解析本地 `orca account list --json`（含 Antigravity 托管账号池与已发现 OpenCode 通道），当 Codex 或 Antigravity 缓存超过 3 分钟或显示耗尽时自动直连 Codex OAuth（`wham/usage`）与 `agy usage --json` 复核（Codex 重置券生效后秒级恢复、绝不误报 `quota_preflight` 跳过）；将全部窗口、分桶、重置券与 Hermes 恢复时间统一格式化为本地具体日期+24小时制时间，按模型家族精准隔离 Antigravity `Claude/GPT` 与 `Gemini` 分桶并提供不连坐顶栏汇总与逐模型独立额度徽章，对超过 30 分钟未刷新的快照展示标黄 **「可能已过期」** 徽章；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.5`）与额度胶囊。
+- **全渠道脱敏额度总览、3 分钟自动同步、Codex/Antigravity 实时直连兜底与逐模型独立徽章**：按 **每 3 分钟后台自动静默刷新** 节奏只读解析本地 `orca account list --json`（含 Antigravity 托管账号池与已发现 OpenCode 通道），当 Codex 或 Antigravity 缓存超过 3 分钟或显示耗尽时自动直连 Codex OAuth（`wham/usage`）与 `agy usage --json` 复核（Codex 重置券生效后秒级恢复、绝不误报 `quota_preflight` 跳过）；将全部窗口、分桶、重置券与 Hermes 恢复时间统一格式化为本地具体日期+24小时制时间，按模型家族精准隔离 Antigravity `Claude/GPT` 与 `Gemini` 分桶并提供不连坐顶栏汇总与逐模型独立额度徽章，对超过 30 分钟未刷新的快照展示标黄 **「可能已过期」** 徽章；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.6`）与额度胶囊。
 - **阶段备注全自动生成**：各阶段 `note` 由模型池（主用 / 兜底 + 推理强度）实时确定性推导，面板中只读展示并随模型/档位/顺序/语言切换即时更新，彻底消除过时手写备注。
 - **自动发现本机模型 + 完整中英双语实时切换（`EN` ↔ `中文`）**：自动探测本机 Orca CLI 模型及可选 `~/.hermes/config.yaml` 文本模型，支持一键「按本机已装模型自动填充参考」，顶栏一键实时切换全部 UI、实时监控文案、Markdown 手册与受管规则区块语言。
 - **交互式派发模拟器（支持 1–7 路）与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令（支持 **1–7 路并行任务数**切换与严格整数校验）；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
-- **v2.4.5 更新说明**：新增后台每 3 分钟自动同步额度；新增直连官方 `wham/usage` 的 Codex 实时额度探测并与 `agy usage --json` 兜底对齐 3 分钟新鲜度窗口，彻底解决使用 Codex 重置券恢复后被缓存误判 `quota_preflight` 跳过的问题；优化顶栏不连坐额度汇总与「阶段分配」逐模型独立额度徽章；修复 `bin/stage-dispatch.py` 中 OpenCode `"Insufficient user balance"` 误判为 `exit_error` 及只读审核带 `--name` 误报 `unisolated_opencode` 跳过的问题。完整历史变更见 [更新日志](./CHANGELOG.md)。
+- **v2.4.6 更新说明**：放宽 `worktree ps` 上限（1000–5000 工作区）并加固焦点持久化，彻底修复超过 200 工作区时的焦点丢失与跨仓库 `"main"` 误识别；「当前项目」按钮现始终解固并带合并队列强制刷新（刷新期间点击绝不吞掉）；「全部活跃」新增顶部项目详情下钻、`pinnedWorkspaceId` 完整摘要保护、防后台广播误切与历史已结束工作区折叠抽屉；准确展示主聊天空闲期间的后台子工作区与 `stage-dispatch` 活跃运行状态。完整历史变更见 [更新日志](./CHANGELOG.md)。
 
 ---
 
@@ -71,7 +71,7 @@ orca plugin install .
 orca plugin dev load .
 ```
 
-> **从 v1.0.0 / v2.3.x / v2.4.0–v2.4.4 升级提示**：v2.4.5 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。每次功能或修复更新均严格递增补丁版本号，并直接从 `orca-plugin.json` 动态渲染在面板顶栏右上角。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
+> **从 v1.0.0 / v2.3.x / v2.4.0–v2.4.5 升级提示**：v2.4.6 保持相同的 4 项最小只读权限（`storage:own`、`notifications:show`、`workspace:read`、`agent:read`）。每次功能或修复更新均严格递增补丁版本号，并直接从 `orca-plugin.json` 动态渲染在面板顶栏右上角。升级后建议点击一次「立即重新同步」（或执行命令 `Model Router: Sync Global Routing Files Now`），以刷新 `~/.orca/model-routing.md` 与全局规则受管区块。
 
 ---
 

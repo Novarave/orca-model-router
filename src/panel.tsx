@@ -114,6 +114,7 @@ export default function Panel() {
             selectedPaneKey: s.liveSelectedPaneKey,
             chatPinned: s.liveChatPinned,
             selectedWorkspaceId: s.liveSelectedWorkspaceId,
+            inspectingAllProject: s.liveInspectingAllProject,
             loading: s.liveLoading,
             error: s.liveError
           })}

@@ -6,6 +6,7 @@ import {
   Button,
   Callout,
   Card,
+  Collapsible,
   EmptyState,
   RelativeTime,
   Row,
@@ -34,6 +35,7 @@ import type {
 } from '../live/types'
 import { pickText, type StageId, type UiLocale } from '../types'
 import {
+  handleLiveBackToAllProjects,
   handleLiveScopeChange,
   handleLiveSelectPane,
   handleLiveSelectWorkspace,
@@ -62,6 +64,26 @@ const STAGE_PILL_LABEL: Record<UiLocale, Record<StageId, string>> = {
 }
 
 const MAX_CHAT_TAB_TITLE_CHARS = 26
+const MAX_INLINE_IDLE_WORKSPACES = 8
+
+export function computeWorkspaceRunningTaskCount(
+  ws: LiveWorkspaceView,
+  visibleAgents: readonly LiveAgentSession[]
+): { workingChats: number; backgroundTasks: number; totalRunning: number } {
+  const workingChats = visibleAgents.filter((a) => a.state === 'working').length
+  const extraOwnActive = Math.max(0, ws.activeAgentCount - workingChats)
+  const childActive = Math.max(0, ws.childActiveCount ?? 0)
+  const hasStageDispatch =
+    ws.hasActiveStageDispatch === true || ws.activeStageAssessment?.stageDispatch === true
+  const stageRunExtra =
+    hasStageDispatch && workingChats === 0 && extraOwnActive === 0 && childActive === 0 ? 1 : 0
+  const backgroundTasks = extraOwnActive + childActive + stageRunExtra
+  return {
+    workingChats,
+    backgroundTasks,
+    totalRunning: workingChats + backgroundTasks
+  }
+}
 
 function getLiveStatusBadgeColWidth(locale: UiLocale): number {
   return locale === 'zh' ? 80 : 108
@@ -152,7 +174,12 @@ function formatWorkspacePlainStatus(
       tone: 'accent'
     }
   }
-  if (ws.activeAgentCount > 0) {
+  if (
+    ws.activeAgentCount > 0 ||
+    (ws.childActiveCount ?? 0) > 0 ||
+    ws.hasActiveStageDispatch === true ||
+    ws.activeStageAssessment?.stageDispatch === true
+  ) {
     return { text: pickText(locale, 'Working', '正在工作'), tone: 'accent' }
   }
   return { text: pickText(locale, 'Idle', '空闲'), tone: 'neutral' }
@@ -229,11 +256,15 @@ function formatDispatchStatusTone(statusText: string): Tone {
 function resolveDisplayedWorkspace(
   snapshot: LiveMonitorSnapshot,
   scope: LiveScope,
-  selectedWorkspaceId: string | null
+  selectedWorkspaceId: string | null,
+  inspectingAllProject = false
 ): LiveWorkspaceView | null {
   if (snapshot.workspaces.length === 0) return null
   if (scope === 'current') {
     return snapshot.workspaces.find((w) => w.isFocused) ?? null
+  }
+  if (inspectingAllProject && selectedWorkspaceId !== null) {
+    return snapshot.workspaces.find((w) => w.worktreeId === selectedWorkspaceId) ?? null
   }
   if (selectedWorkspaceId) {
     const picked = snapshot.workspaces.find((w) => w.worktreeId === selectedWorkspaceId)
@@ -297,18 +328,31 @@ function renderProjectSummaryCard(
   locale: UiLocale
 ): OrcaNode {
   const statusBadge = formatWorkspacePlainStatus(workspace, locale)
-  const runningChatCount = visibleAgents.filter((a) => a.state === 'working').length
+  const { workingChats, backgroundTasks } = computeWorkspaceRunningTaskCount(
+    workspace,
+    visibleAgents
+  )
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
+  const runningSummaryText =
+    backgroundTasks > 0 && workingChats === 0
+      ? pickText(
+          locale,
+          `${backgroundTasks} background task(s) running`,
+          `${backgroundTasks} 个后台任务在运行`
+        )
+      : backgroundTasks > 0 && workingChats > 0
+        ? pickText(
+            locale,
+            `${workingChats} active chat(s) · ${backgroundTasks} sub-task(s)`,
+            `${workingChats} 个聊天 · ${backgroundTasks} 个子任务在运行`
+          )
+        : pickText(locale, `${workingChats} active chat(s)`, `${workingChats} 个聊天在运行`)
   return (
     <Card title={workspace.displayName} description={formatWorkspaceSubtitle(workspace, locale)}>
       <Row justify="between" align="center" gap="xs">
         <Box grow={true} minWidth={0}>
           <Text size="xs" muted={true}>
-            {pickText(
-              locale,
-              `${runningChatCount} active chat(s)`,
-              `${runningChatCount} 个聊天在运行`
-            )}
+            {runningSummaryText}
           </Text>
         </Box>
         <Box width={statusColWidth} shrink={false} align="end">
@@ -326,16 +370,46 @@ function renderCurrentChatCard(
   chatPinned: boolean,
   locale: UiLocale
 ): OrcaNode {
+  const { workingChats, backgroundTasks } = computeWorkspaceRunningTaskCount(
+    workspace,
+    visibleAgents
+  )
+  const hasStageDispatch =
+    workspace.hasActiveStageDispatch === true ||
+    workspace.activeStageAssessment?.stageDispatch === true
+  const fallbackLiveDispatches =
+    backgroundTasks === 0 && workspace.childActiveCount === undefined && workingChats === 0
+      ? workspace.dispatches.filter((d) => isLiveChildDispatch(d)).length
+      : 0
+  const effectiveBackgroundCount = Math.max(backgroundTasks, fallbackLiveDispatches)
+  const backgroundActivityText = hasStageDispatch
+    ? pickText(
+        locale,
+        `Running background dispatch (${workspace.activeStageAssessment.matchedModel?.trim() || 'stage-dispatch'})`,
+        `正在运行后台派发任务（${workspace.activeStageAssessment.matchedModel?.trim() || 'stage-dispatch'}）`
+      )
+    : effectiveBackgroundCount > 0
+      ? pickText(
+          locale,
+          `Waiting on ${effectiveBackgroundCount} running sub-task(s)`,
+          `后台有 ${effectiveBackgroundCount} 个子任务正在运行`
+        )
+      : null
+
   if (!selected) {
     return (
       <Card title={pickText(locale, 'Most Recent Chat', '最近有动静的聊天')}>
-        <Text size="xs" muted={true}>
-          {pickText(
-            locale,
-            'No active chats in this project yet.',
-            '当前项目还没有正在进行的聊天'
-          )}
-        </Text>
+        {backgroundActivityText ? (
+          <Text size="xs">{backgroundActivityText}</Text>
+        ) : (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              'No active chats in this project yet.',
+              '当前项目还没有正在进行的聊天'
+            )}
+          </Text>
+        )}
       </Card>
     )
   }
@@ -348,7 +422,8 @@ function renderCurrentChatCard(
   const paramSummary = safeToolInput ? truncatePlainText(safeToolInput, 80) : ''
   const activityLine =
     selected.state === 'done'
-      ? pickText(locale, 'Idle — waiting for your next message', '没有在运行，等你说下一句')
+      ? (backgroundActivityText ??
+        pickText(locale, 'Idle — waiting for your next message', '没有在运行，等你说下一句'))
       : paramSummary
         ? locale === 'zh'
           ? `${baseActivity}：${paramSummary}`
@@ -1036,20 +1111,78 @@ function renderHermesProcessesCard(
   )
 }
 
+function isWorkspaceTrulyActive(w: LiveWorkspaceView): boolean {
+  return (
+    w.isFocused ||
+    w.activeAgentCount > 0 ||
+    (w.childActiveCount ?? 0) > 0 ||
+    w.hasActiveStageDispatch === true ||
+    w.activeStageAssessment?.stageDispatch === true ||
+    w.waitingCount > 0 ||
+    w.stalledCount > 0
+  )
+}
+
+function renderWorkspaceRow(
+  ws: LiveWorkspaceView,
+  selectedWorktreeId: string | null,
+  statusColWidth: number,
+  locale: UiLocale
+): OrcaNode {
+  const isSelected = ws.worktreeId === selectedWorktreeId
+  const repoName = ws.repo.trim()
+  const baseLabel =
+    repoName && repoName !== ws.displayName ? `${repoName} · ${ws.displayName}` : ws.displayName
+  const statusBadge = formatWorkspacePlainStatus(ws, locale)
+  const fullButtonLabel = ws.isFocused
+    ? pickText(locale, `${baseLabel} (Current)`, `${baseLabel}（当前）`)
+    : baseLabel
+
+  return (
+    <Row key={ws.worktreeId} justify="between" align="center" gap="xs">
+      <Box grow={true} minWidth={0} align="start">
+        <Button
+          size="xs"
+          variant={isSelected ? 'solid' : 'outline'}
+          tone={isSelected ? 'accent' : 'neutral'}
+          icon="folder"
+          tooltip={fullButtonLabel}
+          onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
+        >
+          {fullButtonLabel}
+        </Button>
+      </Box>
+      <Box width={statusColWidth} shrink={false} align="end">
+        <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
+      </Box>
+    </Row>
+  )
+}
+
 function renderAllActiveWorkspacesCard(
   workspaces: readonly LiveWorkspaceView[],
   selectedWorktreeId: string | null,
   locale: UiLocale
 ): OrcaNode {
-  const activeOrRecent = workspaces.filter(
-    (w) =>
-      w.isFocused ||
-      w.activeAgentCount > 0 ||
-      w.waitingCount > 0 ||
-      w.stalledCount > 0 ||
-      w.dispatches.length > 0
+  const trulyActive = workspaces.filter((w) => isWorkspaceTrulyActive(w))
+  const idleWithDispatches = workspaces.filter(
+    (w) => !isWorkspaceTrulyActive(w) && w.dispatches.length > 0
   )
-  const list = activeOrRecent.length > 0 ? activeOrRecent : workspaces
+  const idlePool =
+    trulyActive.length > 0 || idleWithDispatches.length > 0 ? idleWithDispatches : workspaces
+  const inlineIdle = idlePool.slice(0, MAX_INLINE_IDLE_WORKSPACES)
+  let overflowIdle = idlePool.slice(MAX_INLINE_IDLE_WORKSPACES)
+  if (
+    selectedWorktreeId &&
+    overflowIdle.some((w) => w.worktreeId === selectedWorktreeId) &&
+    !inlineIdle.some((w) => w.worktreeId === selectedWorktreeId)
+  ) {
+    const picked = overflowIdle.find((w) => w.worktreeId === selectedWorktreeId)!
+    inlineIdle.push(picked)
+    overflowIdle = overflowIdle.filter((w) => w.worktreeId !== selectedWorktreeId)
+  }
+
+  const primaryList = [...trulyActive, ...inlineIdle]
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
 
   return (
@@ -1057,47 +1190,59 @@ function renderAllActiveWorkspacesCard(
       title={pickText(locale, 'All Projects', '所有项目')}
       description={pickText(locale, 'Click any project to inspect details', '点击任意项目查看详情')}
     >
-      {list.length === 0 ? (
+      {primaryList.length === 0 && overflowIdle.length === 0 ? (
         <Text size="xs" muted={true}>
           {pickText(locale, 'No active projects detected.', '当前没有检测到任何活跃项目')}
         </Text>
       ) : (
         <Stack gap="xs">
-          {list.map((ws) => {
-            const isSelected = ws.worktreeId === selectedWorktreeId
-            const repoName = ws.repo.trim()
-            const baseLabel =
-              repoName && repoName !== ws.displayName
-                ? `${repoName} · ${ws.displayName}`
-                : ws.displayName
-            const statusBadge = formatWorkspacePlainStatus(ws, locale)
-            const fullButtonLabel = ws.isFocused
-              ? pickText(locale, `${baseLabel} (Current)`, `${baseLabel}（当前）`)
-              : baseLabel
-
-            return (
-              <Row key={ws.worktreeId} justify="between" align="center" gap="xs">
-                <Box grow={true} minWidth={0} align="start">
-                  <Button
-                    size="xs"
-                    variant={isSelected ? 'solid' : 'outline'}
-                    tone={isSelected ? 'accent' : 'neutral'}
-                    icon="folder"
-                    tooltip={fullButtonLabel}
-                    onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
-                  >
-                    {fullButtonLabel}
-                  </Button>
-                </Box>
-                <Box width={statusColWidth} shrink={false} align="end">
-                  <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
-                </Box>
-              </Row>
-            )
-          })}
+          {primaryList.map((ws) => renderWorkspaceRow(ws, selectedWorktreeId, statusColWidth, locale))}
+          {overflowIdle.length > 0 ? (
+            <Collapsible
+              title={pickText(
+                locale,
+                `Recent Idle Worktrees (${overflowIdle.length})`,
+                `近期已结束工作区（${overflowIdle.length}）`
+              )}
+              defaultOpen={false}
+            >
+              <Stack gap="xs">
+                {overflowIdle.map((ws) =>
+                  renderWorkspaceRow(ws, selectedWorktreeId, statusColWidth, locale)
+                )}
+              </Stack>
+            </Collapsible>
+          ) : null}
         </Stack>
       )}
     </Card>
+  )
+}
+
+function renderWorkspaceDetailsStack(params: {
+  snapshot: LiveMonitorSnapshot
+  displayedWorkspace: LiveWorkspaceView
+  visibleAgents: readonly LiveAgentSession[]
+  selectedAgent: LiveAgentSession | null
+  chatPinned: boolean
+  scope: LiveScope
+  locale: UiLocale
+}): OrcaNode {
+  const { snapshot, displayedWorkspace, visibleAgents, selectedAgent, chatPinned, scope, locale } =
+    params
+  return (
+    <Stack gap="sm">
+      {renderProjectSummaryCard(displayedWorkspace, visibleAgents, locale)}
+      {renderCurrentChatCard(displayedWorkspace, visibleAgents, selectedAgent, chatPinned, locale)}
+      {renderModelCard(displayedWorkspace, selectedAgent, snapshot.workspaces, locale)}
+      {renderDispatchesCard(
+        displayedWorkspace.dispatches,
+        displayedWorkspace.agents,
+        displayedWorkspace.displayName,
+        locale
+      )}
+      {scope === 'all' ? renderHermesProcessesCard(snapshot.hermesProcesses, locale) : null}
+    </Stack>
   )
 }
 
@@ -1108,6 +1253,7 @@ export function renderLiveTab(params: {
   selectedPaneKey: string | null
   chatPinned?: boolean
   selectedWorkspaceId: string | null
+  inspectingAllProject?: boolean
   loading: boolean
   error: string | null
 }): OrcaNode {
@@ -1118,11 +1264,13 @@ export function renderLiveTab(params: {
     selectedPaneKey,
     chatPinned = false,
     selectedWorkspaceId,
+    inspectingAllProject = false,
     loading,
     error
   } = params
+  const isInspectingAll = scope === 'all' && inspectingAllProject === true
   const displayedWorkspace = snapshot
-    ? resolveDisplayedWorkspace(snapshot, scope, selectedWorkspaceId)
+    ? resolveDisplayedWorkspace(snapshot, scope, selectedWorkspaceId, isInspectingAll)
     : null
   const visibleAgents = resolveVisibleWorkspaceAgents(displayedWorkspace)
   const selectedAgent = displayedWorkspace
@@ -1210,7 +1358,71 @@ export function renderLiveTab(params: {
         </Stack>
       ) : null}
 
-      {snapshot && scope === 'all'
+      {snapshot && isInspectingAll ? (
+        <Stack gap="sm">
+          <Row justify="between" align="center" gap="xs" wrap={true}>
+            <Badge tone="accent">{pickText(locale, 'Project Details', '项目详情')}</Badge>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="layers"
+              onPress={handleLiveBackToAllProjects}
+            >
+              {pickText(locale, 'Back to Project List', '返回项目列表')}
+            </Button>
+          </Row>
+
+          {displayedWorkspace ? (
+            renderWorkspaceDetailsStack({
+              snapshot,
+              displayedWorkspace,
+              visibleAgents,
+              selectedAgent,
+              chatPinned,
+              scope,
+              locale
+            })
+          ) : (
+            <Callout
+              tone="neutral"
+              title={pickText(locale, 'Loading or Project Closed', '正在加载该项目或项目已关闭')}
+              icon="info"
+            >
+              <Stack gap="xs">
+                <Text size="xs">
+                  {pickText(
+                    locale,
+                    'This project is either still loading or no longer open in Orca.',
+                    '该项目可能正在加载中，或已在 Orca 中关闭。'
+                  )}
+                </Text>
+                <Row gap="xs" align="center">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    icon="layers"
+                    onPress={handleLiveBackToAllProjects}
+                  >
+                    {pickText(locale, 'Back to Project List', '返回项目列表')}
+                  </Button>
+                </Row>
+              </Stack>
+            </Callout>
+          )}
+
+          {renderAllActiveWorkspacesCard(
+            snapshot.workspaces,
+            displayedWorkspace?.worktreeId ?? selectedWorkspaceId,
+            locale
+          )}
+
+          {!displayedWorkspace && snapshot.hermesProcesses.length > 0
+            ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
+            : null}
+        </Stack>
+      ) : null}
+
+      {snapshot && scope === 'all' && !isInspectingAll
         ? renderAllActiveWorkspacesCard(
             snapshot.workspaces,
             displayedWorkspace?.worktreeId ?? null,
@@ -1218,7 +1430,7 @@ export function renderLiveTab(params: {
           )
         : null}
 
-      {snapshot && !displayedWorkspace && snapshot.cliAvailable ? (
+      {snapshot && !isInspectingAll && !displayedWorkspace && snapshot.cliAvailable ? (
         <EmptyState
           icon="gauge"
           title={pickText(locale, 'No Focused Project Yet', '还没有正在看的项目')}
@@ -1230,30 +1442,23 @@ export function renderLiveTab(params: {
         />
       ) : null}
 
-      {displayedWorkspace ? (
-        <Stack gap="sm">
-          {renderProjectSummaryCard(displayedWorkspace, visibleAgents, locale)}
-          {renderCurrentChatCard(
+      {snapshot && !isInspectingAll && displayedWorkspace
+        ? renderWorkspaceDetailsStack({
+            snapshot,
             displayedWorkspace,
             visibleAgents,
             selectedAgent,
             chatPinned,
+            scope,
             locale
-          )}
-          {renderModelCard(displayedWorkspace, selectedAgent, snapshot?.workspaces ?? [], locale)}
-          {renderDispatchesCard(
-            displayedWorkspace.dispatches,
-            displayedWorkspace.agents,
-            displayedWorkspace.displayName,
-            locale
-          )}
-          {snapshot && scope === 'all'
-            ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
-            : null}
-        </Stack>
-      ) : null}
+          })
+        : null}
 
-      {!displayedWorkspace && snapshot && scope === 'all' && snapshot.hermesProcesses.length > 0
+      {!isInspectingAll &&
+      !displayedWorkspace &&
+      snapshot &&
+      scope === 'all' &&
+      snapshot.hermesProcesses.length > 0
         ? renderHermesProcessesCard(snapshot.hermesProcesses, locale)
         : null}
     </Stack>

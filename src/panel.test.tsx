@@ -3,8 +3,13 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from './live/types'
 import type { RoutingSaveInput } from './protocol'
 import * as panel from './panel'
-import { getModelSortGroup, handleSimulatorParallelTasksChange } from './panel/actions-helpers'
+import {
+  getModelSortGroup,
+  handleSimulatorParallelTasksChange,
+  loadLiveSnapshot
+} from './panel/actions-helpers'
 import { readPanelState } from './panel/state'
+import { computeWorkspaceRunningTaskCount } from './panel/view-live'
 import {
   PARALLEL_TASK_OPTIONS,
   QUOTA_STALE_THRESHOLD_MS,
@@ -1707,7 +1712,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.5')
+  assert.equal(PLUGIN_VERSION, '2.4.6')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1955,7 +1960,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.5' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.6' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -2331,6 +2336,611 @@ test('v2.4.5 non-contagious header summary, Stages per-model quota badges, and S
       )?.props?.width,
       80
     )
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+function collectCardTitlesInOrder(node: unknown, out: string[] = []): string[] {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collectCardTitlesInOrder(item, out)
+    return out
+  }
+  const el = node as TreeNode
+  if (el.type === 'Card' && typeof el.props?.title === 'string') {
+    out.push(el.props.title)
+  }
+  if (Array.isArray(el.children)) {
+    collectCardTitlesInOrder(el.children, out)
+  }
+  return out
+}
+
+test('v2.4.6 Current Project always unpins & force-refreshes, and coalesced queue never swallows busy clicks', async () => {
+  const liveRequests: Array<{
+    includeAll?: boolean
+    forceRefresh?: boolean
+    pinnedWorkspaceId?: string | null
+  }> = []
+  let deferredResolve: ((snap: LiveMonitorSnapshot) => void) | null = null
+  let deferredStarted: (() => void) | null = null
+  let deferNextRequest = false
+
+  const makeTwoPaneSnap = (generatedAt: number): LiveMonitorSnapshot => ({
+    generatedAt,
+    focusedWorkspaceId: 'ws-cur',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [
+      makeLiveWorkspaceFixture({
+        worktreeId: 'ws-cur',
+        repo: 'demo-repo',
+        displayName: 'main',
+        isFocused: true,
+        activeAgentCount: 1,
+        agents: [
+          makeLiveAgentFixture({
+            paneKey: 'pane-active',
+            conversationName: 'Active Chat',
+            state: 'working',
+            stateStartedAt: generatedAt - 10_000,
+            updatedAt: generatedAt - 1_000
+          }),
+          makeLiveAgentFixture({
+            paneKey: 'pane-stale',
+            conversationName: 'Stale Pinned Chat',
+            state: 'done',
+            stateStartedAt: generatedAt - 60_000,
+            updatedAt: generatedAt - 50_000
+          })
+        ]
+      })
+    ],
+    hermesProcesses: [],
+    statusBarText: 'Live: demo-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'demo-repo',
+    pendingOpenLiveTab: true
+  })
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': (input) => {
+        liveRequests.push({
+          includeAll: input?.includeAll,
+          forceRefresh: input?.forceRefresh,
+          pinnedWorkspaceId: input?.pinnedWorkspaceId
+        })
+        if (deferNextRequest) {
+          deferNextRequest = false
+          deferredStarted?.()
+          deferredStarted = null
+          return new Promise<LiveMonitorSnapshot>((resolve) => {
+            deferredResolve = resolve
+          })
+        }
+        return makeTwoPaneSnap(1766121600000 + liveRequests.length * 1000)
+      },
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+    assert.equal(readPanelState().activeTab, 'live')
+    assert.equal(readPanelState().liveScope, 'current')
+
+    // 1) Pin stale chat tab -> Current Project click while ALREADY on 'current' unpins & force-refreshes
+    await ui.press({ type: 'Button', text: 'Stale Pinned Chat' })
+    assert.equal(readPanelState().liveChatPinned, true)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-stale')
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+
+    const countBeforeClick = liveRequests.length
+    await ui.press({ type: 'Button', text: 'Current Project' })
+    await ui.settled()
+    assert.equal(readPanelState().liveChatPinned, false)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-active')
+    assert.ok(ui.find({ type: 'Card', label: 'Most Recent Chat' }))
+    assert.equal(liveRequests.length, countBeforeClick + 1)
+    assert.deepEqual(liveRequests[liveRequests.length - 1], {
+      includeAll: false,
+      forceRefresh: true,
+      pinnedWorkspaceId: null
+    })
+
+    // 2) Busy click while an in-flight live.get is pending is queued (never swallowed) and executes next!
+    deferNextRequest = true
+    const countBeforeBusy = liveRequests.length
+    const requestInFlight = new Promise<void>((resolve) => {
+      deferredStarted = resolve
+    })
+    // Start in-flight Live Monitor refresh (note: panel header also has a "Refresh" button, so pick the Live tab one!)
+    const refreshBtns = ui.findAll({ type: 'Button', text: 'Refresh' })
+    const liveRefreshBtn = refreshBtns[refreshBtns.length - 1]!
+    const inflightPress = ui.press(liveRefreshBtn)
+    await requestInFlight
+    assert.equal(liveRequests.length, countBeforeBusy + 1)
+    assert.equal(readPanelState().liveLoading, true)
+
+    // Rapid click on Current Project while request is in flight -> must enqueue rather than drop
+    const busyClickPress = ui.press({ type: 'Button', text: 'Current Project' })
+    await Promise.resolve()
+    assert.equal(liveRequests.length, countBeforeBusy + 1)
+
+    // Resolve first in-flight request -> dequeues and fires the coalesced Current Project request
+    deferredResolve!(makeTwoPaneSnap(1766121700000))
+    await Promise.all([inflightPress, busyClickPress])
+    await ui.settled()
+
+    assert.equal(liveRequests.length, countBeforeBusy + 2)
+    assert.deepEqual(liveRequests[liveRequests.length - 1], {
+      includeAll: false,
+      forceRefresh: true,
+      pinnedWorkspaceId: null
+    })
+    assert.equal(readPanelState().liveLoading, false)
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.6 All Active drill-down moves details to top, requests pinnedWorkspaceId, prevents broadcast swap, and collapses overflow idle worktrees', async () => {
+  const liveRequests: Array<{
+    includeAll?: boolean
+    forceRefresh?: boolean
+    pinnedWorkspaceId?: string | null
+  }> = []
+
+  const wsFocused = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-focused',
+    repo: 'alpha-repo',
+    displayName: 'main',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-alpha',
+        conversationName: 'Alpha Focus Chat',
+        state: 'working'
+      })
+    ]
+  })
+  const wsTarget = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-target',
+    repo: 'beta-repo',
+    displayName: 'feat-drill',
+    isFocused: false,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-beta',
+        conversationName: 'Beta Inspect Chat',
+        state: 'working',
+        model: 'codex/gpt-5'
+      })
+    ]
+  })
+  const idleWorkspaces: LiveWorkspaceView[] = Array.from({ length: 12 }, (_, idx) =>
+    makeLiveWorkspaceFixture({
+      worktreeId: `ws-idle-${idx + 1}`,
+      repo: 'archive-repo',
+      displayName: `old-wt-${idx + 1}`,
+      isFocused: false,
+      activeAgentCount: 0,
+      dispatches: [
+        {
+          dispatchId: `disp_idle_${idx + 1}`,
+          taskId: `task_idle_${idx + 1}`,
+          runId: null,
+          workspace: `ws-idle-${idx + 1}`,
+          workspaceRepo: 'archive-repo',
+          state: 'succeeded',
+          stage: 'settled',
+          liveness: 'exited',
+          waitingOnHuman: null,
+          model: 'codex/gpt-5',
+          effort: 'medium',
+          modelSource: 'admitted',
+          verdict: 'APPROVED',
+          subjectSnippet: `Done task ${idx + 1}`,
+          progressSnippet: null,
+          from: 'worker',
+          followUpOf: null,
+          stageAssessment: { stage: 'review', confidence: 'exact', reason: 'review' }
+        }
+      ]
+    })
+  )
+
+  const baseSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-focused',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsFocused, wsTarget, ...idleWorkspaces],
+    hermesProcesses: [],
+    statusBarText: 'Live: alpha-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'alpha-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': (input) => {
+        liveRequests.push({
+          includeAll: input?.includeAll,
+          forceRefresh: input?.forceRefresh,
+          pinnedWorkspaceId: input?.pinnedWorkspaceId
+        })
+        return { ...baseSnap, pinnedWorkspaceId: input?.pinnedWorkspaceId ?? null }
+      },
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // 1) Switch to All Active -> All Projects appears first; 12 idle worktrees split into 8 inline + 4 collapsed
+    await ui.press({ type: 'Button', text: 'All Active' })
+    await ui.settled()
+    assert.equal(readPanelState().liveScope, 'all')
+    assert.equal(readPanelState().liveInspectingAllProject, false)
+    const idleCollapsibleEn = ui.find({ type: 'Collapsible', text: /Recent Idle Worktrees \(4\)/ })
+    assert.ok(idleCollapsibleEn)
+    assert.equal(idleCollapsibleEn.props.title, 'Recent Idle Worktrees (4)')
+    assert.equal(idleCollapsibleEn.props.defaultOpen, false)
+    assert.ok(ui.find({ type: 'Button', text: 'archive-repo · old-wt-8' }))
+
+    const cardsBeforeDrill = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
+    assert.equal(cardsBeforeDrill[0], 'All Projects')
+
+    // 2) Click beta-repo · feat-drill -> immediately moves detail cards ABOVE All Projects with Back button & pinnedWorkspaceId
+    await ui.press({ type: 'Button', text: 'beta-repo · feat-drill' })
+    await ui.settled()
+    assert.equal(readPanelState().liveInspectingAllProject, true)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-target')
+    assert.equal(liveRequests[liveRequests.length - 1]?.pinnedWorkspaceId, 'ws-target')
+    assert.equal(liveRequests[liveRequests.length - 1]?.includeAll, true)
+
+    assert.ok(ui.find({ type: 'Badge', text: 'Project Details' }))
+    assert.ok(ui.find({ type: 'Button', text: 'Back to Project List' }))
+
+    const cardsDuringDrill = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
+    const detailIdx = cardsDuringDrill.indexOf('feat-drill')
+    const allProjectsIdx = cardsDuringDrill.indexOf('All Projects')
+    assert.ok(
+      detailIdx >= 0 && allProjectsIdx > detailIdx,
+      `Expected feat-drill before All Projects, got ${JSON.stringify(cardsDuringDrill)}`
+    )
+
+    // 3) Background live.updated broadcast changing focusedWorkspaceId MUST NOT kick user out or swap project
+    await ui.post('live.updated', {
+      ...baseSnap,
+      generatedAt: 1766121610000,
+      focusedWorkspaceId: 'ws-idle-1',
+      focusedDisplayName: 'old-wt-1',
+      workspaces: [
+        { ...wsFocused, isFocused: false },
+        wsTarget,
+        { ...idleWorkspaces[0]!, isFocused: true },
+        ...idleWorkspaces.slice(1)
+      ]
+    })
+    assert.equal(readPanelState().liveScope, 'all')
+    assert.equal(readPanelState().liveInspectingAllProject, true)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-target')
+    assert.ok(ui.find({ type: 'Card', label: 'feat-drill' }))
+
+    // 4) Background broadcast where ws-target disappears shows "Loading or Project Closed" (NEVER silently swaps to focused)
+    await ui.post('live.updated', {
+      ...baseSnap,
+      generatedAt: 1766121620000,
+      workspaces: [wsFocused, ...idleWorkspaces]
+    })
+    assert.ok(ui.find({ type: 'Callout', title: 'Loading or Project Closed' }))
+    assert.equal(ui.find({ type: 'Card', label: 'main' }), null)
+
+    // Switch live to ZH -> localized drill-down labels, callout, and collapsed drawer
+    await ui.press({ type: 'Button', text: '中文' })
+    assert.ok(ui.find({ type: 'Badge', text: '项目详情' }))
+    assert.ok(ui.find({ type: 'Callout', title: '正在加载该项目或项目已关闭' }))
+    const idleCollapsibleZh = ui.find({ type: 'Collapsible', text: /近期已结束工作区（4）/ })
+    assert.ok(idleCollapsibleZh)
+    assert.equal(idleCollapsibleZh.props.title, '近期已结束工作区（4）')
+
+    // 5) Click 返回项目列表 -> exits drill-down while keeping All Projects list at top
+    const backBtns = ui.findAll({ type: 'Button', text: '返回项目列表' })
+    assert.ok(backBtns.length >= 1)
+    await ui.press(backBtns[0]!)
+    assert.equal(readPanelState().liveInspectingAllProject, false)
+    const cardsAfterBack = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
+    assert.equal(cardsAfterBack[0], '所有项目')
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.6 Live Monitor accurately renders running background child-worktree and stage-dispatch work when main chat is done (EN & ZH)', async () => {
+  const wsStageDispatch = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-stage-run',
+    repo: 'router-repo',
+    displayName: 'main',
+    isFocused: true,
+    activeAgentCount: 0,
+    childActiveCount: 0,
+    hasActiveStageDispatch: true,
+    activeStageAssessment: {
+      stage: 'build',
+      confidence: 'exact',
+      reason: 'stage-dispatch:build',
+      matchedModel: 'opencode/provider-alpha/glm-5',
+      stageDispatch: true
+    },
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-main-done',
+        conversationName: 'Main Turn Finished',
+        state: 'done'
+      })
+    ]
+  })
+  const wsChildTasks = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-child-bg',
+    repo: 'service-repo',
+    displayName: 'parent-branch',
+    isFocused: false,
+    activeAgentCount: 0,
+    childActiveCount: 3,
+    hasActiveStageDispatch: false,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-child-parent-done',
+        conversationName: 'Coordinator Done',
+        state: 'done'
+      })
+    ]
+  })
+  const wsMixed = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-mixed',
+    repo: 'mixed-repo',
+    displayName: 'mixed-branch',
+    isFocused: false,
+    activeAgentCount: 1,
+    childActiveCount: 2,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-mixed-work',
+        conversationName: 'Active Main',
+        state: 'working'
+      })
+    ]
+  })
+
+  // Pure helper assertions
+  assert.deepEqual(computeWorkspaceRunningTaskCount(wsStageDispatch, wsStageDispatch.agents), {
+    workingChats: 0,
+    backgroundTasks: 1,
+    totalRunning: 1
+  })
+  assert.deepEqual(computeWorkspaceRunningTaskCount(wsChildTasks, wsChildTasks.agents), {
+    workingChats: 0,
+    backgroundTasks: 3,
+    totalRunning: 3
+  })
+  assert.deepEqual(computeWorkspaceRunningTaskCount(wsMixed, wsMixed.agents), {
+    workingChats: 1,
+    backgroundTasks: 2,
+    totalRunning: 3
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-stage-run',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsStageDispatch, wsChildTasks, wsMixed],
+    hermesProcesses: [],
+    statusBarText: 'Live: router-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'router-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => liveSnap,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // 1) Main chat done + active stage-dispatch -> Working badge (108px EN), background task count & dispatch activity
+    const liveTreeEn = findTabSubtree(ui.tree(), 'live')
+    const summaryCardEn = findCardByTitle(liveTreeEn, 'main')
+    assert.ok(summaryCardEn)
+    const workingBadgeBoxEn = findParentBoxOf(
+      summaryCardEn,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Working'
+    )
+    assert.equal(workingBadgeBoxEn?.props?.width, 108)
+    assert.equal(workingBadgeBoxEn?.props?.align, 'end')
+    assert.ok(ui.find({ text: '1 background task(s) running' }))
+    assert.ok(
+      ui.find({ text: 'Activity: Running background dispatch (opencode/provider-alpha/glm-5)' })
+    )
+    assert.equal(ui.find({ text: '0 active chat(s)' }), null)
+    assert.equal(ui.find({ text: /Idle — waiting for your next message/ }), null)
+
+    // 2) Switch to ZH -> 正在工作 (80px ZH), 1 个后台任务在运行, 正在运行后台派发任务
+    await ui.press({ type: 'Button', text: '中文' })
+    const liveTreeZh = findTabSubtree(ui.tree(), 'live')
+    const summaryCardZh = findCardByTitle(liveTreeZh, 'main')
+    const workingBadgeBoxZh = findParentBoxOf(
+      summaryCardZh,
+      (el) => el.type === 'Badge' && textOfTreeNode(el) === '正在工作'
+    )
+    assert.equal(workingBadgeBoxZh?.props?.width, 80)
+    assert.equal(workingBadgeBoxZh?.props?.align, 'end')
+    assert.ok(ui.find({ text: '1 个后台任务在运行' }))
+    assert.ok(
+      ui.find({ text: '正在做什么：正在运行后台派发任务（opencode/provider-alpha/glm-5）' })
+    )
+    assert.equal(ui.find({ text: '0 个聊天在运行' }), null)
+    assert.equal(ui.find({ text: /没有在运行，等你说下一句/ }), null)
+
+    // 3) Inspect child-active-only workspace via All Active -> shows 3 个后台任务在运行 & 后台有 3 个子任务正在运行
+    await ui.press({ type: 'Button', text: '全部活跃' })
+    await ui.settled()
+    await ui.press({ type: 'Button', text: 'service-repo · parent-branch' })
+    await ui.settled()
+    assert.ok(ui.find({ text: '3 个后台任务在运行' }))
+    assert.ok(ui.find({ text: '正在做什么：后台有 3 个子任务正在运行' }))
+
+    // Switch back to EN and check mixed active chat + child sub-tasks
+    await ui.press({ type: 'Button', text: 'EN' })
+    assert.ok(ui.find({ text: '3 background task(s) running' }))
+    assert.ok(ui.find({ text: 'Activity: Waiting on 3 running sub-task(s)' }))
+
+    await ui.press({ type: 'Button', text: 'mixed-repo · mixed-branch' })
+    await ui.settled()
+    assert.ok(ui.find({ text: '1 active chat(s) · 2 sub-task(s)' }))
+
+    await ui.press({ type: 'Button', text: '中文' })
+    assert.ok(ui.find({ text: '1 个聊天 · 2 个子任务在运行' }))
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.6 R2 P1-2: loadLiveSnapshot silently ignores focus_superseded without overwriting snapshot or setting error, and applies subsequent live.updated', async () => {
+  const wsA = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-a',
+    repo: 'repo-a',
+    displayName: 'branch-a',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-a',
+        conversationName: 'Alpha Chat',
+        state: 'working'
+      })
+    ]
+  })
+  const wsE = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-e',
+    repo: 'repo-e',
+    displayName: 'branch-e',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-e',
+        conversationName: 'Echo Chat',
+        state: 'working'
+      })
+    ]
+  })
+
+  const snapA: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-a',
+    focusedDisplayName: 'branch-a',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsA],
+    hermesProcesses: [],
+    statusBarText: 'Live: repo-a',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'repo-a',
+    pendingOpenLiveTab: true
+  }
+  const snapE: LiveMonitorSnapshot = {
+    generatedAt: 1766121605000,
+    focusedWorkspaceId: 'ws-e',
+    focusedDisplayName: 'branch-e',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsE],
+    hermesProcesses: [],
+    statusBarText: 'Live: repo-e',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'repo-e'
+  }
+
+  let liveGetCalls = 0
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => {
+        liveGetCalls += 1
+        if (liveGetCalls === 1) {
+          return snapA
+        }
+        throw Object.assign(
+          new Error(
+            'Focused workspace changed repeatedly during live refresh; stale snapshot rejected.'
+          ),
+          { code: 'focus_superseded' }
+        )
+      },
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+    assert.equal(readPanelState().liveSnapshot?.focusedWorkspaceId, 'ws-a')
+    assert.equal(readPanelState().liveError, null)
+    assert.equal(readPanelState().liveLoading, false)
+
+    // Subsequent loadLiveSnapshot rejects with code='focus_superseded' -> silently ignored
+    await loadLiveSnapshot({ forceRefresh: true })
+    await ui.settled()
+    assert.equal(liveGetCalls, 2)
+    assert.equal(readPanelState().liveSnapshot?.focusedWorkspaceId, 'ws-a')
+    assert.equal(readPanelState().liveError, null)
+    assert.equal(readPanelState().liveLoading, false)
+
+    // Subsequent automatic live.updated broadcast delivers settled ws-e
+    await ui.post('live.updated', snapE)
+    await ui.settled()
+    assert.equal(readPanelState().liveSnapshot?.focusedWorkspaceId, 'ws-e')
+    assert.equal(readPanelState().liveError, null)
+    assert.equal(readPanelState().liveLoading, false)
+    assert.ok(ui.find({ type: 'Card', label: 'branch-e' }))
 
     assert.deepEqual(ui.errors, [])
     assert.deepEqual(ui.warnings, [])

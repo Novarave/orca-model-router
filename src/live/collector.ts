@@ -57,7 +57,9 @@ const execFileAsync = promisify(execFile)
 
 const ORCA_CMD_TIMEOUT_MS = 4_000
 const PS_CMD_TIMEOUT_MS = 2_000
-const MAX_CMD_BUFFER_BYTES = 2 * 1024 * 1024
+const MAX_CMD_BUFFER_BYTES = 16 * 1024 * 1024
+const WORKTREE_PS_INITIAL_LIMIT = 1000
+const WORKTREE_PS_MAX_LIMIT = 5000
 const MAX_SETTLED_CACHE_ENTRIES = 200
 const MAX_WORKERS_PER_WORKSPACE = 8
 const MAX_UNCACHED_WORKER_SHOW_PER_CYCLE = 20
@@ -142,6 +144,16 @@ export function loadStageDispatchRuns(
   return out
 }
 
+function normalizeComparePath(p: string | null | undefined): string {
+  if (!p) return ''
+  const trimmed = p.trim()
+  if (!trimmed) return ''
+  const normalized = trimmed.replace(/\\/g, '/')
+  if (/^\/+$/.test(normalized)) return '/'
+  if (/^[a-zA-Z]:\/+$/.test(normalized)) return `${normalized.slice(0, 2)}/`
+  return normalized.replace(/\/+$/, '')
+}
+
 export function pickActiveStageDispatchRun(
   runs: readonly StageDispatchRunRecord[],
   target: { repo: string; displayName: string; path: string; dispatchIds?: readonly string[] },
@@ -155,13 +167,28 @@ export function pickActiveStageDispatchRun(
   for (const r of active) {
     if (r.current?.dispatchId && ids.has(r.current.dispatchId)) return r
   }
-  const base = target.path.split('/').filter(Boolean).pop() ?? ''
-  const keys = [target.repo, target.displayName, base]
+  const normTargetPath = normalizeComparePath(target.path)
+  const pathBasename = normTargetPath.split('/').filter(Boolean).pop() ?? ''
+  const shortKeys = [target.repo, target.displayName, pathBasename]
     .map((s) => s.trim().toLowerCase())
     .filter((s) => s.length > 0)
   for (const r of active) {
     if (r.current?.dispatchId) continue
-    if (r.repo && keys.includes(r.repo.trim().toLowerCase())) return r
+    const rRepo = normalizeComparePath(r.repo)
+    if (!rRepo) continue
+    if (/^path:/i.test(rRepo) || rRepo.includes('/') || rRepo.includes('\\')) {
+      const normRunPath = normalizeComparePath(rRepo.replace(/^path:/i, ''))
+      if (
+        normRunPath &&
+        normTargetPath &&
+        normRunPath.toLowerCase() === normTargetPath.toLowerCase()
+      ) {
+        return r
+      }
+      continue
+    }
+    const shortRunRepo = rRepo.replace(/^(?:name|id):/i, '').trim().toLowerCase()
+    if (shortRunRepo && shortKeys.includes(shortRunRepo)) return r
   }
   return null
 }
@@ -243,8 +270,15 @@ interface RawWorktreeEntry {
   isActive: boolean
   isMainWorktree: boolean
   workspaceKind: string
+  parentWorktreeId: string | null
   childWorktreeIds: string[]
   rawAgents: unknown[]
+}
+
+interface ParsedWorktreePsResult {
+  worktrees: RawWorktreeEntry[]
+  truncated: boolean
+  totalCount: number | null
 }
 
 const settledWorkerShowCache = new Map<string, RawWorkerShowData>()
@@ -480,17 +514,26 @@ function normalizeAgentState(rawState: unknown): LiveAgentState {
   return 'done'
 }
 
-function parseWorktreePs(stdout: string): RawWorktreeEntry[] | null {
+function parseWorktreePsResult(stdout: string): ParsedWorktreePsResult | null {
   const parsed = safeJsonParse(stdout)
   if (!isRecord(parsed)) return null
 
+  let container: Record<string, unknown> | null = null
   let list: unknown[] | null = null
   if (parsed.ok === true && isRecord(parsed.result) && Array.isArray(parsed.result.worktrees)) {
+    container = parsed.result
     list = parsed.result.worktrees
   } else if (Array.isArray(parsed.worktrees)) {
+    container = parsed
     list = parsed.worktrees
   }
-  if (!list) return null
+  if (!list || !container) return null
+
+  const truncated = container.truncated === true
+  const totalCount =
+    typeof container.totalCount === 'number' && Number.isFinite(container.totalCount)
+      ? container.totalCount
+      : null
 
   const out: RawWorktreeEntry[] = []
   for (const item of list) {
@@ -519,11 +562,12 @@ function parseWorktreePs(stdout: string): RawWorktreeEntry[] | null {
       isActive: item.isActive === true,
       isMainWorktree: item.isMainWorktree === true,
       workspaceKind: readString(item.workspaceKind) ?? 'worktree',
+      parentWorktreeId: readString(item.parentWorktreeId),
       childWorktreeIds: childIds,
       rawAgents: Array.isArray(item.agents) ? item.agents : []
     })
   }
-  return out
+  return { worktrees: out, truncated, totalCount }
 }
 
 function parseWorkerList(stdout: string): RawWorkerListItem[] | null {
@@ -1141,37 +1185,71 @@ function selectActiveWorkspaceAssessment(
   }
 }
 
-function rawAgentEntryHasActiveSession(raw: unknown): boolean {
-  if (!isRecord(raw)) return false
-  const state = normalizeAgentState(raw.state)
-  if (state === 'working' || state === 'blocked' || state === 'waiting') {
-    return true
-  }
-  if (Array.isArray(raw.children)) {
-    return raw.children.some(rawAgentEntryHasActiveSession)
-  }
-  return false
-}
-
 function resolveFocusedWorktreeIndex(
   worktrees: readonly RawWorktreeEntry[],
   focusedWorkspaceId?: string | null,
   focusedDisplayName?: string | null
 ): number {
+  // Priority 1: Active worktree flag from un-truncated `worktree ps`
   const activeIdx = worktrees.findIndex((wt) => wt.isActive)
   if (activeIdx >= 0) return activeIdx
 
+  // Priority 2: Explicit focusedWorkspaceId when no wt.isActive row is marked
   const targetId = focusedWorkspaceId?.trim() || null
   if (targetId) {
     const exactIdx = worktrees.findIndex((wt) => wt.worktreeId === targetId)
     if (exactIdx >= 0) return exactIdx
 
-    const suffixIdx = worktrees.findIndex(
-      (wt) => wt.path === targetId || wt.worktreeId.endsWith(`::${targetId}`)
-    )
-    if (suffixIdx >= 0) return suffixIdx
+    let targetRepoPrefix: string | null = null
+    let rawTargetPath: string | null = null
+    const sepIdx = targetId.indexOf('::')
+    if (sepIdx >= 0) {
+      targetRepoPrefix = targetId.slice(0, sepIdx).trim() || null
+      rawTargetPath = targetId.slice(sepIdx + 2)
+    } else if (
+      targetId.startsWith('/') ||
+      targetId.startsWith('~') ||
+      /^[a-zA-Z]:[\\/]/.test(targetId)
+    ) {
+      rawTargetPath = targetId
+    }
+    const normTargetPath = normalizeComparePath(rawTargetPath)
+
+    if (normTargetPath) {
+      const pathIdx = worktrees.findIndex((wt) => {
+        if (normalizeComparePath(wt.path) === normTargetPath) return true
+        const wtSepIdx = wt.worktreeId.indexOf('::')
+        if (wtSepIdx >= 0) {
+          const normWtSuffix = normalizeComparePath(wt.worktreeId.slice(wtSepIdx + 2))
+          if (normWtSuffix === normTargetPath) return true
+        }
+        return rawTargetPath ? wt.worktreeId.endsWith(`::${rawTargetPath}`) : false
+      })
+      if (pathIdx >= 0) return pathIdx
+    }
+
+    const parentIdx = worktrees.findIndex((wt) => wt.childWorktreeIds.includes(targetId))
+    if (parentIdx >= 0) return parentIdx
+
+    if (targetRepoPrefix) {
+      const sameRepoIndices: number[] = []
+      for (let i = 0; i < worktrees.length; i += 1) {
+        if (worktrees[i]!.repoId === targetRepoPrefix) {
+          sameRepoIndices.push(i)
+        }
+      }
+      if (sameRepoIndices.length > 0) {
+        const mainSameRepo = sameRepoIndices.find((idx) => worktrees[idx]!.isMainWorktree)
+        if (mainSameRepo !== undefined) return mainSameRepo
+        return sameRepoIndices[0]!
+      }
+    }
+
+    // Strict anti-cross-repo contagion: non-empty focusedWorkspaceId NEVER falls through to focusedDisplayName
+    return -1
   }
 
+  // Priority 3: Fallback focusedDisplayName ONLY when targetId is null/empty and strictly unique
   const targetName = focusedDisplayName?.trim() || null
   if (targetName) {
     const matchingIndices: number[] = []
@@ -1183,18 +1261,13 @@ function resolveFocusedWorktreeIndex(
     if (matchingIndices.length === 1) {
       return matchingIndices[0]!
     }
-    if (matchingIndices.length > 1) {
-      const activeMatch = matchingIndices.find((idx) =>
-        worktrees[idx]!.rawAgents.some(rawAgentEntryHasActiveSession)
-      )
-      if (activeMatch !== undefined) {
-        return activeMatch
-      }
-      return -1
-    }
   }
 
   return -1
+}
+
+function workspaceEffectiveActiveScore(w: LiveWorkspaceView): number {
+  return w.activeAgentCount + (w.childActiveCount ?? 0) + (w.hasActiveStageDispatch ? 1 : 0)
 }
 
 function measureSnapshotBytes(snapshot: LiveMonitorSnapshot): number {
@@ -1219,9 +1292,98 @@ export function enforceSnapshotByteBudget(
     hermesProcesses: snapshot.hermesProcesses.map((p) => ({ ...p }))
   }
 
-  // Pass 1: strip verbose snippets on non-focused workspaces
+  const pinnedId = next.pinnedWorkspaceId?.trim() || null
+  const isPinned = (ws: LiveWorkspaceView): boolean =>
+    Boolean(pinnedId && ws.worktreeId === pinnedId)
+  const isProtected = (ws: LiveWorkspaceView): boolean => ws.isFocused || isPinned(ws)
+
+  const trimProtectedWorkspaceDetail = (ws: LiveWorkspaceView, isFocusedWs: boolean): void => {
+    for (const agent of ws.agents) {
+      agent.lastMessageSnippet = null
+      agent.toolInputSnippet = null
+      agent.promptSnippet = null
+    }
+    for (const dispatch of ws.dispatches) {
+      dispatch.subjectSnippet = null
+      delete dispatch.progressSnippet
+    }
+    while (ws.dispatches.length > 0 && measureSnapshotBytes(next) > maxBytes) {
+      ws.dispatches.pop()
+    }
+    while (ws.agents.length > 1 && measureSnapshotBytes(next) > maxBytes) {
+      ws.agents.pop()
+    }
+
+    if (measureSnapshotBytes(next) > maxBytes && ws.agents.length === 1) {
+      const primary = ws.agents[0]!
+      primary.conversationName = primary.conversationName
+        ? primary.conversationName.slice(0, 48)
+        : null
+      primary.toolName = primary.toolName ? primary.toolName.slice(0, 48) : null
+      primary.paneKey = primary.paneKey.slice(0, 64)
+      primary.stageAssessment = {
+        ...primary.stageAssessment,
+        reason: primary.stageAssessment.reason.slice(0, 64),
+        ...(primary.stageAssessment.matchedModel
+          ? { matchedModel: primary.stageAssessment.matchedModel.slice(0, 64) }
+          : {})
+      }
+    }
+    if (measureSnapshotBytes(next) > maxBytes && ws.agents.length > 0) {
+      ws.agents = []
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      ws.path = ws.path.slice(0, 80)
+      ws.branch = ws.branch.slice(0, 64)
+      ws.repo = ws.repo.slice(0, 64)
+      ws.displayName = ws.displayName.slice(0, 64)
+      ws.activeStageAssessment = {
+        ...ws.activeStageAssessment,
+        reason: ws.activeStageAssessment.reason.slice(0, 80)
+      }
+      if (isFocusedWs) {
+        next.focusedDisplayName = next.focusedDisplayName
+          ? next.focusedDisplayName.slice(0, 64)
+          : null
+        next.statusBarTooltip = next.statusBarTooltip.slice(0, 120)
+        next.statusBarText = next.statusBarText.slice(0, 64)
+        next.unavailableReason = next.unavailableReason
+          ? next.unavailableReason.slice(0, 120)
+          : null
+      }
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      ws.path = ''
+      ws.branch = ''
+      ws.repo = ws.repo.slice(0, 32)
+      ws.displayName = ws.displayName.slice(0, 32)
+      ws.activeStageAssessment = {
+        stage: ws.activeStageAssessment.stage,
+        confidence: ws.activeStageAssessment.confidence,
+        reason: 'Snapshot trimmed'
+      }
+      if (isFocusedWs) {
+        next.focusedDisplayName = ws.displayName
+        next.statusBarTooltip = 'Live Monitor (trimmed)'
+        next.statusBarText = next.statusBarText.slice(0, 32)
+        next.unavailableReason = next.unavailableReason ? 'Live data trimmed' : null
+      }
+    }
+    if (measureSnapshotBytes(next) > maxBytes) {
+      ws.worktreeId = ws.worktreeId.slice(0, 128)
+      ws.status = ws.status.slice(0, 32)
+      ws.workspaceKind = ws.workspaceKind.slice(0, 32)
+      if (isFocusedWs) {
+        next.focusedWorkspaceId = ws.worktreeId
+      } else {
+        next.pinnedWorkspaceId = ws.worktreeId
+      }
+    }
+  }
+
+  // Pass 1: strip verbose snippets on non-protected workspaces (preserving focused + pinned)
   for (const ws of next.workspaces) {
-    if (ws.isFocused) continue
+    if (isProtected(ws)) continue
     for (const agent of ws.agents) {
       agent.lastMessageSnippet = null
       agent.toolInputSnippet = null
@@ -1236,9 +1398,9 @@ export function enforceSnapshotByteBudget(
     return next
   }
 
-  // Pass 2: trim non-focused workspaces' dispatches & agents
+  // Pass 2: trim non-protected workspaces' dispatches & agents
   for (const ws of next.workspaces) {
-    if (ws.isFocused) continue
+    if (isProtected(ws)) continue
     if (ws.dispatches.length > 2) ws.dispatches = ws.dispatches.slice(0, 2)
     if (ws.agents.length > 2) ws.agents = ws.agents.slice(0, 2)
   }
@@ -1247,7 +1409,7 @@ export function enforceSnapshotByteBudget(
   }
 
   for (const ws of next.workspaces) {
-    if (ws.isFocused) continue
+    if (isProtected(ws)) continue
     ws.dispatches = []
     ws.agents = []
   }
@@ -1255,11 +1417,11 @@ export function enforceSnapshotByteBudget(
     return next
   }
 
-  // Pass 3: drop non-focused workspaces from tail (never drop focused)
+  // Pass 3: drop non-protected workspaces from tail (never drop focused or pinned)
   while (measureSnapshotBytes(next) > maxBytes) {
     let dropIdx = -1
     for (let i = next.workspaces.length - 1; i >= 0; i -= 1) {
-      if (!next.workspaces[i]!.isFocused) {
+      if (!isProtected(next.workspaces[i]!)) {
         dropIdx = i
         break
       }
@@ -1271,7 +1433,7 @@ export function enforceSnapshotByteBudget(
     return next
   }
 
-  // Pass 4: trim Hermes processes and focused verbose snippets
+  // Pass 4: trim Hermes processes, then non-focused pinned workspace, then focused workspace
   while (next.hermesProcesses.length > 0 && measureSnapshotBytes(next) > maxBytes) {
     next.hermesProcesses.pop()
   }
@@ -1279,79 +1441,17 @@ export function enforceSnapshotByteBudget(
     return next
   }
 
+  const pinnedNonFocused = next.workspaces.find((ws) => !ws.isFocused && isPinned(ws))
+  if (pinnedNonFocused) {
+    trimProtectedWorkspaceDetail(pinnedNonFocused, false)
+    if (measureSnapshotBytes(next) <= maxBytes) {
+      return next
+    }
+  }
+
   const focused = next.workspaces.find((ws) => ws.isFocused)
   if (focused) {
-    for (const agent of focused.agents) {
-      agent.lastMessageSnippet = null
-      agent.toolInputSnippet = null
-      agent.promptSnippet = null
-    }
-    for (const dispatch of focused.dispatches) {
-      dispatch.subjectSnippet = null
-      delete dispatch.progressSnippet
-    }
-    while (focused.dispatches.length > 0 && measureSnapshotBytes(next) > maxBytes) {
-      focused.dispatches.pop()
-    }
-    while (focused.agents.length > 1 && measureSnapshotBytes(next) > maxBytes) {
-      focused.agents.pop()
-    }
-
-    if (measureSnapshotBytes(next) > maxBytes && focused.agents.length === 1) {
-      const primary = focused.agents[0]!
-      primary.conversationName = primary.conversationName
-        ? primary.conversationName.slice(0, 48)
-        : null
-      primary.toolName = primary.toolName ? primary.toolName.slice(0, 48) : null
-      primary.paneKey = primary.paneKey.slice(0, 64)
-      primary.stageAssessment = {
-        ...primary.stageAssessment,
-        reason: primary.stageAssessment.reason.slice(0, 64),
-        ...(primary.stageAssessment.matchedModel
-          ? { matchedModel: primary.stageAssessment.matchedModel.slice(0, 64) }
-          : {})
-      }
-    }
-    if (measureSnapshotBytes(next) > maxBytes && focused.agents.length > 0) {
-      focused.agents = []
-    }
-    if (measureSnapshotBytes(next) > maxBytes) {
-      focused.path = focused.path.slice(0, 80)
-      focused.branch = focused.branch.slice(0, 64)
-      focused.repo = focused.repo.slice(0, 64)
-      focused.displayName = focused.displayName.slice(0, 64)
-      focused.activeStageAssessment = {
-        ...focused.activeStageAssessment,
-        reason: focused.activeStageAssessment.reason.slice(0, 80)
-      }
-      next.focusedDisplayName = next.focusedDisplayName
-        ? next.focusedDisplayName.slice(0, 64)
-        : null
-      next.statusBarTooltip = next.statusBarTooltip.slice(0, 120)
-      next.statusBarText = next.statusBarText.slice(0, 64)
-      next.unavailableReason = next.unavailableReason ? next.unavailableReason.slice(0, 120) : null
-    }
-    if (measureSnapshotBytes(next) > maxBytes) {
-      focused.path = ''
-      focused.branch = ''
-      focused.repo = focused.repo.slice(0, 32)
-      focused.displayName = focused.displayName.slice(0, 32)
-      focused.activeStageAssessment = {
-        stage: focused.activeStageAssessment.stage,
-        confidence: focused.activeStageAssessment.confidence,
-        reason: 'Snapshot trimmed'
-      }
-      next.focusedDisplayName = focused.displayName
-      next.statusBarTooltip = 'Live Monitor (trimmed)'
-      next.statusBarText = next.statusBarText.slice(0, 32)
-      next.unavailableReason = next.unavailableReason ? 'Live data trimmed' : null
-    }
-    if (measureSnapshotBytes(next) > maxBytes) {
-      focused.worktreeId = focused.worktreeId.slice(0, 128)
-      focused.status = focused.status.slice(0, 32)
-      focused.workspaceKind = focused.workspaceKind.slice(0, 32)
-      next.focusedWorkspaceId = focused.worktreeId
-    }
+    trimProtectedWorkspaceDetail(focused, true)
   } else if (measureSnapshotBytes(next) > maxBytes) {
     next.focusedWorkspaceId = next.focusedWorkspaceId ? next.focusedWorkspaceId.slice(0, 128) : null
     next.focusedDisplayName = next.focusedDisplayName ? next.focusedDisplayName.slice(0, 64) : null
@@ -1360,12 +1460,22 @@ export function enforceSnapshotByteBudget(
     next.unavailableReason = next.unavailableReason ? next.unavailableReason.slice(0, 120) : null
   }
 
+  // Last-resort safeguard: if focused + non-focused pinned still exceed maxBytes, drop non-focused pinned
+  if (measureSnapshotBytes(next) > maxBytes && pinnedNonFocused && focused) {
+    const idx = next.workspaces.indexOf(pinnedNonFocused)
+    if (idx >= 0) {
+      next.workspaces.splice(idx, 1)
+      next.pinnedWorkspaceId = null
+    }
+  }
+
   return next
 }
 
 export interface CollectLiveSnapshotOptions {
   focusedWorkspaceId?: string | null
   focusedDisplayName?: string | null
+  pinnedWorkspaceId?: string | null
   stages?: Record<StageId, StageConfig> | null
   locale?: UiLocale
   runner?: LiveCommandRunner
@@ -1439,10 +1549,14 @@ export async function collectLiveMonitorSnapshot(
   const startCacheEpoch = collectorCacheEpoch
 
   const [worktreeRes, workerListRes, inboxRes, psRes] = await Promise.allSettled([
-    runner.exec(orcaBin, ['worktree', 'ps', '--json'], {
-      timeout: ORCA_CMD_TIMEOUT_MS,
-      maxBuffer: MAX_CMD_BUFFER_BYTES
-    }),
+    runner.exec(
+      orcaBin,
+      ['worktree', 'ps', '--limit', String(WORKTREE_PS_INITIAL_LIMIT), '--json'],
+      {
+        timeout: ORCA_CMD_TIMEOUT_MS,
+        maxBuffer: MAX_CMD_BUFFER_BYTES
+      }
+    ),
     runner.exec(orcaBin, ['orchestration', 'worker-list', '--json'], {
       timeout: ORCA_CMD_TIMEOUT_MS,
       maxBuffer: MAX_CMD_BUFFER_BYTES
@@ -1457,8 +1571,42 @@ export async function collectLiveMonitorSnapshot(
     })
   ])
 
-  const worktrees =
-    worktreeRes.status === 'fulfilled' ? parseWorktreePs(worktreeRes.value.stdout) : null
+  const initialWorktreeParsed =
+    worktreeRes.status === 'fulfilled' ? parseWorktreePsResult(worktreeRes.value.stdout) : null
+  let worktrees = initialWorktreeParsed ? initialWorktreeParsed.worktrees : null
+  let worktreeTruncated = initialWorktreeParsed ? initialWorktreeParsed.truncated : false
+
+  if (initialWorktreeParsed && initialWorktreeParsed.truncated) {
+    const nextLimit = Math.min(
+      WORKTREE_PS_MAX_LIMIT,
+      Math.max(
+        WORKTREE_PS_INITIAL_LIMIT * 2,
+        initialWorktreeParsed.totalCount ?? WORKTREE_PS_MAX_LIMIT
+      )
+    )
+    if (nextLimit > initialWorktreeParsed.worktrees.length) {
+      try {
+        const followUpRes = await runner.exec(
+          orcaBin,
+          ['worktree', 'ps', '--limit', String(nextLimit), '--json'],
+          {
+            timeout: ORCA_CMD_TIMEOUT_MS,
+            maxBuffer: MAX_CMD_BUFFER_BYTES
+          }
+        )
+        const followUpParsed = parseWorktreePsResult(followUpRes.stdout)
+        if (
+          followUpParsed &&
+          followUpParsed.worktrees.length > initialWorktreeParsed.worktrees.length
+        ) {
+          worktrees = followUpParsed.worktrees
+          worktreeTruncated = followUpParsed.truncated
+        }
+      } catch {
+        // Retain initial worktrees and keep worktreeTruncated = true
+      }
+    }
+  }
   const workers =
     workerListRes.status === 'fulfilled' ? parseWorkerList(workerListRes.value.stdout) : null
   const inboxEntries =
@@ -2014,8 +2162,15 @@ export async function collectLiveMonitorSnapshot(
     )
   }
 
+  interface WorkspaceViewMeta {
+    view: LiveWorkspaceView
+    draft: WorkspaceDraft
+    stageRun: StageDispatchRunRecord | null
+    countedDispatchIds: Set<string>
+  }
+
   // Pass 2: suppress false parent stall alarms strictly for the owning non-child parent agent.
-  const workspaceViews: LiveWorkspaceView[] = workspaceDrafts.map((draft) => {
+  const viewMetas: WorkspaceViewMeta[] = workspaceDrafts.map((draft) => {
     const { wt, isFocused, matchedDispatches, agents, workspaceAgentHandles, representedDispatchIds } =
       draft
     const attributedChildrenByOwner = attributeActiveChildrenByOwner(draft)
@@ -2048,7 +2203,8 @@ export async function collectLiveMonitorSnapshot(
       return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
     })
 
-    const workingAgentCount = agents.filter((a) => a.state === 'working').length
+    const workingAgents = agents.filter((a) => a.state === 'working')
+    const workingAgentCount = workingAgents.length
     const isDispatchRepresentedByAgent = (d: LiveDispatchRecord): boolean => {
       if (representedDispatchIds.has(d.dispatchId)) {
         return true
@@ -2063,10 +2219,25 @@ export async function collectLiveMonitorSnapshot(
       }
       return false
     }
-    const unrepresentedLiveDispatches = matchedDispatches.filter(
+    const unrepresentedLiveDispatchList = matchedDispatches.filter(
       (d) => isLiveWorker(d.state, d.liveness) && !isDispatchRepresentedByAgent(d)
-    ).length
-    const activeAgentCount = workingAgentCount + unrepresentedLiveDispatches
+    )
+    const activeAgentCount = workingAgentCount + unrepresentedLiveDispatchList.length
+    const countedDispatchIds = new Set<string>()
+    for (const a of workingAgents) {
+      if (a.linkedDispatchId) {
+        countedDispatchIds.add(a.linkedDispatchId)
+      }
+      for (const d of matchedDispatches) {
+        if (isDispatchLinkedToAgent(d, a, draft.agentHandlesMap)) {
+          countedDispatchIds.add(d.dispatchId)
+        }
+      }
+    }
+    for (const d of unrepresentedLiveDispatchList) {
+      countedDispatchIds.add(d.dispatchId)
+    }
+
     const stalledCount = agents.filter((a) => a.stallLevel !== 'none').length
     const waitingCount = agents.filter(
       (a) => a.state === 'waiting' || a.state === 'blocked'
@@ -2110,7 +2281,7 @@ export async function collectLiveMonitorSnapshot(
       }
     }
 
-    return {
+    const view: LiveWorkspaceView = {
       worktreeId: wt.worktreeId,
       repo: wt.repo,
       displayName: wt.displayName,
@@ -2119,6 +2290,8 @@ export async function collectLiveMonitorSnapshot(
       status: wt.status,
       isFocused,
       workspaceKind: wt.workspaceKind,
+      parentWorktreeId: wt.parentWorktreeId ?? null,
+      ...(stageRun ? { hasActiveStageDispatch: true } : {}),
       agents: agents.slice(0, MAX_AGENTS_PER_WORKSPACE),
       dispatches: matchedDispatches.slice(0, MAX_DISPATCHES_PER_WORKSPACE),
       activeStageAssessment,
@@ -2127,23 +2300,154 @@ export async function collectLiveMonitorSnapshot(
       waitingCount,
       latestVerdict
     }
+    return { view, draft, stageRun, countedDispatchIds }
   })
+
+  // Pre-truncation parent-child active task aggregation (deduplicated strictly by dispatchId)
+  const viewMetaById = new Map<string, WorkspaceViewMeta>()
+  for (const meta of viewMetas) {
+    viewMetaById.set(meta.draft.wt.worktreeId, meta)
+  }
+
+  const parentToChildIds = new Map<string, Set<string>>()
+  const inferredParentByChildId = new Map<string, string>()
+  const addParentChildEdge = (parentId: string, childId: string): void => {
+    if (!parentId || !childId || parentId === childId) return
+    let set = parentToChildIds.get(parentId)
+    if (!set) {
+      set = new Set<string>()
+      parentToChildIds.set(parentId, set)
+    }
+    set.add(childId)
+    if (!inferredParentByChildId.has(childId)) {
+      inferredParentByChildId.set(childId, parentId)
+    }
+  }
+
+  for (const wt of rawWorktrees) {
+    for (const childId of wt.childWorktreeIds) {
+      addParentChildEdge(wt.worktreeId, childId)
+    }
+    if (wt.parentWorktreeId) {
+      addParentChildEdge(wt.parentWorktreeId, wt.worktreeId)
+    }
+  }
+
+  const mainWorktreeByRepoId = new Map<string, RawWorktreeEntry>()
+  for (const wt of rawWorktrees) {
+    if (
+      wt.isMainWorktree &&
+      wt.repoId &&
+      !wt.repoId.startsWith('folder-workspace:') &&
+      !mainWorktreeByRepoId.has(wt.repoId)
+    ) {
+      mainWorktreeByRepoId.set(wt.repoId, wt)
+    }
+  }
+  for (const wt of rawWorktrees) {
+    if (wt.isMainWorktree || !wt.repoId || wt.repoId.startsWith('folder-workspace:')) continue
+    const mainWt = mainWorktreeByRepoId.get(wt.repoId)
+    if (!mainWt || mainWt.worktreeId === wt.worktreeId) continue
+    if (!wt.parentWorktreeId || wt.parentWorktreeId === mainWt.worktreeId) {
+      addParentChildEdge(mainWt.worktreeId, wt.worktreeId)
+    }
+  }
+
+  for (const meta of viewMetas) {
+    const parentId = meta.draft.wt.worktreeId
+    meta.view.parentWorktreeId =
+      meta.draft.wt.parentWorktreeId ?? inferredParentByChildId.get(parentId) ?? null
+
+    const childIds = parentToChildIds.get(parentId)
+    if (!childIds || childIds.size === 0) continue
+
+    const seenDispatchIds = new Set<string>(meta.countedDispatchIds)
+    const seenStageRunIds = new Set<string>()
+    if (meta.stageRun?.runId) {
+      seenStageRunIds.add(meta.stageRun.runId)
+    }
+    let extraChildActive = 0
+
+    for (const childId of childIds) {
+      const childMeta = viewMetaById.get(childId)
+      if (!childMeta) continue
+
+      const childLiveDispatches = childMeta.draft.matchedDispatches.filter(
+        (d) => d.workspace === childId && isLiveWorker(d.state, d.liveness)
+      )
+      let childHasCountedLiveDispatch = false
+      for (const d of childLiveDispatches) {
+        if (seenDispatchIds.has(d.dispatchId)) {
+          childHasCountedLiveDispatch = true
+        } else {
+          seenDispatchIds.add(d.dispatchId)
+          extraChildActive += 1
+          childHasCountedLiveDispatch = true
+        }
+      }
+
+      for (const agent of childMeta.draft.agents) {
+        if (agent.state !== 'working') continue
+        if (agent.linkedDispatchId) {
+          if (!seenDispatchIds.has(agent.linkedDispatchId)) {
+            seenDispatchIds.add(agent.linkedDispatchId)
+            extraChildActive += 1
+          }
+          continue
+        }
+        if (!childHasCountedLiveDispatch) {
+          extraChildActive += 1
+        }
+      }
+
+      const childStageRun = childMeta.stageRun
+      if (childStageRun) {
+        const runDispatchId = childStageRun.current?.dispatchId ?? null
+        const dispatchAlreadySeen = Boolean(runDispatchId && seenDispatchIds.has(runDispatchId))
+        const runAlreadySeen = Boolean(
+          childStageRun.runId && seenStageRunIds.has(childStageRun.runId)
+        )
+        if (!dispatchAlreadySeen && !runAlreadySeen) {
+          if (runDispatchId) seenDispatchIds.add(runDispatchId)
+          if (childStageRun.runId) seenStageRunIds.add(childStageRun.runId)
+          extraChildActive += 1
+        }
+      }
+    }
+
+    if (extraChildActive > 0) {
+      meta.view.childActiveCount = extraChildActive
+    }
+  }
+
+  const workspaceViews: LiveWorkspaceView[] = viewMetas.map((m) => m.view)
+  const requestedPinnedId = options.pinnedWorkspaceId?.trim() || null
 
   workspaceViews.sort((a, b) => {
     if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1
+    const aPinned = requestedPinnedId !== null && a.worktreeId === requestedPinnedId
+    const bPinned = requestedPinnedId !== null && b.worktreeId === requestedPinnedId
+    if (aPinned !== bPinned) return aPinned ? -1 : 1
     if (a.stalledCount !== b.stalledCount) return b.stalledCount - a.stalledCount
     if (a.waitingCount !== b.waitingCount) return b.waitingCount - a.waitingCount
-    if (a.activeAgentCount !== b.activeAgentCount) return b.activeAgentCount - a.activeAgentCount
+    const aScore = workspaceEffectiveActiveScore(a)
+    const bScore = workspaceEffectiveActiveScore(b)
+    if (aScore !== bScore) return bScore - aScore
     if (a.dispatches.length !== b.dispatches.length) return b.dispatches.length - a.dispatches.length
     return a.displayName.localeCompare(b.displayName, locale === 'zh' ? 'zh-Hans' : 'en')
   })
 
   const boundedWorkspaces = workspaceViews.slice(0, MAX_WORKSPACES_IN_SNAPSHOT)
   const focusedView = boundedWorkspaces.find((w) => w.isFocused) ?? null
+  const pinnedView = requestedPinnedId
+    ? (boundedWorkspaces.find((w) => w.worktreeId === requestedPinnedId) ?? null)
+    : null
   const draftSnapshot: LiveMonitorSnapshot = {
     generatedAt: nowMs,
     focusedWorkspaceId: focusedView?.worktreeId ?? null,
     focusedDisplayName: focusedView?.displayName ?? null,
+    pinnedWorkspaceId: pinnedView?.worktreeId ?? null,
+    ...(worktreeTruncated ? { worktreeTruncated: true } : {}),
     cliAvailable: true,
     unavailableReason: null,
     workspaces: boundedWorkspaces,

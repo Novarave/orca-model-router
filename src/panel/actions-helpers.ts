@@ -39,6 +39,7 @@ import {
   applyError,
   applyLiveSnapshot,
   applySnapshot,
+  beginLiveRequest,
   beginRpcRequest,
   buildMutationFeedback,
   bumpTabChangeSeq,
@@ -50,21 +51,25 @@ import {
   conflictErrorAtom,
   customAddMapAtom,
   customInputMapAtom,
+  dequeueLiveLoadOptions,
   dirtyAtom,
   draftAtom,
   draftBaseKindAtom,
   draftBaseSha256Atom,
   draftBaseUpdatedAtAtom,
+  enqueueLiveLoadOptions,
   errorMessageAtom,
   externalChangeNoticeAtom,
   feedbackNoticeAtom,
   getActiveLocale,
   getActiveSignal,
   getErrorCode,
+  getLiveRequestSeq,
   getTabChangeSeq,
   isCurrentMount,
   liveChatPinnedAtom,
   liveErrorAtom,
+  liveInspectingAllProjectAtom,
   liveLoadingAtom,
   liveScopeAtom,
   liveSelectedPaneKeyAtom,
@@ -84,7 +89,8 @@ import {
   simulatorStageAtom,
   snapshotAtom,
   type FeedbackNotice,
-  type LiveScope
+  type LiveScope,
+  type QueuedLiveLoadOptions
 } from './state'
 
 export { formatModelOptionLabel }
@@ -661,38 +667,53 @@ export function handleSyncToggle(checked: boolean): void {
   clearTransientNotices()
 }
 
-export async function loadLiveSnapshot(options?: {
-  forceRefresh?: boolean
-  silentUnknown?: boolean
-}): Promise<void> {
+export async function loadLiveSnapshot(options?: QueuedLiveLoadOptions): Promise<void> {
   const signal = getActiveSignal()
-  if (read(liveLoadingAtom)) return
+  if (read(liveLoadingAtom)) {
+    enqueueLiveLoadOptions(options)
+    return
+  }
+  const myLiveSeq = beginLiveRequest()
   const startTabSeq = getTabChangeSeq()
   set(liveLoadingAtom, true)
   set(liveErrorAtom, null)
   try {
+    const scope = read(liveScopeAtom)
+    const pinnedWorkspaceId =
+      options?.pinnedWorkspaceId !== undefined
+        ? options.pinnedWorkspaceId
+        : scope === 'all'
+          ? read(liveSelectedWorkspaceIdAtom)
+          : null
     const input = {
-      includeAll: read(liveScopeAtom) === 'all',
-      forceRefresh: options?.forceRefresh === true
+      includeAll: scope === 'all',
+      forceRefresh: options?.forceRefresh === true,
+      pinnedWorkspaceId
     }
     const next = signal
       ? await plugin.request('live.get', input, { signal })
       : await plugin.request('live.get', input)
     if (!isCurrentMount(signal)) return
-    applyLiveSnapshot(next)
-    if (
-      next.pendingOpenLiveTab === true &&
-      getTabChangeSeq() === startTabSeq &&
-      read(activeTabAtom) !== 'live'
-    ) {
-      bumpTabChangeSeq()
-      set(activeTabAtom, 'live')
-      set(confirmRemoveBlocksAtom, null)
-      clearTransientNotices()
+    if (myLiveSeq === getLiveRequestSeq()) {
+      applyLiveSnapshot(next)
+      if (
+        next.pendingOpenLiveTab === true &&
+        getTabChangeSeq() === startTabSeq &&
+        read(activeTabAtom) !== 'live'
+      ) {
+        bumpTabChangeSeq()
+        set(activeTabAtom, 'live')
+        set(confirmRemoveBlocksAtom, null)
+        clearTransientNotices()
+      }
     }
   } catch (err) {
     if (!isCurrentMount(signal)) return
+    if (myLiveSeq !== getLiveRequestSeq()) return
     if (options?.silentUnknown && getErrorCode(err) === 'unknown_method') {
+      return
+    }
+    if (getErrorCode(err) === 'focus_superseded') {
       return
     }
     const locale = getActiveLocale()
@@ -711,6 +732,10 @@ export async function loadLiveSnapshot(options?: {
   } finally {
     if (isCurrentMount(signal)) {
       set(liveLoadingAtom, false)
+      const dequeued = dequeueLiveLoadOptions()
+      if (dequeued !== null) {
+        void loadLiveSnapshot(dequeued)
+      }
     }
   }
 }
@@ -743,19 +768,43 @@ export function handleOpenLiveTabEvent(): void {
 }
 
 export function handleLiveScopeChange(nextScope: LiveScope): void {
-  if (read(liveScopeAtom) === nextScope) return
-  set(liveScopeAtom, nextScope)
-  set(liveChatPinnedAtom, false)
-  set(liveSelectedPaneKeyAtom, null)
   if (nextScope === 'current') {
+    set(liveScopeAtom, 'current')
+    set(liveInspectingAllProjectAtom, false)
+    set(liveChatPinnedAtom, false)
+    set(liveSelectedPaneKeyAtom, null)
     set(liveSelectedWorkspaceIdAtom, read(liveSnapshotAtom)?.focusedWorkspaceId ?? null)
+    void loadLiveSnapshot({ forceRefresh: true, pinnedWorkspaceId: null })
+    return
+  }
+
+  if (read(liveScopeAtom) !== 'all') {
+    set(liveScopeAtom, 'all')
+    set(liveInspectingAllProjectAtom, false)
+    set(liveChatPinnedAtom, false)
+    set(liveSelectedPaneKeyAtom, null)
+    void loadLiveSnapshot({
+      forceRefresh: false,
+      pinnedWorkspaceId: read(liveSelectedWorkspaceIdAtom)
+    })
+  } else if (read(liveInspectingAllProjectAtom)) {
+    set(liveInspectingAllProjectAtom, false)
   }
 }
 
 export function handleLiveSelectWorkspace(worktreeId: string): void {
   set(liveSelectedWorkspaceIdAtom, worktreeId)
+  set(liveInspectingAllProjectAtom, true)
   set(liveChatPinnedAtom, false)
-  set(liveSelectedPaneKeyAtom, null)
+  const snap = read(liveSnapshotAtom)
+  const targetWs = snap?.workspaces.find((w) => w.worktreeId === worktreeId) ?? null
+  const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs))
+  set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
+  void loadLiveSnapshot({ forceRefresh: false, pinnedWorkspaceId: worktreeId })
+}
+
+export function handleLiveBackToAllProjects(): void {
+  set(liveInspectingAllProjectAtom, false)
 }
 
 export function handleLiveSelectPane(paneKey: string): void {
@@ -771,16 +820,23 @@ export function handleLiveUnpinChat(): void {
     return
   }
   const scope = read(liveScopeAtom)
+  const inspectingAll = read(liveInspectingAllProjectAtom)
   const selectedWsId =
     scope === 'all'
-      ? (read(liveSelectedWorkspaceIdAtom) ?? snap.focusedWorkspaceId)
+      ? inspectingAll
+        ? read(liveSelectedWorkspaceIdAtom)
+        : (read(liveSelectedWorkspaceIdAtom) ?? snap.focusedWorkspaceId)
       : snap.focusedWorkspaceId
   const targetWs =
     scope === 'all'
-      ? (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ??
-        snap.workspaces.find((w) => w.isFocused) ??
-        snap.workspaces[0] ??
-        null)
+      ? inspectingAll
+        ? selectedWsId
+          ? (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ?? null)
+          : null
+        : (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ??
+          snap.workspaces.find((w) => w.isFocused) ??
+          snap.workspaces[0] ??
+          null)
       : (snap.workspaces.find((w) => w.isFocused) ?? null)
   const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs))
   set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)

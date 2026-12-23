@@ -2,7 +2,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { LiveMonitorSnapshot } from './live/types'
 import {
   MANAGED_BLOCK_KNOWN_HEADER_EN,
   MANAGED_BLOCK_KNOWN_HEADER_ZH,
@@ -16,6 +18,13 @@ import {
 import { setCodexUsageRunnerForTest } from './storage/probes-accounts'
 import { createEmptyConfig, type RouterSnapshot } from './types'
 import * as worker from './worker'
+import {
+  computeIdleSnapshotKey,
+  createLiveMonitorController,
+  setLiveNowForTest,
+  snapshotHasActiveWork
+} from './worker/live-service'
+import { beginActivation, deactivateRuntime } from './worker/runtime'
 
 function createIsolatedEnv(): { homeDir: string; cleanup: () => void } {
   const prevHome = process.env.ORCA_MODEL_ROUTER_HOME
@@ -31,6 +40,8 @@ function createIsolatedEnv(): { homeDir: string; cleanup: () => void } {
       worker.setOpenPanelRunner(null)
       worker.setWatcherFactoryForTest(null)
       worker.setDiagnosticsCollectorForTest(null)
+      worker.setLiveCommandRunnerForTest(null)
+      setLiveNowForTest(null)
       setAccountQuotaRunnerForTest(null)
       setCodexUsageRunnerForTest(null)
       setCliModelsRunnerForTest(null)
@@ -654,5 +665,1096 @@ test('3-minute periodic quota auto-sync refreshes quotas, broadcasts fresh check
     )
   } finally {
     env.cleanup()
+  }
+})
+
+function createMockLiveWorkerOrca(options: {
+  readContext: () => Promise<{ workspaceId?: string | null; displayName?: string | null } | null>
+  onStatusBarUpdate?: (payload: unknown) => Promise<void> | void
+}): {
+  orca: OrcaWorkerApi
+  posts: Array<{ event: string; payload: unknown }>
+  statusBarUpdates: unknown[]
+  emit: (event: string, payload: unknown) => void
+} {
+  const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  const posts: Array<{ event: string; payload: unknown }> = []
+  const statusBarUpdates: unknown[] = []
+
+  const orca = {
+    grantedCapabilities: ['storage:own', 'notifications:show', 'workspace:read', 'agent:read'],
+    log: () => undefined,
+    host: {
+      has: (method: string) => method === 'workspace.readContext' || method === 'statusBar.update',
+      call: async (method: string, payload?: unknown) => {
+        if (method === 'workspace.readContext') {
+          return options.readContext()
+        }
+        if (method === 'statusBar.update') {
+          statusBarUpdates.push(payload)
+          if (options.onStatusBarUpdate) {
+            await options.onStatusBarUpdate(payload)
+          }
+          return undefined
+        }
+        return undefined
+      }
+    },
+    events: {
+      on: (event: string, handler: (payload: unknown) => void): Disposable => {
+        let set = listeners.get(event)
+        if (!set) {
+          set = new Set()
+          listeners.set(event, set)
+        }
+        set.add(handler)
+        return {
+          dispose: () => {
+            set?.delete(handler)
+          }
+        }
+      }
+    },
+    panels: {
+      post: (event: string, payload: unknown) => {
+        posts.push({ event, payload })
+      }
+    }
+  } as unknown as OrcaWorkerApi
+
+  return {
+    orca,
+    posts,
+    statusBarUpdates,
+    emit(event: string, payload: unknown) {
+      for (const handler of listeners.get(event) ?? []) {
+        handler(payload)
+      }
+    }
+  }
+}
+
+function makeTwoWorkspaceLiveRunner(opts?: {
+  onWorktreePs?: () => Promise<void>
+  shouldFail?: () => boolean
+  workspaceIds?: string[]
+}): worker.LiveCommandRunner {
+  const worktrees = (opts?.workspaceIds ?? ['ws-a', 'ws-b']).map((id) => {
+    const suffix = id.replace(/^ws-/, '')
+    const label = suffix.toUpperCase()
+    return {
+      worktreeId: id,
+      repoId: `repo-${suffix}`,
+      repo: `repo-${suffix}`,
+      displayName: `Repo ${label}`,
+      path: `/tmp/repo-${suffix}`,
+      branch: 'main',
+      status: 'idle',
+      isActive: false,
+      isMainWorktree: true,
+      workspaceKind: 'worktree',
+      childWorktreeIds: [],
+      agents: []
+    }
+  })
+
+  return {
+    async exec(bin, args) {
+      if (bin === 'ps') {
+        return { stdout: '  PID ELAPSED COMMAND\n' }
+      }
+      if (opts?.shouldFail?.()) {
+        throw new Error('simulated CLI timeout')
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (opts?.onWorktreePs) {
+          await opts.onWorktreePs()
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { worktrees }
+          })
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return { stdout: JSON.stringify({ ok: true, result: { workers: [] } }) }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+      }
+      throw new Error(`unexpected command: ${bin} ${args.join(' ')}`)
+    }
+  }
+}
+
+test('v2.4.6 sidebar focus-loss immunity, focusSeq stale-read guard, and workspace.removed clearing', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let readContextImpl: () => Promise<{ workspaceId?: string | null; displayName?: string | null } | null> =
+    async () => ({ workspaceId: 'ws-a', displayName: 'Repo A' })
+  const harness = createMockLiveWorkerOrca({
+    readContext: () => readContextImpl()
+  })
+  worker.setLiveCommandRunnerForTest(makeTwoWorkspaceLiveRunner())
+  const controller = createLiveMonitorController(harness.orca, epoch)
+
+  try {
+    controller.start()
+    // Wait for start()'s initial collection to settle so subsequent calls don't coalesce onto it
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1. Establish initial focus on ws-a
+    const initial = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(initial.cliAvailable, true)
+    assert.equal(initial.focusedWorkspaceId, 'ws-a')
+
+    // 2. Clicking sidebar panel fires workspace.changed({ context: null }) and readContext returns null -> MUST preserve ws-a
+    readContextImpl = async () => null
+    harness.emit('workspace.changed', { context: null })
+    const afterSidebarClick = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(afterSidebarClick.focusedWorkspaceId, 'ws-a')
+
+    // 3. Out-of-order slow workspace.readContext resolving with stale ws-a AFTER workspace.changed to ws-b MUST NOT overwrite ws-b
+    let resolveStaleRead!: (val: { workspaceId?: string | null; displayName?: string | null } | null) => void
+    let readStarted!: () => void
+    const readStartedPromise = new Promise<void>((r) => {
+      readStarted = r
+    })
+    readContextImpl = () => {
+      readStarted()
+      return new Promise((resolve) => {
+        resolveStaleRead = resolve
+      })
+    }
+
+    const inFlightGet = controller.handleLiveGet({ forceRefresh: true })
+    await readStartedPromise
+
+    // User switches to ws-b while stale readContext is still in flight
+    harness.emit('workspace.changed', {
+      context: { workspaceId: 'ws-b', displayName: 'Repo B' }
+    })
+
+    // Stale readContext finally resolves with ws-a
+    resolveStaleRead({ workspaceId: 'ws-a', displayName: 'Repo A' })
+    const afterRace = await inFlightGet
+    assert.equal(afterRace.focusedWorkspaceId, 'ws-b')
+
+    // Subsequent null readContext still preserves ws-b (never regresses to ws-a)
+    readContextImpl = async () => null
+    const afterRaceFollowUp = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(afterRaceFollowUp.focusedWorkspaceId, 'ws-b')
+
+    // 4. workspace.removed for a different workspace keeps ws-b; removing ws-b clears cached focus
+    harness.emit('workspace.removed', { workspaceId: 'ws-a' })
+    const afterRemovingOther = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(afterRemovingOther.focusedWorkspaceId, 'ws-b')
+
+    harness.emit('workspace.removed', { workspaceId: 'ws-b' })
+    const afterRemovingFocused = await controller.handleLiveGet({ forceRefresh: true })
+    // With cached focus cleared, readContext returning null, and no active worktree flag, focusedWorkspaceId clears to null
+    assert.equal(afterRemovingFocused.focusedWorkspaceId, null)
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.6 pin-aware live.get bypasses unpinned cache/in-flight requests and preserves activePinnedWorkspaceId across background broadcasts', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let now = 1_766_200_000_000
+  setLiveNowForTest(() => now)
+
+  let worktreePsCalls = 0
+  let releaseGate: (() => void) | null = null
+  let gateArmed = false
+  let gateEntered!: () => void
+  let gateEnteredPromise = new Promise<void>((r) => {
+    gateEntered = r
+  })
+
+  const harness = createMockLiveWorkerOrca({
+    readContext: async () => ({ workspaceId: 'ws-a', displayName: 'Repo A' })
+  })
+  worker.setLiveCommandRunnerForTest(
+    makeTwoWorkspaceLiveRunner({
+      onWorktreePs: async () => {
+        worktreePsCalls += 1
+        if (gateArmed) {
+          gateArmed = false
+          gateEntered()
+          await new Promise<void>((resolve) => {
+            releaseGate = resolve
+          })
+        }
+      }
+    })
+  )
+
+  const controller = createLiveMonitorController(harness.orca, epoch)
+  try {
+    // 1. Prime unpinned cache at t=0
+    const unpinned = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(unpinned.pinnedWorkspaceId, null)
+    const callsAfterPrime = worktreePsCalls
+
+    // 2. Within MIN_CACHE_AGE_MS (now + 200ms), calling live.get with pinnedWorkspaceId='ws-b' MUST bypass unpinned cache
+    now += 200
+    const pinnedFromCacheBypass = await controller.handleLiveGet({
+      includeAll: true,
+      pinnedWorkspaceId: 'ws-b'
+    })
+    assert.equal(pinnedFromCacheBypass.pinnedWorkspaceId, 'ws-b')
+    assert.equal(worktreePsCalls, callsAfterPrime + 1)
+
+    // 3. Reset back to unpinned and test single-flight collision:
+    //    An unpinned background refresh is in flight when live.get({ includeAll: true, pinnedWorkspaceId: 'ws-b' }) arrives.
+    now += 2_000
+    const clearedFirst = await controller.handleLiveGet({
+      includeAll: false,
+      pinnedWorkspaceId: null
+    })
+    assert.equal(clearedFirst.pinnedWorkspaceId, null)
+
+    now += 2_000
+    gateArmed = true
+    gateEnteredPromise = new Promise<void>((r) => {
+      gateEntered = r
+    })
+    controller.triggerRefresh(true)
+    await gateEnteredPromise
+
+    // While unpinned refresh is blocked in flight, click project ws-b in All Active
+    const pinnedDuringInFlightPromise = controller.handleLiveGet({
+      includeAll: true,
+      pinnedWorkspaceId: 'ws-b'
+    })
+    // Release the blocked unpinned in-flight run
+    assert.ok(releaseGate, 'Expected in-flight gate to be armed')
+    releaseGate!()
+    releaseGate = null
+
+    // handleLiveGet MUST NOT return the stale unpinned snapshot; it chains and returns pinnedWorkspaceId='ws-b'
+    const pinnedDuringInFlight = await pinnedDuringInFlightPromise
+    assert.equal(pinnedDuringInFlight.pinnedWorkspaceId, 'ws-b')
+
+    // 4. Subsequent background broadcast preserves activePinnedWorkspaceId='ws-b'
+    now += 5_000
+    const postsBeforeBg = harness.posts.filter((p) => p.event === 'live.updated').length
+    controller.triggerRefresh(true)
+    await new Promise((r) => setTimeout(r, 30))
+    const bgPosts = harness.posts.filter((p) => p.event === 'live.updated')
+    assert.ok(bgPosts.length > postsBeforeBg)
+    const latestBg = bgPosts[bgPosts.length - 1]!.payload as LiveMonitorSnapshot
+    assert.equal(latestBg.pinnedWorkspaceId, 'ws-b')
+
+    // 5. Clearing pin via live.get({ includeAll: false, pinnedWorkspaceId: null }) clears activePinnedWorkspaceId for subsequent broadcasts
+    now += 5_000
+    const unpinnedAgain = await controller.handleLiveGet({
+      includeAll: false,
+      pinnedWorkspaceId: null
+    })
+    assert.equal(unpinnedAgain.pinnedWorkspaceId, null)
+
+    now += 5_000
+    const postsBeforeClearedBg = harness.posts.filter((p) => p.event === 'live.updated').length
+    controller.triggerRefresh(true)
+    await new Promise((r) => setTimeout(r, 30))
+    const clearedBgPosts = harness.posts.filter((p) => p.event === 'live.updated')
+    assert.ok(clearedBgPosts.length > postsBeforeClearedBg)
+    const latestClearedBg = clearedBgPosts[clearedBgPosts.length - 1]!.payload as LiveMonitorSnapshot
+    assert.equal(latestClearedBg.pinnedWorkspaceId, null)
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+
+  // 6. Verify protocol RPC wiring end-to-end via mountWorker
+  const envRpc = createIsolatedEnv()
+  try {
+    worker.setLiveCommandRunnerForTest(makeTwoWorkspaceLiveRunner())
+    const host = mockHost({
+      capabilities: ['storage:own', 'notifications:show', 'workspace:read', 'agent:read']
+    })
+    const mounted = await mountWorker(worker, { host })
+    try {
+      const rpcSnap = await mounted.request('live.get', {
+        includeAll: true,
+        pinnedWorkspaceId: 'ws-b'
+      })
+      assert.equal(rpcSnap.cliAvailable, true)
+      assert.equal(rpcSnap.pinnedWorkspaceId, 'ws-b')
+    } finally {
+      await mounted.deactivate()
+    }
+  } finally {
+    envRpc.cleanup()
+  }
+})
+
+test('v2.4.6 cross-focus CLI timeout safety and stage-dispatch/child-active broadcast keys', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let now = 1_766_300_000_000
+  setLiveNowForTest(() => now)
+
+  let cliShouldFail = false
+  let currentFocus: { workspaceId: string; displayName: string } = {
+    workspaceId: 'ws-a',
+    displayName: 'Repo A'
+  }
+  const harness = createMockLiveWorkerOrca({
+    readContext: async () => currentFocus
+  })
+  worker.setLiveCommandRunnerForTest(
+    makeTwoWorkspaceLiveRunner({
+      shouldFail: () => cliShouldFail
+    })
+  )
+
+  const controller = createLiveMonitorController(harness.orca, epoch)
+  try {
+    controller.start()
+    // Wait for start()'s initial collection to settle cleanly
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1. Establish healthy snapshot on ws-a at t=0
+    const healthyA = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(healthyA.cliAvailable, true)
+    assert.equal(healthyA.focusedWorkspaceId, 'ws-a')
+    assert.equal(healthyA.workspaces.length, 2)
+
+    // 2. Transient CLI failure at t + 5_000ms (<= 15s) on SAME focus ws-a:
+    //    - non-forced live.get preserves last-good snapshot
+    //    - background debounced event refresh preserves last-good snapshot
+    cliShouldFail = true
+    now += 5_000
+    const transientSameFocus = await controller.handleLiveGet()
+    assert.equal(transientSameFocus.cliAvailable, true)
+    assert.equal(transientSameFocus.focusedWorkspaceId, 'ws-a')
+    assert.equal(transientSameFocus.workspaces.length, 2)
+
+    const statusBarCountBeforeBgFail = harness.statusBarUpdates.length
+    harness.emit('agent.status.changed', {})
+    await new Promise((r) => setTimeout(r, 360))
+    const bgStatusUpdates = harness.statusBarUpdates.slice(statusBarCountBeforeBgFail) as Array<{
+      text?: string
+    }>
+    assert.equal(
+      bgStatusUpdates.some((u) => u.text === 'Live: Unavailable'),
+      false,
+      'background debounced refresh within 15s on same focus must keep transient last-good snapshot'
+    )
+
+    // 3. Explicit live.get({ forceRefresh: true }) during CLI failure on SAME focus ws-a MUST report cliAvailable: false honestly and update status bar
+    const forcedFailureSameFocus = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(forcedFailureSameFocus.cliAvailable, false)
+    assert.equal(forcedFailureSameFocus.focusedWorkspaceId, 'ws-a')
+    const latestBarAfterForcedFail = harness.statusBarUpdates[
+      harness.statusBarUpdates.length - 1
+    ] as { id: string; text: string; tone: string }
+    assert.equal(latestBarAfterForcedFail.id, 'live-route')
+    assert.equal(latestBarAfterForcedFail.text, 'Live: Unavailable')
+    assert.equal(latestBarAfterForcedFail.tone, 'warning')
+
+    // 4. Recover on ws-a, then switch focus to ws-b during CLI failure (still within 15s!):
+    //    Even non-forced live.get MUST drop ws-a immediately instead of replaying stale repo
+    cliShouldFail = false
+    now += 1_000
+    const recoveredA = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(recoveredA.cliAvailable, true)
+    assert.equal(recoveredA.focusedWorkspaceId, 'ws-a')
+
+    cliShouldFail = true
+    now += 2_000
+    currentFocus = { workspaceId: 'ws-b', displayName: 'Repo B' }
+    harness.emit('workspace.changed', { context: currentFocus })
+    const crossFocusFailure = await controller.handleLiveGet()
+    assert.equal(crossFocusFailure.cliAvailable, false)
+    assert.equal(crossFocusFailure.focusedWorkspaceId, 'ws-b')
+    assert.equal(crossFocusFailure.workspaces.length, 0)
+
+    // 5. Recover on ws-b, then verify same-focus non-forced fallback expires cleanly after > 15_000ms
+    cliShouldFail = false
+    now += 1_000
+    const healthyB = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(healthyB.cliAvailable, true)
+    assert.equal(healthyB.focusedWorkspaceId, 'ws-b')
+
+    cliShouldFail = true
+    now += 10_000
+    const withinWindowB = await controller.handleLiveGet()
+    assert.equal(withinWindowB.cliAvailable, true)
+    assert.equal(withinWindowB.focusedWorkspaceId, 'ws-b')
+
+    // Advancing past 15s since healthyB (10_000 + 6_000 = 16_000 > 15_000) MUST NOT have been extended by the fallback hit at +10s
+    now += 6_000
+    const expiredB = await controller.handleLiveGet()
+    assert.equal(expiredB.cliAvailable, false)
+    assert.equal(expiredB.focusedWorkspaceId, 'ws-b')
+
+    // 5. Verify snapshotHasActiveWork & computeIdleSnapshotKey track childActiveCount, hasActiveStageDispatch, stageDispatch, stage, matchedModel, and pinnedWorkspaceId
+    const baseWorkspace = healthyB.workspaces[0]!
+    const idleSnap: LiveMonitorSnapshot = {
+      ...healthyB,
+      pinnedWorkspaceId: null,
+      workspaces: [
+        {
+          ...baseWorkspace,
+          activeAgentCount: 0,
+          childActiveCount: 0,
+          hasActiveStageDispatch: false,
+          waitingCount: 0,
+          stalledCount: 0,
+          activeStageAssessment: { stage: null, confidence: 'unknown', reason: 'idle' }
+        }
+      ]
+    }
+    assert.equal(snapshotHasActiveWork(idleSnap), false)
+    assert.equal(
+      snapshotHasActiveWork({
+        ...idleSnap,
+        workspaces: [{ ...idleSnap.workspaces[0]!, childActiveCount: 1 }]
+      }),
+      true
+    )
+    assert.equal(
+      snapshotHasActiveWork({
+        ...idleSnap,
+        workspaces: [{ ...idleSnap.workspaces[0]!, hasActiveStageDispatch: true }]
+      }),
+      true
+    )
+    assert.equal(
+      snapshotHasActiveWork({
+        ...idleSnap,
+        workspaces: [
+          {
+            ...idleSnap.workspaces[0]!,
+            activeStageAssessment: {
+              stage: 'build',
+              confidence: 'exact',
+              reason: 'stage-dispatch',
+              stageDispatch: true
+            }
+          }
+        ]
+      }),
+      true
+    )
+
+    const idleKeyBase = computeIdleSnapshotKey(idleSnap)
+    assert.notEqual(
+      idleKeyBase,
+      computeIdleSnapshotKey({ ...idleSnap, pinnedWorkspaceId: 'ws-b' })
+    )
+    assert.notEqual(
+      idleKeyBase,
+      computeIdleSnapshotKey({
+        ...idleSnap,
+        workspaces: [{ ...idleSnap.workspaces[0]!, childActiveCount: 2 }]
+      })
+    )
+    assert.notEqual(
+      idleKeyBase,
+      computeIdleSnapshotKey({
+        ...idleSnap,
+        workspaces: [{ ...idleSnap.workspaces[0]!, hasActiveStageDispatch: true }]
+      })
+    )
+    assert.notEqual(
+      idleKeyBase,
+      computeIdleSnapshotKey({
+        ...idleSnap,
+        workspaces: [
+          {
+            ...idleSnap.workspaces[0]!,
+            activeStageAssessment: {
+              stage: 'review',
+              confidence: 'exact',
+              reason: 'active',
+              matchedModel: 'codex/gpt-5'
+            }
+          }
+        ]
+      })
+    )
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.6 P1-1: explicit live.get({ forceRefresh: true }) during in-flight failing background poll does not inherit 15s fallback', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let now = 1_766_400_000_000
+  setLiveNowForTest(() => now)
+
+  let worktreePsCalls = 0
+  let followUpFailedAttempts = 0
+  let cliShouldFail = false
+  let gateArmed = false
+  let failOnRelease = false
+  let releaseBgGate: (() => void) | null = null
+  let bgEntered!: () => void
+  const bgEnteredPromise = new Promise<void>((resolve) => {
+    bgEntered = resolve
+  })
+
+  const harness = createMockLiveWorkerOrca({
+    readContext: async () => ({ workspaceId: 'ws-a', displayName: 'Repo A' })
+  })
+  worker.setLiveCommandRunnerForTest(
+    makeTwoWorkspaceLiveRunner({
+      shouldFail: () => {
+        if (cliShouldFail && !gateArmed) {
+          followUpFailedAttempts += 1
+          return true
+        }
+        return false
+      },
+      onWorktreePs: async () => {
+        worktreePsCalls += 1
+        if (gateArmed) {
+          gateArmed = false
+          bgEntered()
+          await new Promise<void>((resolve) => {
+            releaseBgGate = resolve
+          })
+          if (failOnRelease) {
+            throw new Error('simulated CLI timeout during background poll')
+          }
+        }
+      }
+    })
+  )
+
+  const controller = createLiveMonitorController(harness.orca, epoch)
+  try {
+    // 1. Prime healthy snapshot on ws-a (unpinned) at t=0
+    const healthy = await controller.handleLiveGet({ forceRefresh: true })
+    assert.equal(healthy.cliAvailable, true)
+    assert.equal(healthy.focusedWorkspaceId, 'ws-a')
+    assert.equal(healthy.pinnedWorkspaceId, null)
+    const callsAfterPrime = worktreePsCalls
+
+    // 2. Within 15s transient fallback window, start a background poll (allowTransientFallback: true, same pin=null)
+    now += 5_000
+    cliShouldFail = true
+    gateArmed = true
+    failOnRelease = true
+    controller.start()
+    await bgEnteredPromise
+
+    // 3. While the failing background poll is in-flight with the SAME pin, invoke explicit forceRefresh: true
+    const forcedPromise = controller.handleLiveGet({ forceRefresh: true })
+
+    // 4. Release the background poll so it hits CLI failure (and uses 15s fallback for itself)
+    assert.ok(releaseBgGate, 'Expected background poll gate to be armed')
+    releaseBgGate!()
+    releaseBgGate = null
+
+    // 5. Explicit forceRefresh: true MUST NOT inherit the 15s cached cliAvailable: true fallback
+    const forced = await forcedPromise
+    assert.equal(forced.cliAvailable, false)
+    assert.equal(forced.focusedWorkspaceId, 'ws-a')
+    assert.equal(worktreePsCalls, callsAfterPrime + 1)
+    assert.ok(
+      followUpFailedAttempts >= 1,
+      'Expected non-fallback follow-up collection after in-flight background poll'
+    )
+
+    const latestBar = harness.statusBarUpdates[harness.statusBarUpdates.length - 1] as {
+      id: string
+      text: string
+      tone: string
+    }
+    assert.equal(latestBar.id, 'live-route')
+    assert.equal(latestBar.text, 'Live: Unavailable')
+    assert.equal(latestBar.tone, 'warning')
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.6 P1-2: focus switch A -> B mid-collection drops stale A commit/broadcast/statusBar and follows up with B', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let now = 1_766_500_000_000
+  setLiveNowForTest(() => now)
+
+  let currentFocus: { workspaceId: string; displayName: string } = {
+    workspaceId: 'ws-a',
+    displayName: 'Repo A'
+  }
+  let worktreePsCalls = 0
+  let gateArmed = true
+  let releaseCollectA: (() => void) | null = null
+  let collectAEntered!: () => void
+  const collectAEnteredPromise = new Promise<void>((resolve) => {
+    collectAEntered = resolve
+  })
+
+  const harness = createMockLiveWorkerOrca({
+    readContext: async () => currentFocus
+  })
+  worker.setLiveCommandRunnerForTest(
+    makeTwoWorkspaceLiveRunner({
+      onWorktreePs: async () => {
+        worktreePsCalls += 1
+        if (gateArmed) {
+          gateArmed = false
+          collectAEntered()
+          await new Promise<void>((resolve) => {
+            releaseCollectA = resolve
+          })
+        }
+      }
+    })
+  )
+
+  const controller = createLiveMonitorController(harness.orca, epoch)
+  try {
+    // 1. Start collection for ws-a and pause inside collectLiveMonitorSnapshot (after readFocusedContext)
+    controller.start()
+    await collectAEnteredPromise
+
+    // Also attach a handleLiveGet() call while A is in-flight to verify it returns B instead of stale A
+    const liveGetPromise = controller.handleLiveGet()
+
+    assert.equal(harness.statusBarUpdates.length, 0)
+    assert.equal(harness.posts.length, 0)
+
+    // 2. Switch focus from ws-a to ws-b while ws-a collection is still in-flight
+    currentFocus = { workspaceId: 'ws-b', displayName: 'Repo B' }
+    harness.emit('workspace.changed', { context: currentFocus })
+
+    // 3. Release stale ws-a collection (resolves with cliAvailable: true for ws-a)
+    assert.ok(releaseCollectA, 'Expected ws-a collection gate to be armed')
+    releaseCollectA!()
+    releaseCollectA = null
+
+    // 4. handleLiveGet resolves with ws-b (never stale ws-a) after automatic follow-up
+    const liveGetResult = await liveGetPromise
+    assert.equal(liveGetResult.cliAvailable, true)
+    assert.equal(liveGetResult.focusedWorkspaceId, 'ws-b')
+    assert.equal(worktreePsCalls, 2)
+
+    // 5. Neither live.updated nor statusBar.update ever received stale Repo A; both received Repo B
+    const livePosts = harness.posts
+      .filter((p) => p.event === 'live.updated')
+      .map((p) => p.payload as LiveMonitorSnapshot)
+    assert.ok(livePosts.length >= 1, 'Expected follow-up broadcast for ws-b')
+    assert.equal(
+      livePosts.some((snap) => snap.focusedWorkspaceId === 'ws-a'),
+      false,
+      'Stale ws-a snapshot must never be broadcast after mid-collection focus switch'
+    )
+    assert.equal(livePosts[livePosts.length - 1]!.focusedWorkspaceId, 'ws-b')
+
+    const barUpdates = harness.statusBarUpdates as Array<{
+      id?: string
+      text?: string
+      tooltip?: string
+    }>
+    assert.ok(barUpdates.length >= 1, 'Expected status bar update for ws-b')
+    assert.equal(
+      barUpdates.some(
+        (u) => (u.tooltip ?? '').includes('Repo A') || (u.text ?? '').includes('Repo A')
+      ),
+      false,
+      'Stale Repo A must never be pushed to statusBar.update after mid-collection focus switch'
+    )
+    assert.ok(
+      (barUpdates[barUpdates.length - 1]!.tooltip ?? '').includes('Repo B'),
+      'Expected latest statusBar.update to reflect Repo B'
+    )
+
+    // 6. latestSnapshot cache holds ws-b (hits cache within MIN_CACHE_AGE_MS without extra CLI call)
+    now += 100
+    const cached = await controller.handleLiveGet()
+    assert.equal(cached.focusedWorkspaceId, 'ws-b')
+    assert.equal(worktreePsCalls, 2)
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.6 R2 P1-2: statusBar.update blocking during ws-a -> ws-b switch blocks stale commit/broadcast in both normal and transient-fallback branches', async () => {
+  // Part A: Normal collection branch blocked inside statusBar.update during ws-a -> ws-b switch
+  {
+    const env = createIsolatedEnv()
+    const { epoch } = beginActivation()
+    let now = 1_766_600_000_000
+    setLiveNowForTest(() => now)
+
+    let currentFocus: { workspaceId: string; displayName: string } = {
+      workspaceId: 'ws-a',
+      displayName: 'Repo A'
+    }
+    let worktreePsCalls = 0
+    let blockNextStatusBar = true
+    let releaseStatusBar: (() => void) | null = null
+    let statusBarEntered!: () => void
+    const statusBarEnteredPromise = new Promise<void>((resolve) => {
+      statusBarEntered = resolve
+    })
+
+    let blockSecondWorktreePs = true
+    let releaseSecondWorktreePs: (() => void) | null = null
+    let secondWorktreePsEntered!: () => void
+    const secondWorktreePsEnteredPromise = new Promise<void>((resolve) => {
+      secondWorktreePsEntered = resolve
+    })
+
+    const harness = createMockLiveWorkerOrca({
+      readContext: async () => currentFocus,
+      onStatusBarUpdate: async () => {
+        if (blockNextStatusBar) {
+          blockNextStatusBar = false
+          statusBarEntered()
+          await new Promise<void>((resolve) => {
+            releaseStatusBar = resolve
+          })
+        }
+      }
+    })
+    worker.setLiveCommandRunnerForTest(
+      makeTwoWorkspaceLiveRunner({
+        onWorktreePs: async () => {
+          worktreePsCalls += 1
+          if (worktreePsCalls === 2 && blockSecondWorktreePs) {
+            blockSecondWorktreePs = false
+            secondWorktreePsEntered()
+            await new Promise<void>((resolve) => {
+              releaseSecondWorktreePs = resolve
+            })
+          }
+        }
+      })
+    )
+
+    const controller = createLiveMonitorController(harness.orca, epoch)
+    try {
+      controller.start()
+      await statusBarEnteredPromise
+
+      // Switch focus ws-a -> ws-b while statusBar.update for ws-a is suspended
+      currentFocus = { workspaceId: 'ws-b', displayName: 'Repo B' }
+      harness.emit('workspace.changed', { context: currentFocus })
+
+      // Release ws-a statusBar.update -> ws-a must NOT commit or broadcast, and must schedule ws-b follow-up
+      assert.ok(releaseStatusBar)
+      releaseStatusBar!()
+      releaseStatusBar = null
+
+      await secondWorktreePsEnteredPromise
+      assert.equal(
+        harness.posts.filter((p) => p.event === 'live.updated').length,
+        0,
+        'Stale ws-a must never be broadcast after focus switch during statusBar.update'
+      )
+
+      // Attach handleLiveGet while ws-b follow-up is running, then release ws-b
+      const liveGetB = controller.handleLiveGet()
+      assert.ok(releaseSecondWorktreePs)
+      releaseSecondWorktreePs!()
+      releaseSecondWorktreePs = null
+
+      const resolvedB = await liveGetB
+      assert.equal(resolvedB.cliAvailable, true)
+      assert.equal(resolvedB.focusedWorkspaceId, 'ws-b')
+
+      const livePosts = harness.posts
+        .filter((p) => p.event === 'live.updated')
+        .map((p) => p.payload as LiveMonitorSnapshot)
+      assert.ok(livePosts.length >= 1, 'Expected follow-up live.updated broadcast for ws-b')
+      assert.equal(
+        livePosts.some((s) => s.focusedWorkspaceId === 'ws-a'),
+        false,
+        'ws-a must never appear in live.updated posts'
+      )
+      assert.equal(livePosts[livePosts.length - 1]!.focusedWorkspaceId, 'ws-b')
+
+      // Confirm latestSnapshot holds ws-b (cache hit within MIN_CACHE_AGE_MS without extra CLI call)
+      const callsAfterB = worktreePsCalls
+      now += 100
+      const cachedB = await controller.handleLiveGet()
+      assert.equal(cachedB.focusedWorkspaceId, 'ws-b')
+      assert.equal(worktreePsCalls, callsAfterB)
+    } finally {
+      controller.dispose()
+      await deactivateRuntime()
+      env.cleanup()
+    }
+  }
+
+  // Part B: Transient-fallback branch blocked inside statusBar.update during ws-a -> ws-b switch
+  {
+    const env = createIsolatedEnv()
+    const { epoch } = beginActivation()
+    let now = 1_766_650_000_000
+    setLiveNowForTest(() => now)
+
+    let currentFocus: { workspaceId: string; displayName: string } = {
+      workspaceId: 'ws-a',
+      displayName: 'Repo A'
+    }
+    let cliShouldFail = false
+    let failFirstStatusBar = true
+    let blockFallbackStatusBar = false
+    let releaseFallbackStatusBar: (() => void) | null = null
+    let fallbackStatusBarEntered!: () => void
+    const fallbackStatusBarEnteredPromise = new Promise<void>((resolve) => {
+      fallbackStatusBarEntered = resolve
+    })
+
+    const harness = createMockLiveWorkerOrca({
+      readContext: async () => currentFocus,
+      onStatusBarUpdate: async () => {
+        if (failFirstStatusBar) {
+          failFirstStatusBar = false
+          throw new Error('transient statusBar error so lastStatusBarKey stays unset')
+        }
+        if (blockFallbackStatusBar) {
+          blockFallbackStatusBar = false
+          fallbackStatusBarEntered()
+          await new Promise<void>((resolve) => {
+            releaseFallbackStatusBar = resolve
+          })
+        }
+      }
+    })
+    worker.setLiveCommandRunnerForTest(
+      makeTwoWorkspaceLiveRunner({
+        shouldFail: () => cliShouldFail
+      })
+    )
+
+    const controller = createLiveMonitorController(harness.orca, epoch)
+    try {
+      // 1. Prime healthy ws-a into latestSnapshot while lastStatusBarKey remains null (statusBar threw once)
+      const primedA = await controller.handleLiveGet({ forceRefresh: true })
+      assert.equal(primedA.cliAvailable, true)
+      assert.equal(primedA.focusedWorkspaceId, 'ws-a')
+      assert.equal(harness.posts.length, 0)
+
+      // 2. Within 15s transient fallback window, trigger background collection that fails CLI -> enters fallback branch & blocks in statusBar.update
+      now += 5_000
+      cliShouldFail = true
+      blockFallbackStatusBar = true
+      controller.start()
+      await fallbackStatusBarEnteredPromise
+
+      // 3. Switch focus ws-a -> ws-b and recover CLI while fallback statusBar.update for ws-a is blocked
+      cliShouldFail = false
+      currentFocus = { workspaceId: 'ws-b', displayName: 'Repo B' }
+      harness.emit('workspace.changed', { context: currentFocus })
+
+      // 4. Release blocked fallback statusBar.update; attach handleLiveGet to wait for settled ws-b
+      const liveGetAfterFallback = controller.handleLiveGet()
+      assert.ok(releaseFallbackStatusBar)
+      releaseFallbackStatusBar!()
+      releaseFallbackStatusBar = null
+
+      const settledB = await liveGetAfterFallback
+      assert.equal(settledB.cliAvailable, true)
+      assert.equal(settledB.focusedWorkspaceId, 'ws-b')
+
+      // 5. Fallback ws-a must never be broadcast; follow-up commits and broadcasts ws-b
+      const livePosts = harness.posts
+        .filter((p) => p.event === 'live.updated')
+        .map((p) => p.payload as LiveMonitorSnapshot)
+      assert.ok(livePosts.length >= 1, 'Expected follow-up live.updated broadcast for ws-b')
+      assert.equal(
+        livePosts.some((s) => s.focusedWorkspaceId === 'ws-a'),
+        false,
+        'Stale fallback ws-a must never be broadcast after focus switch during statusBar.update'
+      )
+      assert.equal(livePosts[livePosts.length - 1]!.focusedWorkspaceId, 'ws-b')
+    } finally {
+      controller.dispose()
+      await deactivateRuntime()
+      env.cleanup()
+    }
+  }
+})
+
+test('v2.4.6 R2 P1-2: handleLiveGet retries consecutive focus switches (A -> B -> C) and rejects with focus_superseded after >3 retries (A -> B -> C -> D -> E)', async () => {
+  // Part A: Consecutive focus switches ws-a -> ws-b -> ws-c during handleLiveGet returns ws-c (never stale ws-b)
+  {
+    const env = createIsolatedEnv()
+    const { epoch } = beginActivation()
+    const now = 1_766_700_000_000
+    setLiveNowForTest(() => now)
+
+    const switches: Array<{ workspaceId: string; displayName: string }> = [
+      { workspaceId: 'ws-b', displayName: 'Repo B' },
+      { workspaceId: 'ws-c', displayName: 'Repo C' }
+    ]
+    let currentFocus: { workspaceId: string; displayName: string } = {
+      workspaceId: 'ws-a',
+      displayName: 'Repo A'
+    }
+    let switchIdx = switches.length
+
+    const harness = createMockLiveWorkerOrca({
+      readContext: async () => currentFocus
+    })
+    worker.setLiveCommandRunnerForTest(
+      makeTwoWorkspaceLiveRunner({
+        workspaceIds: ['ws-a', 'ws-b', 'ws-c'],
+        onWorktreePs: async () => {
+          if (switchIdx < switches.length) {
+            currentFocus = switches[switchIdx]!
+            switchIdx += 1
+            harness.emit('workspace.changed', { context: currentFocus })
+          }
+        }
+      })
+    )
+
+    const controller = createLiveMonitorController(harness.orca, epoch)
+    try {
+      controller.start()
+      await new Promise((r) => setTimeout(r, 20))
+      harness.posts.length = 0
+
+      // Arm two consecutive switches (ws-a -> ws-b -> ws-c) triggered during collection
+      switchIdx = 0
+      const snap = await controller.handleLiveGet({ forceRefresh: true })
+      assert.equal(snap.cliAvailable, true)
+      assert.equal(snap.focusedWorkspaceId, 'ws-c')
+
+      const livePosts = harness.posts
+        .filter((p) => p.event === 'live.updated')
+        .map((p) => p.payload as LiveMonitorSnapshot)
+      assert.equal(
+        livePosts.some((s) => s.focusedWorkspaceId === 'ws-a' || s.focusedWorkspaceId === 'ws-b'),
+        false,
+        'Stale ws-a and ws-b must never be broadcast during consecutive switches'
+      )
+      assert.ok(
+        livePosts.some((s) => s.focusedWorkspaceId === 'ws-c'),
+        'Settled ws-c must be broadcast via live.updated'
+      )
+    } finally {
+      controller.dispose()
+      await deactivateRuntime()
+      env.cleanup()
+    }
+  }
+
+  // Part B: Continuous switches across >3 retries (ws-a -> ws-b -> ws-c -> ws-d -> ws-e) rejects with focus_superseded while follow-up settles on ws-e
+  {
+    const env = createIsolatedEnv()
+    const { epoch } = beginActivation()
+    const now = 1_766_750_000_000
+    setLiveNowForTest(() => now)
+
+    const switches: Array<{ workspaceId: string; displayName: string }> = [
+      { workspaceId: 'ws-b', displayName: 'Repo B' },
+      { workspaceId: 'ws-c', displayName: 'Repo C' },
+      { workspaceId: 'ws-d', displayName: 'Repo D' },
+      { workspaceId: 'ws-e', displayName: 'Repo E' }
+    ]
+    let currentFocus: { workspaceId: string; displayName: string } = {
+      workspaceId: 'ws-a',
+      displayName: 'Repo A'
+    }
+    let switchIdx = switches.length
+
+    let resolveWsEBroadcast!: (snap: LiveMonitorSnapshot) => void
+    const wsEBroadcastPromise = new Promise<LiveMonitorSnapshot>((resolve) => {
+      resolveWsEBroadcast = resolve
+    })
+
+    const baseHarness = createMockLiveWorkerOrca({
+      readContext: async () => currentFocus
+    })
+    const origPost = baseHarness.orca.panels.post
+    baseHarness.orca.panels.post = ((event: string, payload: unknown) => {
+      origPost(event, payload)
+      if (event === 'live.updated') {
+        const snap = payload as LiveMonitorSnapshot
+        if (snap.focusedWorkspaceId === 'ws-e') {
+          resolveWsEBroadcast(snap)
+        }
+      }
+    }) as typeof baseHarness.orca.panels.post
+
+    worker.setLiveCommandRunnerForTest(
+      makeTwoWorkspaceLiveRunner({
+        workspaceIds: ['ws-a', 'ws-b', 'ws-c', 'ws-d', 'ws-e'],
+        onWorktreePs: async () => {
+          if (switchIdx < switches.length) {
+            currentFocus = switches[switchIdx]!
+            switchIdx += 1
+            baseHarness.emit('workspace.changed', { context: currentFocus })
+          }
+        }
+      })
+    )
+
+    const controller = createLiveMonitorController(baseHarness.orca, epoch)
+    try {
+      controller.start()
+      await new Promise((r) => setTimeout(r, 20))
+      baseHarness.posts.length = 0
+
+      // Mark open-live intent to verify rejection restores it
+      controller.markOpenLiveIntent(now)
+
+      // Arm 4 consecutive focus switches (exceeding MAX_LIVE_GET_FOCUS_RETRIES = 3)
+      switchIdx = 0
+      await assert.rejects(
+        () => controller.handleLiveGet({ forceRefresh: true }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: unknown }).code === 'focus_superseded'
+      )
+
+      // Open-live intent must have been restored upon focus_superseded rejection
+      assert.equal(controller.consumeOpenLiveIntent(now), true)
+
+      // Background follow-up must settle and broadcast ws-e (never stale ws-a..ws-d)
+      const settledPost = await wsEBroadcastPromise
+      assert.equal(settledPost.cliAvailable, true)
+      assert.equal(settledPost.focusedWorkspaceId, 'ws-e')
+
+      const livePosts = baseHarness.posts
+        .filter((p) => p.event === 'live.updated')
+        .map((p) => p.payload as LiveMonitorSnapshot)
+      assert.equal(
+        livePosts.some(
+          (s) =>
+            s.focusedWorkspaceId === 'ws-a' ||
+            s.focusedWorkspaceId === 'ws-b' ||
+            s.focusedWorkspaceId === 'ws-c' ||
+            s.focusedWorkspaceId === 'ws-d'
+        ),
+        false,
+        'Stale intermediate workspaces must never be broadcast'
+      )
+
+      const settledGet = await controller.handleLiveGet()
+      assert.equal(settledGet.focusedWorkspaceId, 'ws-e')
+    } finally {
+      controller.dispose()
+      await deactivateRuntime()
+      env.cleanup()
+    }
   }
 })
