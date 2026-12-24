@@ -4,6 +4,19 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.8] - 2026-12-24
+
+### Live Monitor Stale Active Status Fix / 实时监控「全部活跃」误显已完成项目修复
+- **Ignore Dead-PID & Settled `stage-dispatch` Runs (`src/live/collector.ts`, `src/live.test.ts`)**:
+  - Added optional `pid?: number` parsing to `StageDispatchRunRecord` / `parseStageDispatchRun` and stopped coercing unrecognized non-`running`/`ok`/`failed` statuses into `'running'`.
+  - Updated `pickActiveStageDispatchRun` and `collectLiveMonitorSnapshot` to reject runs whose bound `dispatchId` is already settled (`succeeded`/`failed`/`stopped`/`exited`), keep runs alive when their `dispatchId` is actively running (even if the launcher PID exited), and exclude runs whose launcher PID is dead (`ESRCH`, treating `EPERM` as alive) when no live dispatch is bound.
+  - Fixes finished projects in **All Active** falsely showing **Working** (`正在工作`) due to orphaned `stage-dispatch-runs/*.json` files left behind within the 3-hour stale window.
+  - 在 `StageDispatchRunRecord` / `parseStageDispatchRun` 中新增正整数 `pid` 解析，不再将 `running`/`ok`/`failed` 之外的未知状态强行归一化为 `'running'`。
+  - 更新 `pickActiveStageDispatchRun` 与 `collectLiveMonitorSnapshot`：若绑定 `dispatchId` 已结束（`succeeded`/`failed`/`stopped`/`exited`）则直接排除；若 `dispatchId` 仍活跃则继续保活（即使启动器 PID 已退出）；其余情况若启动器 `pid` 已死亡（`ESRCH`，`EPERM` 视为存活）则排除。
+  - 彻底修复「全部活跃」中已完成项目因 3 小时窗口内残留 `stage-dispatch-runs/*.json` 文件而被误显「正在工作」的问题。
+
+---
+
 ## [2.4.7] - 2026-12-24
 
 ### Live Monitor Click-to-Jump Navigation, Child-Chat Selection Persistence & Hot-Path Performance Optimizations / 实时监控点击直达跳转、同项目子对话选中保鲜与热路径性能优化

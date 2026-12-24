@@ -1721,7 +1721,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.7')
+  assert.equal(PLUGIN_VERSION, '2.4.8')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1969,7 +1969,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.7' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.8' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })

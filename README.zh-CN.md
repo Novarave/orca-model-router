@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md)
 
-面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.7**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、Stage ② **弹性 ≥2 路并发规则（不设 2 路硬上限）与 1–7 路派发模拟器**、支持 **全三视图一键点击直达工作区与终端窗格**、同项目子对话选中保鲜、只读 Orca 本地会话/任务库增强、不截断大工作区焦点追踪（1000–5000 工作区）、「全部活跃」顶部项目详情下钻、后台子工作区/`stage-dispatch` 准确状态显示、等待活跃子任务假停滞防误报与低开销缓存轮询的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、**每 3 分钟后台自动同步额度**、**Codex OAuth 与 Antigravity (`agy usage --json`) 实时额度直连兜底（重置券秒恢复）**、全渠道具体日期时间重置显示与逐模型独立额度徽章、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
+面向 [Orca](https://orca.ai) 的全局 4 阶段多模型动态路由插件（**v2.4.8**）：统一编排 **需求与架构 / 开发与修复 / 审核与终审 / 杂活与部署** 四个阶段的多模型池，开箱空白引导、支持实时 **EN / 中文** 双语切换、顶栏右上角版本徽章、严格列对齐 4 页统一 UI、Stage ② **弹性 ≥2 路并发规则（不设 2 路硬上限）与 1–7 路派发模拟器**、支持 **全三视图一键点击直达工作区与终端窗格**、同项目子对话选中保鲜、只读 Orca 本地会话/任务库增强、不截断大工作区焦点追踪（1000–5000 工作区）、「全部活跃」顶部项目详情下钻、后台子工作区/`stage-dispatch` 准确状态显示、等待活跃子任务假停滞防误报与低开销缓存轮询的 **实时监控看板**、**OpenCode** 通道支持、加固版 **阶段自动兜底派发器（`bin/stage-dispatch.py`）**（含 `--mode`、`--privacy` 与原子 10 轮账本上限）、**每 3 分钟后台自动同步额度**、**Codex OAuth 与 Antigravity (`agy usage --json`) 实时额度直连兜底（重置券秒恢复）**、全渠道具体日期时间重置显示与逐模型独立额度徽章、额度超 30 分钟过期标黄提醒、Antigravity 官方档位映射与额度熔断加固、全渠道脱敏额度总览、阶段备注全自动生成、跨家族独立盲审校验与安全原子写盘。
 
 ---
 
@@ -33,10 +33,11 @@
   - 实时读取 `~/.orca/model-routing.json`，严格按阶段池 `#1 → #2 → #3 …` 顺序执行，遇额度/限流/认证/Worker 失败自动顺延池内下一模型（跨 Antigravity / Codex / Claude / OpenCode / Hermes），**绝不使用池外模型**。
   - 支持 `--mode {readonly,write,deploy}`（`deploy` 启动或回执异常一律禁止自动顺延重试并记录 `deploy_no_auto_retry`；`write` + `current` 提示 `dirty_workspace_possible`）、`--privacy {public,internal,secret}`（`secret` 拦截非官方中转并在无可用官方渠道时 fail-closed）、`--task-id <slug>` + `--accept-risk`（同级 `fcntl.flock` `0o600` / `O_NOFOLLOW` 原子预占与回填，严守 10 轮硬上限）、`--slot <1..N>`、`--name <worktree名>`、`--base-branch <分支>`、`--task-title <标题>`、`--in <目录>`、`--dry-run` 与 `--json`，同时保留相对 `--spec-file` 解析、Hermes 隔离、额度预检、空闲自动收口与实时运行记录写入。
 - **Antigravity 官方推理档位映射与额度熔断提示**：当推理强度超出 Orca 静态预校验集合 `{low, medium, high}`（如 `xhigh` / `none` / `minimal` / `max`）时，在 `dispatch` JSON、Markdown 手册、派发模拟器与 `bin/stage-dispatch.py` 中统一映射为官方复合模型 ID（如 `--model <model>-xhigh` 并省略 `--effort`）；当渠道触发限流或额度桶归零时，状态页内联展示熔断保护提示。
-- **全渠道脱敏额度总览、3 分钟自动同步、Codex/Antigravity 实时直连兜底与逐模型独立徽章**：按 **每 3 分钟后台自动静默刷新** 节奏只读解析本地 `orca account list --json`（含 Antigravity 托管账号池与已发现 OpenCode 通道），当 Codex 或 Antigravity 缓存超过 3 分钟或显示耗尽时自动直连 Codex OAuth（`wham/usage`）与 `agy usage --json` 复核（Codex 重置券生效后秒级恢复、绝不误报 `quota_preflight` 跳过）；将全部窗口、分桶、重置券与 Hermes 恢复时间统一格式化为本地具体日期+24小时制时间，按模型家族精准隔离 Antigravity `Claude/GPT` 与 `Gemini` 分桶并提供不连坐顶栏汇总与逐模型独立额度徽章，对超过 30 分钟未刷新的快照展示标黄 **「可能已过期」** 徽章；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.7`）与额度胶囊。
+- **全渠道脱敏额度总览、3 分钟自动同步、Codex/Antigravity 实时直连兜底与逐模型独立徽章**：按 **每 3 分钟后台自动静默刷新** 节奏只读解析本地 `orca account list --json`（含 Antigravity 托管账号池与已发现 OpenCode 通道），当 Codex 或 Antigravity 缓存超过 3 分钟或显示耗尽时自动直连 Codex OAuth（`wham/usage`）与 `agy usage --json` 复核（Codex 重置券生效后秒级恢复、绝不误报 `quota_preflight` 跳过）；将全部窗口、分桶、重置券与 Hermes 恢复时间统一格式化为本地具体日期+24小时制时间，按模型家族精准隔离 Antigravity `Claude/GPT` 与 `Gemini` 分桶并提供不连坐顶栏汇总与逐模型独立额度徽章，对超过 30 分钟未刷新的快照展示标黄 **「可能已过期」** 徽章；顶栏右上角展示由 `orca-plugin.json` 动态读取的紧凑版本徽章（`v2.4.8`）与额度胶囊。
 - **阶段备注全自动生成**：各阶段 `note` 由模型池（主用 / 兜底 + 推理强度）实时确定性推导，面板中只读展示并随模型/档位/顺序/语言切换即时更新，彻底消除过时手写备注。
 - **自动发现本机模型 + 完整中英双语实时切换（`EN` ↔ `中文`）**：自动探测本机 Orca CLI 模型及可选 `~/.hermes/config.yaml` 文本模型，支持一键「按本机已装模型自动填充参考」，顶栏一键实时切换全部 UI、实时监控文案、Markdown 手册与受管规则区块语言。
 - **交互式派发模拟器（支持 1–7 路）与原子安全写盘**：基于未保存草稿实时模拟 L0–L3 派发命令（支持 **1–7 路并行任务数**切换与严格整数校验）；只读外部文件监听 + SHA-256 自写去重；`0o600` 权限加固、主目录围栏、软链安全校验、原文件排他备份、`(updatedAt + SHA-256)` 双乐观锁与卸载前一键清理受管区块。
+- **v2.4.8 更新说明**：修复实时监控「全部活跃」中已完成项目因残留 `stage-dispatch-runs/*.json` 记录而被误显「正在工作」的问题 — `pickActiveStageDispatchRun` 新增排除已结束 `dispatchId` 与已退出启动器 PID（`ESRCH`）、保留仍活跃的 dispatch，`parseStageDispatchRun` 解析 `pid` 且不再将未知状态强行归一化为 `'running'`。完整历史变更见 [更新日志](./CHANGELOG.md)。
 - **v2.4.7 更新说明**：新增实时监控全三视图（工作区卡片、聊天标签、派发任务项）**一键点击直达工作区/终端窗格**（基于 `workspace:write` 的 `terminal.focus` / `workspace.open`，内置最新点击优先防竞态、已关闭子工作区检测与 CLI 自动兜底）；保持同项目后台刷新期间子对话选中状态不跳回；清理无用冗余代码并优化 SQLite、采集器与配置文件（`mtimeMs`/`size` 缓存）热路径性能。完整历史变更见 [更新日志](./CHANGELOG.md)。
 
 ---
