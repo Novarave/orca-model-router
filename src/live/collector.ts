@@ -76,6 +76,7 @@ export interface StageDispatchRunRecord {
   runId: string
   stage: StageId
   repo: string
+  pid?: number
   status: 'running' | 'ok' | 'failed'
   startedAt: number
   updatedAt: number
@@ -99,7 +100,13 @@ function parseStageDispatchRun(raw: unknown): StageDispatchRunRecord | null {
   if (!['plan', 'build', 'review', 'ops'].includes(stage)) return null
   const updatedAt = Number(obj.updatedAt) || 0
   if (!updatedAt) return null
-  const status = obj.status === 'ok' || obj.status === 'failed' ? obj.status : 'running'
+  const status =
+    obj.status === 'ok' || obj.status === 'failed' || obj.status === 'running'
+      ? obj.status
+      : null
+  if (!status) return null
+  const rawPid = Number(obj.pid)
+  const pid = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : undefined
   const cur =
     obj.current && typeof obj.current === 'object'
       ? (obj.current as Record<string, unknown>)
@@ -108,6 +115,7 @@ function parseStageDispatchRun(raw: unknown): StageDispatchRunRecord | null {
     runId: String(obj.runId ?? ''),
     stage: stage as StageId,
     repo: typeof obj.repo === 'string' ? obj.repo : '',
+    ...(pid !== undefined ? { pid } : {}),
     status,
     startedAt: Number(obj.startedAt) || updatedAt,
     updatedAt
@@ -201,14 +209,51 @@ function normalizeComparePath(p: string | null | undefined): string {
   return normalized.replace(/\/+$/, '')
 }
 
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    return code === 'EPERM'
+  }
+}
+
 export function pickActiveStageDispatchRun(
   runs: readonly StageDispatchRunRecord[],
-  target: { repo: string; displayName: string; path: string; dispatchIds?: readonly string[] },
+  target: {
+    repo: string
+    displayName: string
+    path: string
+    dispatchIds?: readonly string[]
+    liveDispatchIds?: ReadonlySet<string>
+    settledDispatchIds?: ReadonlySet<string>
+    isPidAlive?: (pid: number) => boolean
+  },
   nowMs: number
 ): StageDispatchRunRecord | null {
-  const active = runs.filter(
-    (r) => r.status === 'running' && nowMs - r.updatedAt <= STAGE_DISPATCH_RUN_STALE_MS
-  )
+  const checkPidAlive = target.isPidAlive ?? defaultIsPidAlive
+  const liveIds = target.liveDispatchIds
+  const settledIds = target.settledDispatchIds
+  const active = runs.filter((r) => {
+    if (r.status !== 'running' || nowMs - r.updatedAt > STAGE_DISPATCH_RUN_STALE_MS) {
+      return false
+    }
+    const dispatchId = r.current?.dispatchId ?? null
+    if (dispatchId) {
+      if (settledIds?.has(dispatchId)) return false
+      if (liveIds?.has(dispatchId)) return true
+      if (typeof r.pid === 'number' && r.pid > 0 && !checkPidAlive(r.pid)) {
+        return false
+      }
+      return true
+    }
+    if (typeof r.pid === 'number' && r.pid > 0 && !checkPidAlive(r.pid)) {
+      return false
+    }
+    return true
+  })
   if (active.length === 0) return null
   const ids = new Set(target.dispatchIds ?? [])
   for (const r of active) {
@@ -2358,15 +2403,25 @@ export async function collectLiveMonitorSnapshot(
     ).length
     const latestVerdict = matchedDispatches.find((d) => d.verdict !== null)?.verdict ?? null
     let activeStageAssessment = selectActiveWorkspaceAssessment(agents, matchedDispatches, locale)
+    const workspaceDispatches = matchedDispatches.filter((d) => d.workspace === wt.worktreeId)
+    const liveDispatchIds = new Set<string>()
+    const settledDispatchIds = new Set<string>()
+    for (const d of matchedDispatches) {
+      if (isLiveWorker(d.state, d.liveness)) {
+        liveDispatchIds.add(d.dispatchId)
+      } else if (isSettledWorker(d.state, d.liveness)) {
+        settledDispatchIds.add(d.dispatchId)
+      }
+    }
     const stageRun = pickActiveStageDispatchRun(
       stageDispatchRuns,
       {
         repo: wt.repo,
         displayName: wt.displayName,
         path: wt.path,
-        dispatchIds: matchedDispatches
-          .filter((d) => d.workspace === wt.worktreeId)
-          .map((d) => d.dispatchId)
+        dispatchIds: workspaceDispatches.map((d) => d.dispatchId),
+        liveDispatchIds,
+        settledDispatchIds
       },
       nowMs
     )

@@ -26,6 +26,7 @@ import {
   extractTaskIdFromPrompt,
   getSettledWorkerShowCacheSize,
   MAX_LIVE_SNAPSHOT_BYTES,
+  loadStageDispatchRuns,
   pickActiveStageDispatchRun,
   stripOrcaWorkerBoilerplate,
   type LiveCommandRunner,
@@ -3763,6 +3764,130 @@ test('v2.4.6 parent-child active task deduplication (childActiveCount) & pinnedW
     const pass4ExtremeOut = enforceSnapshotByteBudget(pass4ExtremeSnap, pass4ExtremeBudget)
     assert.ok(Buffer.byteLength(JSON.stringify(pass4ExtremeOut), 'utf8') <= pass4ExtremeBudget)
     assert.equal(pass4ExtremeOut.workspaces.some((w) => w.isFocused), true)
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('pickActiveStageDispatchRun ignores settled dispatches, dead PIDs, and unknown statuses', () => {
+  const now = 1_800_300_000_000
+  const baseRun: StageDispatchRunRecord = {
+    runId: 'run-settled',
+    stage: 'review',
+    repo: '/workspace/junyao-nas-site',
+    pid: 19476,
+    status: 'running',
+    startedAt: now - 120_000,
+    updatedAt: now - 60_000,
+    current: { index: 1, model: 'antigravity/claude-opus-5-5', dispatchId: 'ctx_4bb89b34e566' }
+  }
+
+  // 1) Settled dispatch must NOT be reported active even if PID is alive
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [baseRun],
+      {
+        repo: 'junyao-nas-site',
+        displayName: 'main',
+        path: '/workspace/junyao-nas-site',
+        dispatchIds: ['ctx_4bb89b34e566'],
+        settledDispatchIds: new Set(['ctx_4bb89b34e566']),
+        isPidAlive: () => true
+      },
+      now
+    ),
+    null
+  )
+
+  // 2) Live dispatch IS still reported active even if launcher PID already exited
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [baseRun],
+      {
+        repo: 'junyao-nas-site',
+        displayName: 'main',
+        path: '/workspace/junyao-nas-site',
+        dispatchIds: ['ctx_4bb89b34e566'],
+        liveDispatchIds: new Set(['ctx_4bb89b34e566']),
+        isPidAlive: () => false
+      },
+      now
+    )?.runId,
+    'run-settled'
+  )
+
+  // 3) Run without dispatchId and dead PID must NOT be reported active
+  const deadNoDispatchRun: StageDispatchRunRecord = {
+    runId: 'run-dead-nodisp',
+    stage: 'plan',
+    repo: '/workspace/orca-model-router',
+    pid: 17903,
+    status: 'running',
+    startedAt: now - 120_000,
+    updatedAt: now - 60_000,
+    current: { index: 1, model: 'opencode/workbuddy/cn:glm-5.4', dispatchId: null }
+  }
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [deadNoDispatchRun],
+      {
+        repo: 'orca-model-router',
+        displayName: 'main',
+        path: '/workspace/orca-model-router',
+        isPidAlive: () => false
+      },
+      now
+    ),
+    null
+  )
+  assert.equal(
+    pickActiveStageDispatchRun(
+      [deadNoDispatchRun],
+      {
+        repo: 'orca-model-router',
+        displayName: 'main',
+        path: '/workspace/orca-model-router',
+        isPidAlive: () => true
+      },
+      now
+    )?.runId,
+    'run-dead-nodisp'
+  )
+
+  // 4) loadStageDispatchRuns parses pid and ignores unrecognized terminal statuses
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-stale-runs-'))
+  try {
+    fs.writeFileSync(
+      path.join(runsDir, 'running.json'),
+      JSON.stringify({
+        runId: 'r-pid',
+        stage: 'plan',
+        repo: '/workspace/demo',
+        pid: 42424,
+        status: 'running',
+        startedAt: now - 5_000,
+        updatedAt: now - 1_000
+      }),
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(runsDir, 'unknown.json'),
+      JSON.stringify({
+        runId: 'r-unknown',
+        stage: 'plan',
+        repo: '/workspace/demo',
+        pid: 42425,
+        status: 'cancelled',
+        startedAt: now - 5_000,
+        updatedAt: now - 1_000
+      }),
+      'utf8'
+    )
+    const loaded = loadStageDispatchRuns(now, runsDir)
+    assert.equal(loaded.length, 1)
+    assert.equal(loaded[0]?.runId, 'r-pid')
+    assert.equal(loaded[0]?.pid, 42424)
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true })
     clearLiveCollectorCache()
