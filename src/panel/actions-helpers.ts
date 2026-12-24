@@ -1,6 +1,12 @@
 // Panel user actions, RPC orchestration, bilingual toggle, auto-fill, and model catalog builders.
-// Strictly imports only 'orca', '../protocol', '../types', and './state'.
+// Strictly imports only 'orca', '../protocol', '../live/types', '../types', and './state'.
 import { plugin, read, set, update } from 'orca'
+import type {
+  LiveFocusTargetInput,
+  LiveFocusTargetResult,
+  LiveMonitorSnapshot,
+  LiveWorkspaceView
+} from '../live/types'
 import type { RoutingSaveInput } from '../protocol'
 import {
   ALLOWED_STRATEGIES_BY_STAGE,
@@ -39,6 +45,7 @@ import {
   applyError,
   applyLiveSnapshot,
   applySnapshot,
+  beginLiveFocusRequest,
   beginLiveRequest,
   beginRpcRequest,
   buildMutationFeedback,
@@ -64,11 +71,14 @@ import {
   getActiveLocale,
   getActiveSignal,
   getErrorCode,
+  getLiveFocusRequestSeq,
   getLiveRequestSeq,
   getTabChangeSeq,
   isCurrentMount,
   liveChatPinnedAtom,
   liveErrorAtom,
+  liveExplicitAgentSelectionAtom,
+  liveFocusNoticeAtom,
   liveInspectingAllProjectAtom,
   liveLoadingAtom,
   liveScopeAtom,
@@ -669,6 +679,9 @@ export function handleSyncToggle(checked: boolean): void {
 
 export async function loadLiveSnapshot(options?: QueuedLiveLoadOptions): Promise<void> {
   const signal = getActiveSignal()
+  if (options?.forceRefresh === true) {
+    set(liveFocusNoticeAtom, null)
+  }
   if (read(liveLoadingAtom)) {
     enqueueLiveLoadOptions(options)
     return
@@ -767,7 +780,67 @@ export function handleOpenLiveTabEvent(): void {
   }
 }
 
+function resolveLiveTargetWorkspace(
+  snap: LiveMonitorSnapshot | null,
+  explicitWorkspaceId?: string
+): LiveWorkspaceView | null {
+  if (!snap) return null
+  if (explicitWorkspaceId) {
+    return snap.workspaces.find((w) => w.worktreeId === explicitWorkspaceId) ?? null
+  }
+  const scope = read(liveScopeAtom)
+  const inspectingAll = read(liveInspectingAllProjectAtom)
+  const selectedWsId =
+    scope === 'all'
+      ? inspectingAll
+        ? read(liveSelectedWorkspaceIdAtom)
+        : (read(liveSelectedWorkspaceIdAtom) ?? snap.focusedWorkspaceId)
+      : snap.focusedWorkspaceId
+  return scope === 'all'
+    ? inspectingAll
+      ? selectedWsId
+        ? (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ?? null)
+        : null
+      : (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ??
+        snap.workspaces.find((w) => w.isFocused) ??
+        snap.workspaces[0] ??
+        null)
+    : (snap.workspaces.find((w) => w.isFocused) ?? null)
+}
+
+export async function focusLiveTarget(
+  input: LiveFocusTargetInput
+): Promise<LiveFocusTargetResult | null> {
+  const signal = getActiveSignal()
+  const mySeq = beginLiveFocusRequest()
+  set(liveFocusNoticeAtom, null)
+  try {
+    const res = signal
+      ? await plugin.request('live.focusTarget', input, { signal })
+      : await plugin.request('live.focusTarget', input)
+    if (!isCurrentMount(signal) || mySeq !== getLiveFocusRequestSeq()) {
+      return null
+    }
+    if (res.ok === false && res.reason === 'workspace_closed') {
+      const locale = getActiveLocale()
+      set(
+        liveFocusNoticeAtom,
+        pickText(
+          locale,
+          'This subtask worktree has already been cleaned up or closed.',
+          '该子任务工作区已清理或已关闭。'
+        )
+      )
+    }
+    return res
+  } catch {
+    return null
+  }
+}
+
 export function handleLiveScopeChange(nextScope: LiveScope): void {
+  set(liveFocusNoticeAtom, null)
+  set(liveExplicitAgentSelectionAtom, null)
   if (nextScope === 'current') {
     set(liveScopeAtom, 'current')
     set(liveInspectingAllProjectAtom, false)
@@ -793,6 +866,8 @@ export function handleLiveScopeChange(nextScope: LiveScope): void {
 }
 
 export function handleLiveSelectWorkspace(worktreeId: string): void {
+  set(liveFocusNoticeAtom, null)
+  set(liveExplicitAgentSelectionAtom, null)
   set(liveSelectedWorkspaceIdAtom, worktreeId)
   set(liveInspectingAllProjectAtom, true)
   set(liveChatPinnedAtom, false)
@@ -801,44 +876,136 @@ export function handleLiveSelectWorkspace(worktreeId: string): void {
   const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs))
   set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
   void loadLiveSnapshot({ forceRefresh: false, pinnedWorkspaceId: worktreeId })
+  void focusLiveTarget({
+    kind: 'workspace',
+    workspaceId: worktreeId,
+    workspacePath: targetWs?.path ?? null,
+    paneKey: autoPicked?.paneKey ?? null,
+    orcaSessionId: autoPicked?.orcaSessionId ?? null,
+    terminalId: autoPicked?.terminalId ?? null
+  })
 }
 
 export function handleLiveBackToAllProjects(): void {
+  set(liveFocusNoticeAtom, null)
+  set(liveExplicitAgentSelectionAtom, null)
   set(liveInspectingAllProjectAtom, false)
 }
 
-export function handleLiveSelectPane(paneKey: string): void {
+export function handleLiveSelectPane(paneKey: string, workspaceId?: string): void {
+  set(liveFocusNoticeAtom, null)
+  const targetWs = resolveLiveTargetWorkspace(read(liveSnapshotAtom), workspaceId)
+  const clickedAgent = targetWs?.agents.find((a) => a.paneKey === paneKey) ?? null
   set(liveSelectedPaneKeyAtom, paneKey)
-  set(liveChatPinnedAtom, true)
+  if (clickedAgent?.isChild) {
+    set(
+      liveExplicitAgentSelectionAtom,
+      targetWs ? { workspaceId: targetWs.worktreeId, paneKey } : null
+    )
+    set(liveChatPinnedAtom, true)
+  } else {
+    set(liveExplicitAgentSelectionAtom, null)
+    const defaultVisibleCount = resolveVisibleWorkspaceAgents(targetWs, null).length
+    set(liveChatPinnedAtom, defaultVisibleCount > 1)
+  }
+  if (targetWs) {
+    void focusLiveTarget({
+      kind: 'chat',
+      workspaceId: targetWs.worktreeId,
+      workspacePath: targetWs.path,
+      paneKey,
+      orcaSessionId: clickedAgent?.orcaSessionId ?? null,
+      terminalId: clickedAgent?.terminalId ?? null
+    })
+  }
+}
+
+export function handleLiveSelectDispatch(dispatchId: string, parentWorktreeId: string): void {
+  const snapshot = read(liveSnapshotAtom)
+  const parentWs = snapshot?.workspaces.find((w) => w.worktreeId === parentWorktreeId) ?? null
+  const item = parentWs?.dispatches.find((d) => d.dispatchId === dispatchId) ?? null
+  if (!parentWs || !item) return
+
+  const rawTargetWsId = item.workspace?.trim() || parentWs.worktreeId
+
+  if (rawTargetWsId === parentWs.worktreeId) {
+    const linkedAgent = parentWs.agents.find((a) => a.linkedDispatchId === item.dispatchId) ?? null
+    if (linkedAgent) {
+      set(
+        liveExplicitAgentSelectionAtom,
+        linkedAgent.isChild
+          ? { workspaceId: parentWs.worktreeId, paneKey: linkedAgent.paneKey }
+          : null
+      )
+      set(liveSelectedPaneKeyAtom, linkedAgent.paneKey)
+      set(
+        liveChatPinnedAtom,
+        linkedAgent.isChild || resolveVisibleWorkspaceAgents(parentWs, null).length > 1
+      )
+    }
+    void focusLiveTarget({
+      kind: 'dispatch',
+      workspaceId: parentWs.worktreeId,
+      workspacePath: parentWs.path,
+      paneKey: linkedAgent?.paneKey ?? null,
+      orcaSessionId: linkedAgent?.orcaSessionId ?? null,
+      terminalId: linkedAgent?.terminalId ?? null,
+      dispatchId: item.dispatchId
+    })
+    return
+  }
+
+  const targetWs = snapshot?.workspaces.find((w) => w.worktreeId === rawTargetWsId) ?? null
+  const targetAgent = targetWs
+    ? (targetWs.agents.find((a) => a.linkedDispatchId === item.dispatchId) ??
+      pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs, null)))
+    : null
+
+  if (targetWs !== null && read(liveScopeAtom) === 'all') {
+    set(liveSelectedWorkspaceIdAtom, targetWs.worktreeId)
+    set(liveInspectingAllProjectAtom, true)
+    set(
+      liveExplicitAgentSelectionAtom,
+      targetAgent?.isChild
+        ? { workspaceId: targetWs.worktreeId, paneKey: targetAgent.paneKey }
+        : null
+    )
+    set(liveChatPinnedAtom, Boolean(targetAgent?.isChild))
+    set(liveSelectedPaneKeyAtom, targetAgent?.paneKey ?? null)
+    void loadLiveSnapshot({ forceRefresh: false, pinnedWorkspaceId: targetWs.worktreeId })
+  }
+
+  void focusLiveTarget({
+    kind: 'dispatch',
+    workspaceId: rawTargetWsId,
+    workspacePath: targetWs?.path ?? null,
+    paneKey: targetAgent?.paneKey ?? null,
+    orcaSessionId: targetAgent?.orcaSessionId ?? null,
+    terminalId: targetAgent?.terminalId ?? null,
+    dispatchId: item.dispatchId
+  }).then((res) => {
+    if (targetWs === null && res?.ok === true && read(liveScopeAtom) === 'all') {
+      set(liveExplicitAgentSelectionAtom, null)
+      set(liveSelectedWorkspaceIdAtom, rawTargetWsId)
+      set(liveInspectingAllProjectAtom, true)
+      set(liveChatPinnedAtom, false)
+      set(liveSelectedPaneKeyAtom, null)
+      void loadLiveSnapshot({ forceRefresh: true, pinnedWorkspaceId: rawTargetWsId })
+    }
+  })
 }
 
 export function handleLiveUnpinChat(): void {
+  set(liveFocusNoticeAtom, null)
+  set(liveExplicitAgentSelectionAtom, null)
   set(liveChatPinnedAtom, false)
   const snap = read(liveSnapshotAtom)
   if (!snap) {
     set(liveSelectedPaneKeyAtom, null)
     return
   }
-  const scope = read(liveScopeAtom)
-  const inspectingAll = read(liveInspectingAllProjectAtom)
-  const selectedWsId =
-    scope === 'all'
-      ? inspectingAll
-        ? read(liveSelectedWorkspaceIdAtom)
-        : (read(liveSelectedWorkspaceIdAtom) ?? snap.focusedWorkspaceId)
-      : snap.focusedWorkspaceId
-  const targetWs =
-    scope === 'all'
-      ? inspectingAll
-        ? selectedWsId
-          ? (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ?? null)
-          : null
-        : (snap.workspaces.find((w) => w.worktreeId === selectedWsId) ??
-          snap.workspaces.find((w) => w.isFocused) ??
-          snap.workspaces[0] ??
-          null)
-      : (snap.workspaces.find((w) => w.isFocused) ?? null)
-  const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs))
+  const targetWs = resolveLiveTargetWorkspace(snap)
+  const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(targetWs, null))
   set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
 }
 
@@ -1073,58 +1240,6 @@ export async function handleSave(options?: { forceOverwrite?: boolean }): Promis
     applyError(
       err,
       pickText(locale, 'Failed to save routing configuration.', '保存模型路由配置失败，请重试或查看插件日志')
-    )
-  } finally {
-    if (isCurrentMount(signal)) {
-      set(savingAtom, false)
-    }
-  }
-}
-
-export async function handleReset(): Promise<void> {
-  if (read(savingAtom)) return
-  const snapshot = read(snapshotAtom)
-  const draft = read(draftAtom)
-  if (!snapshot || !draft) return
-  const locale = draft.locale
-
-  if (isCorruptBaselineRecovered(snapshot)) {
-    set(conflictErrorAtom, true)
-    set(errorMessageAtom, corruptRecoveredMessage(locale))
-    set(feedbackNoticeAtom, null)
-    return
-  }
-
-  const signal = getActiveSignal()
-  const rpcSeq = beginRpcRequest()
-  const expectedSha256 = read(draftBaseSha256Atom)
-  const isCorruptedBaseline = read(draftBaseKindAtom) === 'corrupted'
-  set(savingAtom, true)
-  clearTransientNotices()
-  try {
-    const next = await plugin.request('routing.reset', {
-      locale: draft.locale,
-      syncGlobalRules: draft.syncGlobalRules,
-      expectedUpdatedAt: read(draftBaseUpdatedAtAtom),
-      ...(expectedSha256 !== null
-        ? { expectedSha256 }
-        : isCorruptedBaseline
-          ? { expectedSha256: null }
-          : {})
-    })
-    if (!isCurrentMount(signal)) return
-    applySnapshot(next, {
-      preserveDirty: false,
-      directResponse: true,
-      rpcSeq,
-      clearFeedback: true,
-      notice: buildMutationFeedback('reset', next.diagnostics.syncState, next.config.locale)
-    })
-  } catch (err) {
-    if (!isCurrentMount(signal)) return
-    applyError(
-      err,
-      pickText(locale, 'Failed to reset routing configuration.', '重置空白配置失败，请重试或查看插件日志')
     )
   } finally {
     if (isCurrentMount(signal)) {

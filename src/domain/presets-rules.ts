@@ -1,13 +1,7 @@
 // Pure domain config helpers, cross-family evaluation, config equality, and 2D stage x strategy copy.
 // Zero node:* imports, zero storage imports, zero hardcoded private presets.
 
-import {
-  DEFAULT_LOCALE,
-  STAGE_STRATEGY_COPY_I18N,
-  pickText,
-  type StrategyStageCopy,
-  type UiLocale
-} from '../i18n'
+import { DEFAULT_LOCALE, pickText, type UiLocale } from '../i18n'
 import {
   STAGE_META,
   STAGE_ORDER,
@@ -22,27 +16,6 @@ import {
   type StageId,
   type StageStrategy
 } from './schema-catalog'
-
-export function getStageStrategyCopy(
-  stageId: StageId,
-  strategy: StageStrategy,
-  locale: UiLocale = DEFAULT_LOCALE
-): StrategyStageCopy | undefined {
-  return STAGE_STRATEGY_COPY_I18N[locale][stageId][strategy]
-}
-
-export function getAllDefaultNotesForStage(stageId: StageId): Set<string> {
-  const out = new Set<string>()
-  for (const locale of ['en', 'zh'] as const) {
-    const entries = STAGE_STRATEGY_COPY_I18N[locale][stageId]
-    for (const entry of Object.values(entries)) {
-      if (entry?.defaultNote) {
-        out.add(entry.defaultNote.trim())
-      }
-    }
-  }
-  return out
-}
 
 export function cloneStageConfig(stage: StageConfig): StageConfig {
   return {
@@ -92,15 +65,6 @@ export function isConfigAllEmpty(stages: Record<StageId, StageConfig>): boolean 
 export function anyStageUsesHermes(stages: Record<StageId, StageConfig>): boolean {
   return STAGE_ORDER.some((stageId) =>
     stages[stageId].models.some((entry) => entry.model.toLowerCase().startsWith('hermes/'))
-  )
-}
-
-export function anyStageUsesOpenCode(stages: Record<StageId, StageConfig>): boolean {
-  return STAGE_ORDER.some((stageId) =>
-    stages[stageId].models.some((entry) => {
-      const lower = entry.model.toLowerCase()
-      return lower.startsWith('opencode/') || lower.startsWith('opencode2/')
-    })
   )
 }
 
@@ -437,20 +401,4 @@ export function reviewStrategyCopy(
       '- **高风险并行双审合并去重**：L3 核心/安全/发版触发并行双审时，先汇总并去重多份审稿结论，再向 ② 发起**一次性返工**，避免重复拉扯；若仅 1 个跨家族模型可用则降级单审。'
     )
   }
-}
-
-export function resolveStageNoteForRender(
-  stageId: StageId,
-  stage: StageConfig,
-  locale: UiLocale = DEFAULT_LOCALE
-): string {
-  const note = stage.note.trim()
-  if (!note) {
-    return getStageStrategyCopy(stageId, stage.strategy, locale)?.defaultNote ?? ''
-  }
-  const allDefaults = getAllDefaultNotesForStage(stageId)
-  if (allDefaults.has(note)) {
-    return getStageStrategyCopy(stageId, stage.strategy, locale)?.defaultNote ?? note
-  }
-  return stage.note
 }

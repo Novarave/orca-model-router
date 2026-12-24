@@ -1,6 +1,11 @@
 // Bilingual blank-guided sidebar panel unit tests (executed via `orca plugin test`).
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from './live/types'
+import type {
+  LiveAgentSession,
+  LiveFocusTargetInput,
+  LiveMonitorSnapshot,
+  LiveWorkspaceView
+} from './live/types'
 import type { RoutingSaveInput } from './protocol'
 import * as panel from './panel'
 import {
@@ -793,7 +798,8 @@ test('v2.4.0 4-Tab UI alignment, badge semantics, duplicate-label removal, and d
           }
         }),
       'live.get': () => liveSnap,
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -1110,7 +1116,8 @@ test('v2.4.0 Live Monitor displays active child subtask models under Active Mode
     requests: {
       'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED }),
       'live.get': () => liveSnap,
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -1291,7 +1298,8 @@ test('v2.4.1 panel header renders dynamic top-right version badge cleanly in EN 
         statusBarTone: 'neutral',
         statusBarTooltip: 'Idle'
       }),
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -1615,7 +1623,8 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
     requests: {
       'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
       'live.get': () => liveSnap,
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -1712,7 +1721,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.6')
+  assert.equal(PLUGIN_VERSION, '2.4.7')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1960,7 +1969,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.6' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.7' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -2428,7 +2437,8 @@ test('v2.4.6 Current Project always unpins & force-refreshes, and coalesced queu
         }
         return makeTwoPaneSnap(1766121600000 + liveRequests.length * 1000)
       },
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -2589,7 +2599,8 @@ test('v2.4.6 All Active drill-down moves details to top, requests pinnedWorkspac
         })
         return { ...baseSnap, pinnedWorkspaceId: input?.pinnedWorkspaceId ?? null }
       },
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -2772,7 +2783,8 @@ test('v2.4.6 Live Monitor accurately renders running background child-worktree a
     requests: {
       'routing.get': () => makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
       'live.get': () => liveSnap,
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -2915,7 +2927,8 @@ test('v2.4.6 R2 P1-2: loadLiveSnapshot silently ignores focus_superseded without
           { code: 'focus_superseded' }
         )
       },
-      'live.consumeOpenIntent': () => ({ openLive: false })
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
     }
   })
 
@@ -2941,6 +2954,685 @@ test('v2.4.6 R2 P1-2: loadLiveSnapshot silently ignores focus_superseded without
     assert.equal(readPanelState().liveError, null)
     assert.equal(readPanelState().liveLoading, false)
     assert.ok(ui.find({ type: 'Card', label: 'branch-e' }))
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.7 All Projects drill-down and single/multi-chat topic tags call live.focusTarget while keeping single-chat card unpinned (EN & ZH)', async () => {
+  const focusCalls: LiveFocusTargetInput[] = []
+
+  const wsSolo = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-solo',
+    repo: 'solo-repo',
+    displayName: 'solo-main',
+    path: '/tmp/solo-main',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-solo',
+        orcaSessionId: 'sess-solo',
+        terminalId: 'term-solo',
+        conversationName: 'Solo Main Chat',
+        state: 'working'
+      })
+    ]
+  })
+  const wsMulti = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-multi',
+    repo: 'beta-repo',
+    displayName: 'multi-branch',
+    path: '/tmp/multi-branch',
+    isFocused: false,
+    activeAgentCount: 2,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-m1',
+        orcaSessionId: 'sess-m1',
+        terminalId: 'term-m1',
+        conversationName: 'Primary Chat',
+        state: 'working',
+        stateStartedAt: 1766121590000,
+        updatedAt: 1766121595000
+      }),
+      makeLiveAgentFixture({
+        paneKey: 'pane-m2',
+        orcaSessionId: 'sess-m2',
+        terminalId: 'term-m2',
+        conversationName: 'Secondary Chat',
+        state: 'done',
+        stateStartedAt: 1766121500000,
+        updatedAt: 1766121510000
+      })
+    ]
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-solo',
+    focusedDisplayName: 'solo-main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsSolo, wsMulti],
+    hermesProcesses: [],
+    statusBarText: 'Live: solo-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'solo-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': (input) => ({ ...liveSnap, pinnedWorkspaceId: input?.pinnedWorkspaceId ?? null }),
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': (input) => {
+        focusCalls.push(input)
+        return { ok: true, mode: input.terminalId ? ('terminal' as const) : ('workspace' as const) }
+      }
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // 1) Single-chat project renders clickable topic tag button & keeps title "Most Recent Chat" on press
+    const soloChatBtn = ui.find({ type: 'Button', text: 'Solo Main Chat' })
+    assert.ok(soloChatBtn)
+    assert.ok(ui.find({ type: 'Card', label: 'Most Recent Chat' }))
+    assert.equal(ui.find({ type: 'Button', text: 'Auto-Follow' }), null)
+
+    await ui.press(soloChatBtn)
+    await ui.settled()
+    assert.equal(readPanelState().liveChatPinned, false)
+    assert.ok(ui.find({ type: 'Card', label: 'Most Recent Chat' }))
+    assert.equal(ui.find({ type: 'Card', label: 'Selected Chat' }), null)
+    assert.equal(ui.find({ type: 'Button', text: 'Auto-Follow' }), null)
+    assert.equal(focusCalls.length, 1)
+    assert.deepEqual(focusCalls[0], {
+      kind: 'chat',
+      workspaceId: 'ws-solo',
+      workspacePath: '/tmp/solo-main',
+      paneKey: 'pane-solo',
+      orcaSessionId: 'sess-solo',
+      terminalId: 'term-solo'
+    })
+
+    // ZH single-chat title also stays "最近有动静的聊天" after press
+    await ui.press({ type: 'Button', text: '中文' })
+    await ui.press({ type: 'Button', text: 'Solo Main Chat' })
+    await ui.settled()
+    assert.ok(ui.find({ type: 'Card', label: '最近有动静的聊天' }))
+    assert.equal(ui.find({ type: 'Card', label: '当前聊天' }), null)
+    await ui.press({ type: 'Button', text: 'EN' })
+
+    // 2) All Active -> click project drills down AND invokes live.focusTarget(kind='workspace')
+    await ui.press({ type: 'Button', text: 'All Active' })
+    await ui.settled()
+    await ui.press({ type: 'Button', text: 'beta-repo · multi-branch' })
+    await ui.settled()
+    assert.equal(readPanelState().liveInspectingAllProject, true)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-multi')
+    const wsFocusCall = focusCalls[focusCalls.length - 1]
+    assert.deepEqual(wsFocusCall, {
+      kind: 'workspace',
+      workspaceId: 'ws-multi',
+      workspacePath: '/tmp/multi-branch',
+      paneKey: 'pane-m1',
+      orcaSessionId: 'sess-m1',
+      terminalId: 'term-m1'
+    })
+
+    // 3) Multi-chat project topic tag pins chat AND invokes live.focusTarget(kind='chat')
+    await ui.press({ type: 'Button', text: 'Secondary Chat' })
+    await ui.settled()
+    assert.equal(readPanelState().liveChatPinned, true)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-m2')
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+    assert.ok(ui.find({ type: 'Button', text: 'Auto-Follow' }))
+    assert.deepEqual(focusCalls[focusCalls.length - 1], {
+      kind: 'chat',
+      workspaceId: 'ws-multi',
+      workspacePath: '/tmp/multi-branch',
+      paneKey: 'pane-m2',
+      orcaSessionId: 'sess-m2',
+      terminalId: 'term-m2'
+    })
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.7 same-workspace 1-parent + 1-child dispatch click from Active Subtasks & Dispatched Tasks selects child chat, survives refreshes, and restores default on Auto-Follow or child exit', async () => {
+  const focusCalls: LiveFocusTargetInput[] = []
+
+  const parentAgent = makeLiveAgentFixture({
+    paneKey: 'pane-parent',
+    orcaSessionId: 'sess-parent',
+    terminalId: 'term-parent',
+    conversationName: 'Parent Coordinator',
+    state: 'working',
+    model: 'antigravity/gemini-4-neon',
+    stageAssessment: {
+      stage: 'plan',
+      confidence: 'exact',
+      reason: 'plan',
+      matchedModel: 'antigravity/gemini-4-neon'
+    },
+    isChild: false,
+    childrenCount: 1
+  })
+  const childAgent = makeLiveAgentFixture({
+    paneKey: 'pane-child',
+    orcaSessionId: 'sess-child',
+    terminalId: null,
+    conversationName: 'Review Sub-Worker',
+    state: 'working',
+    model: 'codex/gpt-5',
+    stageAssessment: {
+      stage: 'review',
+      confidence: 'exact',
+      reason: 'review',
+      matchedModel: 'codex/gpt-5'
+    },
+    linkedDispatchId: 'disp-same-child',
+    isChild: true,
+    childrenCount: 0
+  })
+  const sameWsDispatch = {
+    dispatchId: 'disp-same-child',
+    taskId: 'task-same-child',
+    runId: null,
+    workspace: 'ws-same',
+    workspaceRepo: 'same-repo',
+    state: 'running',
+    stage: 'working',
+    liveness: 'live',
+    waitingOnHuman: null,
+    model: 'codex/gpt-5',
+    effort: 'high',
+    modelSource: 'configured',
+    verdict: null,
+    subjectSnippet: 'Audit same-ws worker',
+    progressSnippet: null,
+    from: 'worker',
+    followUpOf: null,
+    stageAssessment: {
+      stage: 'review' as const,
+      confidence: 'exact' as const,
+      reason: 'review',
+      matchedModel: 'codex/gpt-5'
+    }
+  }
+
+  let includeChildAgent = true
+  const buildSnap = (generatedAt: number): LiveMonitorSnapshot => ({
+    generatedAt,
+    focusedWorkspaceId: 'ws-same',
+    focusedDisplayName: 'same-main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [
+      makeLiveWorkspaceFixture({
+        worktreeId: 'ws-same',
+        repo: 'same-repo',
+        displayName: 'same-main',
+        path: '/tmp/same-main',
+        isFocused: true,
+        activeAgentCount: includeChildAgent ? 2 : 1,
+        agents: includeChildAgent ? [parentAgent, childAgent] : [parentAgent],
+        dispatches: [sameWsDispatch]
+      })
+    ],
+    hermesProcesses: [],
+    statusBarText: 'Live: same-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'same-repo',
+    pendingOpenLiveTab: true
+  })
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => buildSnap(1766121600000),
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': (input) => {
+        focusCalls.push(input)
+        return { ok: true, mode: 'workspace' as const }
+      }
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // Default: only parent chat is visible; child dispatch appears in BOTH Active Subtasks and Dispatched Tasks
+    assert.ok(ui.find({ type: 'Card', label: 'Most Recent Chat' }))
+    assert.ok(ui.find({ text: 'Model: antigravity/gemini-4-neon' }))
+    assert.ok(ui.find({ text: 'Active Subtasks (1)' }))
+    const dispatchButtonsInitial = ui.findAll({ type: 'Button', text: 'Audit same-ws worker' })
+    assert.equal(dispatchButtonsInitial.length, 2)
+
+    // 1) Click from Active Subtasks (first button, inside Active Model card)
+    await ui.press(dispatchButtonsInitial[0]!)
+    await ui.settled()
+    assert.deepEqual(readPanelState().liveExplicitAgentSelection, {
+      workspaceId: 'ws-same',
+      paneKey: 'pane-child'
+    })
+    assert.equal(readPanelState().liveChatPinned, true)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-child')
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+    assert.ok(ui.find({ type: 'Button', text: 'Auto-Follow' }))
+    assert.ok(ui.find({ text: 'Model: codex/gpt-5' }))
+    assert.ok(ui.find({ text: 'Stage: 3. Review & Gate' }))
+    assert.deepEqual(focusCalls[focusCalls.length - 1], {
+      kind: 'dispatch',
+      workspaceId: 'ws-same',
+      workspacePath: '/tmp/same-main',
+      paneKey: 'pane-child',
+      orcaSessionId: 'sess-child',
+      terminalId: null,
+      dispatchId: 'disp-same-child'
+    })
+
+    // 2) Survives live.updated broadcast without reverting to parent chat
+    await ui.post('live.updated', buildSnap(1766121610000))
+    await ui.settled()
+    assert.deepEqual(readPanelState().liveExplicitAgentSelection, {
+      workspaceId: 'ws-same',
+      paneKey: 'pane-child'
+    })
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-child')
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+    assert.ok(ui.find({ text: 'Model: codex/gpt-5' }))
+
+    // 3) Survives manual Refresh without reverting to parent chat
+    const refreshBtns = ui.findAll({ type: 'Button', text: 'Refresh' })
+    await ui.press(refreshBtns[refreshBtns.length - 1]!)
+    await ui.settled()
+    assert.deepEqual(readPanelState().liveExplicitAgentSelection, {
+      workspaceId: 'ws-same',
+      paneKey: 'pane-child'
+    })
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-child')
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+
+    // 4) Clicking Auto-Follow (自动跟随 in ZH) restores parent-only default
+    await ui.press({ type: 'Button', text: '中文' })
+    assert.ok(ui.find({ type: 'Button', text: '自动跟随' }))
+    await ui.press({ type: 'Button', text: '自动跟随' })
+    await ui.settled()
+    assert.equal(readPanelState().liveExplicitAgentSelection, null)
+    assert.equal(readPanelState().liveChatPinned, false)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-parent')
+    assert.ok(ui.find({ type: 'Card', label: '最近有动静的聊天' }))
+    assert.equal(ui.find({ type: 'Button', text: '自动跟随' }), null)
+    await ui.press({ type: 'Button', text: 'EN' })
+
+    // 5) Click from Dispatched Tasks (second button) also selects child chat
+    const dispatchButtonsAgain = ui.findAll({ type: 'Button', text: 'Audit same-ws worker' })
+    assert.equal(dispatchButtonsAgain.length, 2)
+    await ui.press(dispatchButtonsAgain[1]!)
+    await ui.settled()
+    assert.deepEqual(readPanelState().liveExplicitAgentSelection, {
+      workspaceId: 'ws-same',
+      paneKey: 'pane-child'
+    })
+    assert.ok(ui.find({ type: 'Card', label: 'Selected Chat' }))
+    assert.ok(ui.find({ text: 'Model: codex/gpt-5' }))
+
+    // 6) When child agent disappears from workspace.agents, cleanly reverts to parent-only default
+    includeChildAgent = false
+    await ui.post('live.updated', buildSnap(1766121620000))
+    await ui.settled()
+    assert.equal(readPanelState().liveExplicitAgentSelection, null)
+    assert.equal(readPanelState().liveChatPinned, false)
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-parent')
+    assert.ok(ui.find({ type: 'Card', label: 'Most Recent Chat' }))
+    assert.ok(ui.find({ text: 'Model: antigravity/gemini-4-neon' }))
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.7 closed child worktree dispatch shows calm EN/ZH Target Workspace Closed notice without setting liveError or swapping project, and preserves fixed badge widths', async () => {
+  const focusCalls: LiveFocusTargetInput[] = []
+
+  const wsParent = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-parent',
+    repo: 'app-repo',
+    displayName: 'main',
+    path: '/tmp/app-repo',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-p1',
+        conversationName: 'Main Coordinator',
+        state: 'working'
+      })
+    ],
+    dispatches: [
+      {
+        dispatchId: 'disp-closed-wt',
+        taskId: 'task-closed-wt',
+        runId: null,
+        workspace: 'ws-closed-child',
+        workspaceRepo: 'app-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'antigravity/gemini-4-neon',
+        effort: 'high',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Closed subtask worktree',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: {
+          stage: 'build',
+          confidence: 'exact',
+          reason: 'build',
+          matchedModel: 'antigravity/gemini-4-neon'
+        }
+      }
+    ]
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-parent',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsParent],
+    hermesProcesses: [],
+    statusBarText: 'Live: app-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'app-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': () => liveSnap,
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': (input) => {
+        focusCalls.push(input)
+        return { ok: false, mode: 'none' as const, reason: 'workspace_closed' as const }
+      }
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+
+    // 1) Click closed child dispatch in EN -> neutral notice shown, liveError remains null, workspace not swapped
+    const closedSubtaskBtn = ui.find({ type: 'Button', text: 'ws-closed-child' })
+    assert.ok(closedSubtaskBtn)
+    await ui.press(closedSubtaskBtn)
+    await ui.settled()
+
+    const noticeEn = ui.find({ type: 'Callout', title: 'Target Workspace Closed' })
+    assert.ok(noticeEn)
+    assert.equal(noticeEn.props.tone, 'neutral')
+    assert.ok(ui.find({ text: 'This subtask worktree has already been cleaned up or closed.' }))
+    assert.equal(readPanelState().liveError, null)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-parent')
+    assert.ok(ui.find({ type: 'Card', label: 'main' }))
+    assert.equal(focusCalls.length, 1)
+    assert.equal(focusCalls[0]?.kind, 'dispatch')
+    assert.equal(focusCalls[0]?.workspaceId, 'ws-closed-child')
+
+    // Fixed EN badge column widths preserved across Active Subtasks (132px) and Dispatched Tasks (108px)
+    const liveTreeEn = findTabSubtree(ui.tree(), 'live')
+    const modelCardEn = findCardByTitle(liveTreeEn, 'Active Model')
+    const dispatchesCardEn = findCardByTitle(liveTreeEn, 'Dispatched Tasks (1)')
+    assert.equal(
+      findParentBoxOf(
+        modelCardEn,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '2. Build & Fix'
+      )?.props?.width,
+      132
+    )
+    assert.equal(
+      findParentBoxOf(
+        dispatchesCardEn,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === 'Running'
+      )?.props?.width,
+      108
+    )
+
+    // Manual Refresh clears the focus notice
+    const refreshBtns = ui.findAll({ type: 'Button', text: 'Refresh' })
+    await ui.press(refreshBtns[refreshBtns.length - 1]!)
+    await ui.settled()
+    assert.equal(readPanelState().liveFocusNotice, null)
+    assert.equal(ui.find({ type: 'Callout', title: 'Target Workspace Closed' }), null)
+
+    // 2) Switch to ZH, click closed dispatch from Dispatched Tasks -> calm ZH notice & fixed ZH column widths (92px / 80px)
+    await ui.press({ type: 'Button', text: '中文' })
+    await ui.press({ type: 'Button', text: 'Closed subtask worktree' })
+    await ui.settled()
+
+    const noticeZh = ui.find({ type: 'Callout', title: '目标工作区已关闭' })
+    assert.ok(noticeZh)
+    assert.equal(noticeZh.props.tone, 'neutral')
+    assert.ok(ui.find({ text: '该子任务工作区已清理或已关闭。' }))
+    assert.equal(readPanelState().liveError, null)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-parent')
+
+    const liveTreeZh = findTabSubtree(ui.tree(), 'live')
+    const modelCardZh = findCardByTitle(liveTreeZh, '正在用哪个模型')
+    const dispatchesCardZh = findCardByTitle(liveTreeZh, '派出去的任务（1）')
+    assert.equal(
+      findParentBoxOf(
+        modelCardZh,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '② 开发修复'
+      )?.props?.width,
+      92
+    )
+    assert.equal(
+      findParentBoxOf(
+        dispatchesCardZh,
+        (el) => el.type === 'Badge' && textOfTreeNode(el) === '进行中'
+      )?.props?.width,
+      80
+    )
+
+    // Clicking Current Project clears the focus notice
+    await ui.press({ type: 'Button', text: '当前项目' })
+    await ui.settled()
+    assert.equal(readPanelState().liveFocusNotice, null)
+
+    assert.deepEqual(ui.errors, [])
+    assert.deepEqual(ui.warnings, [])
+    assert.deepEqual(ui.refusals, [])
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('v2.4.7 cross-workspace dispatch drill-down in All Active and out-of-order focusTarget sequence guard', async () => {
+  const focusCalls: LiveFocusTargetInput[] = []
+  let resolveFirstFocus: ((res: { ok: boolean; mode: 'none'; reason: 'workspace_closed' }) => void) | null =
+    null
+  let firstStartedResolve: (() => void) | null = null
+  let secondStartedResolve: (() => void) | null = null
+  const firstStarted = new Promise<void>((resolve) => {
+    firstStartedResolve = resolve
+  })
+  const secondStarted = new Promise<void>((resolve) => {
+    secondStartedResolve = resolve
+  })
+  let callIndex = 0
+
+  const wsParent = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-main-all',
+    repo: 'app-repo',
+    displayName: 'main',
+    path: '/tmp/app-repo',
+    isFocused: true,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-main',
+        conversationName: 'Main Chat',
+        state: 'working'
+      })
+    ],
+    dispatches: [
+      {
+        dispatchId: 'disp-stale-closed',
+        taskId: 'task-stale-closed',
+        runId: null,
+        workspace: 'ws-stale-closed',
+        workspaceRepo: 'app-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'codex/gpt-5',
+        effort: 'high',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Slow closed subtask',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: { stage: 'review', confidence: 'exact', reason: 'review' }
+      },
+      {
+        dispatchId: 'disp-live-child-wt',
+        taskId: 'task-live-child-wt',
+        runId: null,
+        workspace: 'ws-child-live',
+        workspaceRepo: 'app-repo',
+        state: 'running',
+        stage: 'working',
+        liveness: 'live',
+        waitingOnHuman: null,
+        model: 'antigravity/gemini-4-neon',
+        effort: 'high',
+        modelSource: 'configured',
+        verdict: null,
+        subjectSnippet: 'Live child worktree task',
+        progressSnippet: null,
+        from: 'worker',
+        followUpOf: null,
+        stageAssessment: { stage: 'build', confidence: 'exact', reason: 'build' }
+      }
+    ]
+  })
+  const wsChildLive = makeLiveWorkspaceFixture({
+    worktreeId: 'ws-child-live',
+    repo: 'app-repo',
+    displayName: 'feat-live-child',
+    path: '/tmp/app-repo-child',
+    isFocused: false,
+    activeAgentCount: 1,
+    agents: [
+      makeLiveAgentFixture({
+        paneKey: 'pane-child-wt',
+        orcaSessionId: 'sess-child-wt',
+        terminalId: 'term-child-wt',
+        conversationName: 'Child WT Agent',
+        state: 'working',
+        linkedDispatchId: 'disp-live-child-wt'
+      })
+    ]
+  })
+
+  const liveSnap: LiveMonitorSnapshot = {
+    generatedAt: 1766121600000,
+    focusedWorkspaceId: 'ws-main-all',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    workspaces: [wsParent, wsChildLive],
+    hermesProcesses: [],
+    statusBarText: 'Live: app-repo',
+    statusBarTone: 'accent',
+    statusBarTooltip: 'app-repo',
+    pendingOpenLiveTab: true
+  }
+
+  const host = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global' }),
+      'live.get': (input) => ({ ...liveSnap, pinnedWorkspaceId: input?.pinnedWorkspaceId ?? null }),
+      'live.consumeOpenIntent': () => ({ openLive: false }),
+      'live.focusTarget': (input) => {
+        focusCalls.push(input)
+        callIndex += 1
+        if (callIndex === 1) {
+          firstStartedResolve?.()
+          return new Promise((resolve) => {
+            resolveFirstFocus = resolve
+          })
+        }
+        secondStartedResolve?.()
+        return { ok: true, mode: 'terminal' as const }
+      }
+    }
+  })
+
+  const ui = await mount(panel, { host })
+  try {
+    await ui.settled()
+    await ui.press({ type: 'Button', text: 'All Active' })
+    await ui.settled()
+
+    // Trigger slow focus request #1 (closed), then immediately trigger focus request #2 (live child worktree)
+    const p1 = ui.press({ type: 'Button', text: 'Slow closed subtask' })
+    await firstStarted
+    const p2 = ui.press({ type: 'Button', text: 'Live child worktree task' })
+    await secondStarted
+
+    // Request #2 drilled into ws-child-live synchronously
+    assert.equal(readPanelState().liveInspectingAllProject, true)
+    assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-child-live')
+    assert.equal(readPanelState().liveSelectedPaneKey, 'pane-child-wt')
+    assert.deepEqual(focusCalls[1], {
+      kind: 'dispatch',
+      workspaceId: 'ws-child-live',
+      workspacePath: '/tmp/app-repo-child',
+      paneKey: 'pane-child-wt',
+      orcaSessionId: 'sess-child-wt',
+      terminalId: 'term-child-wt',
+      dispatchId: 'disp-live-child-wt'
+    })
+
+    // Now stale request #1 resolves late with workspace_closed -> MUST be ignored by sequence guard!
+    resolveFirstFocus!({ ok: false, mode: 'none', reason: 'workspace_closed' })
+    await Promise.all([p1, p2])
+    await ui.settled()
+    assert.equal(readPanelState().liveFocusNotice, null)
+    assert.equal(ui.find({ type: 'Callout', title: 'Target Workspace Closed' }), null)
 
     assert.deepEqual(ui.errors, [])
     assert.deepEqual(ui.warnings, [])

@@ -14,6 +14,7 @@ import {
   Spinner,
   Stack,
   Text,
+  read,
   type OrcaNode,
   type Tone
 } from 'orca'
@@ -37,12 +38,15 @@ import { pickText, type StageId, type UiLocale } from '../types'
 import {
   handleLiveBackToAllProjects,
   handleLiveScopeChange,
+  handleLiveSelectDispatch,
   handleLiveSelectPane,
   handleLiveSelectWorkspace,
   handleLiveUnpinChat,
   loadLiveSnapshot
 } from './actions-helpers'
 import {
+  liveExplicitAgentSelectionAtom,
+  liveFocusNoticeAtom,
   pickMostRecentActiveAgent,
   resolveVisibleWorkspaceAgents,
   type LiveScope
@@ -275,8 +279,19 @@ function resolveDisplayedWorkspace(
 
 function resolveSelectedAgent(
   visibleAgents: readonly LiveAgentSession[],
-  selectedPaneKey: string | null
+  selectedPaneKey: string | null,
+  allAgents: readonly LiveAgentSession[] = visibleAgents,
+  explicitSelection: { workspaceId: string; paneKey: string } | null = null,
+  workspaceId: string | null = null
 ): LiveAgentSession | null {
+  if (
+    explicitSelection &&
+    workspaceId !== null &&
+    explicitSelection.workspaceId === workspaceId
+  ) {
+    const explicitAgent = allAgents.find((a) => a.paneKey === explicitSelection.paneKey)
+    if (explicitAgent) return explicitAgent
+  }
   if (visibleAgents.length === 0) return null
   if (selectedPaneKey) {
     const picked = visibleAgents.find((a) => a.paneKey === selectedPaneKey)
@@ -449,7 +464,7 @@ function renderCurrentChatCard(
       }
     >
       <Stack gap="xs">
-        {visibleAgents.length > 1 ? (
+        {visibleAgents.length >= 1 ? (
           <Row gap="xs" wrap={true} align="center">
             {visibleAgents.map((agent, idx) => {
               const isSelected = agent.paneKey === selected.paneKey
@@ -461,13 +476,13 @@ function renderCurrentChatCard(
                   variant={isSelected ? 'solid' : 'outline'}
                   tone={isSelected ? 'accent' : 'neutral'}
                   tooltip={tabInfo.fullTitle}
-                  onPress={() => handleLiveSelectPane(agent.paneKey)}
+                  onPress={() => handleLiveSelectPane(agent.paneKey, workspace.worktreeId)}
                 >
                   {tabInfo.label}
                 </Button>
               )
             })}
-            {chatPinned ? (
+            {chatPinned && visibleAgents.length > 1 ? (
               <Button
                 size="xs"
                 variant="ghost"
@@ -741,9 +756,10 @@ function formatDispatchTitle(
 function formatChildTaskLabel(
   item: LiveDispatchRecord,
   allWorkspaces: readonly LiveWorkspaceView[],
-  locale: UiLocale
+  locale: UiLocale,
+  parentWorkspace?: LiveWorkspaceView
 ): string {
-  if (item.workspace) {
+  if (item.workspace && item.workspace !== parentWorkspace?.worktreeId) {
     const matchedWs = allWorkspaces.find((w) => w.worktreeId === item.workspace)
     if (matchedWs?.displayName.trim()) {
       return matchedWs.displayName.trim()
@@ -776,8 +792,21 @@ function formatChildTaskLabel(
       if (cleaned) return cleaned
     }
   }
+  const linkedAgent =
+    parentWorkspace?.agents.find((a) => a.linkedDispatchId === item.dispatchId) ?? null
+  const linkedConvName = linkedAgent?.conversationName?.trim() ?? ''
+  if (linkedConvName) {
+    const wsNameLower = parentWorkspace?.displayName.trim().toLowerCase() ?? ''
+    if (!wsNameLower || linkedConvName.toLowerCase() !== wsNameLower) {
+      const safe = redactSensitiveText(linkedConvName, 120)
+      if (safe) {
+        const cleaned = cleanChatTitle(safe)
+        if (cleaned) return cleaned
+      }
+    }
+  }
   return (
-    formatDispatchAgentLabel(item, null, locale) ??
+    formatDispatchAgentLabel(item, linkedAgent, locale) ??
     pickText(locale, 'Unnamed Subtask', '未命名子任务')
   )
 }
@@ -824,13 +853,13 @@ function renderModelCard(
     linkedDispatch?.stageAssessment.stage ??
     workspace.activeStageAssessment.stage ??
     null
-  const liveChildDispatches = workspace.dispatches.filter(
-    (d) =>
-      d.workspace !== null &&
-      d.workspace !== workspace.worktreeId &&
-      d.dispatchId !== selected?.linkedDispatchId &&
-      isLiveChildDispatch(d)
-  )
+  const liveChildDispatches = workspace.dispatches.filter((d) => {
+    if (!isLiveChildDispatch(d)) return false
+    if (d.dispatchId === selected?.linkedDispatchId) return false
+    if (d.workspace !== null && d.workspace !== workspace.worktreeId) return true
+    const linked = workspace.agents.find((a) => a.linkedDispatchId === d.dispatchId)
+    return linked?.isChild === true
+  })
   const latestDispatchModel =
     !selected && liveChildDispatches.length === 0
       ? workspace.dispatches[0]?.model?.trim() || null
@@ -915,7 +944,7 @@ function renderModelCard(
               )}
             </Text>
             {liveChildDispatches.slice(0, 8).map((item, idx) => {
-              const childLabel = formatChildTaskLabel(item, allWorkspaces, locale)
+              const childLabel = formatChildTaskLabel(item, allWorkspaces, locale, workspace)
               const rawChildModel =
                 item.stageAssessment.matchedModel?.trim() || item.model?.trim() || null
               const shortChildModel = rawChildModel ? formatShortModelName(rawChildModel) : null
@@ -936,10 +965,18 @@ function renderModelCard(
                   {idx > 0 ? <Separator /> : null}
                   <Stack gap="none">
                     <Row justify="between" align="center" gap="xs">
-                      <Box grow={true} minWidth={0}>
-                        <Text size="xs" weight="semibold">
+                      <Box grow={true} minWidth={0} align="start">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          tone="neutral"
+                          tooltip={childLabel}
+                          onPress={() =>
+                            handleLiveSelectDispatch(item.dispatchId, workspace.worktreeId)
+                          }
+                        >
                           {childLabel}
-                        </Text>
+                        </Button>
                       </Box>
                       <Box width={stageColWidth} shrink={false} align="end">
                         <Badge tone="accent">{stageLabel}</Badge>
@@ -972,6 +1009,7 @@ function renderDispatchesCard(
   dispatches: readonly LiveDispatchRecord[],
   agents: readonly LiveAgentSession[],
   workspaceDisplayName: string | null | undefined,
+  workspaceWorktreeId: string,
   locale: UiLocale
 ): OrcaNode {
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
@@ -1024,10 +1062,18 @@ function renderDispatchesCard(
                 {idx > 0 ? <Separator /> : null}
                 <Stack gap="none">
                   <Row justify="between" align="center" gap="xs">
-                    <Box grow={true} minWidth={0}>
-                      <Text size="xs" weight="semibold">
+                    <Box grow={true} minWidth={0} align="start">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        tone="neutral"
+                        tooltip={titleText}
+                        onPress={() =>
+                          handleLiveSelectDispatch(item.dispatchId, workspaceWorktreeId)
+                        }
+                      >
                         {titleText}
-                      </Text>
+                      </Button>
                     </Box>
                     <Box width={statusColWidth} shrink={false} align="end">
                       <Badge tone={statusTone}>{statusText}</Badge>
@@ -1239,6 +1285,7 @@ function renderWorkspaceDetailsStack(params: {
         displayedWorkspace.dispatches,
         displayedWorkspace.agents,
         displayedWorkspace.displayName,
+        displayedWorkspace.worktreeId,
         locale
       )}
       {scope === 'all' ? renderHermesProcessesCard(snapshot.hermesProcesses, locale) : null}
@@ -1256,6 +1303,8 @@ export function renderLiveTab(params: {
   inspectingAllProject?: boolean
   loading: boolean
   error: string | null
+  focusNotice?: string | null
+  explicitAgentSelection?: { workspaceId: string; paneKey: string } | null
 }): OrcaNode {
   const {
     snapshot,
@@ -1268,13 +1317,28 @@ export function renderLiveTab(params: {
     loading,
     error
   } = params
+  const effectiveFocusNotice =
+    params.focusNotice !== undefined ? params.focusNotice : read(liveFocusNoticeAtom)
+  const effectiveExplicitSelection =
+    params.explicitAgentSelection !== undefined
+      ? params.explicitAgentSelection
+      : read(liveExplicitAgentSelectionAtom)
   const isInspectingAll = scope === 'all' && inspectingAllProject === true
   const displayedWorkspace = snapshot
     ? resolveDisplayedWorkspace(snapshot, scope, selectedWorkspaceId, isInspectingAll)
     : null
-  const visibleAgents = resolveVisibleWorkspaceAgents(displayedWorkspace)
+  const visibleAgents = resolveVisibleWorkspaceAgents(
+    displayedWorkspace,
+    effectiveExplicitSelection
+  )
   const selectedAgent = displayedWorkspace
-    ? resolveSelectedAgent(visibleAgents, selectedPaneKey)
+    ? resolveSelectedAgent(
+        visibleAgents,
+        selectedPaneKey,
+        displayedWorkspace.agents,
+        effectiveExplicitSelection,
+        displayedWorkspace.worktreeId
+      )
     : null
 
   return (
@@ -1330,6 +1394,16 @@ export function renderLiveTab(params: {
           icon="warning"
         >
           <Text size="xs">{error}</Text>
+        </Callout>
+      ) : null}
+
+      {effectiveFocusNotice ? (
+        <Callout
+          tone="neutral"
+          title={pickText(locale, 'Target Workspace Closed', '目标工作区已关闭')}
+          icon="info"
+        >
+          <Text size="xs">{effectiveFocusNotice}</Text>
         </Callout>
       ) : null}
 

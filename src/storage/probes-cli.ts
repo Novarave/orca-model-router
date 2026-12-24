@@ -123,11 +123,16 @@ export function createSingleFlightCache<T>(
 }
 
 let customCliModelsRunnerForTest: (() => Promise<string>) | null = null
+let cachedOrcaCliBinary: { envKey: string; resolved: string } | null = null
 
 export function findOrcaCliBinary(): string {
-  const envBin = process.env.ORCA_CLI_COMMAND?.trim()
-  if (envBin) {
-    return envBin
+  const envKey = process.env.ORCA_CLI_COMMAND?.trim() ?? ''
+  if (cachedOrcaCliBinary !== null && cachedOrcaCliBinary.envKey === envKey) {
+    return cachedOrcaCliBinary.resolved
+  }
+  if (envKey) {
+    cachedOrcaCliBinary = { envKey, resolved: envKey }
+    return envKey
   }
 
   const candidates: string[] = []
@@ -142,12 +147,15 @@ export function findOrcaCliBinary(): string {
     '/usr/local/bin/orca'
   )
 
+  let resolved = 'orca'
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      return candidate
+      resolved = candidate
+      break
     }
   }
-  return 'orca'
+  cachedOrcaCliBinary = { envKey, resolved }
+  return resolved
 }
 
 export function shouldSkipCliDiscovery(options?: { skipCliDiscovery?: boolean }): boolean {
@@ -327,16 +335,13 @@ const cliModelsCache = createSingleFlightCache<ModelOption[]>(
 )
 
 export function clearCliModelsOnlyCache(): void {
+  cachedOrcaCliBinary = null
   cliModelsCache.clear()
 }
 
 export function setCliModelsRunnerForTest(runner: (() => Promise<string>) | null): void {
   customCliModelsRunnerForTest = runner
   cliModelsCache.clear()
-}
-
-export function hasCliModelsCache(): boolean {
-  return cliModelsCache.peek() !== null
 }
 
 export function peekCliModelsCache(
@@ -365,13 +370,4 @@ export async function discoverCliModelsSnapshot(options?: {
     forceRefresh: options?.forceRefresh,
     now: options?.now
   })
-}
-
-export async function ensureCliModelsDiscovered(options?: {
-  forceRefresh?: boolean
-  skipCliDiscovery?: boolean
-  now?: number
-}): Promise<boolean> {
-  const models = await discoverCliModelsSnapshot(options)
-  return models.length > 0
 }

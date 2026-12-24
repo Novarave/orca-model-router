@@ -3,7 +3,25 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, test } from 'orca/testing'
+import {
+  clearLiveCollectorCache,
+  collectLiveMonitorSnapshot,
+  loadStageDispatchRuns,
+  type LiveCommandRunner
+} from './live/collector'
+import {
+  clearHermesSessionCache,
+  loadHermesSessionModels,
+  scratchDirHashForOrcaSessionId
+} from './live/hermes-sessions'
+import {
+  clearOrcaDbCache,
+  computeSqliteFileFingerprint,
+  loadOrcaSessionModels,
+  loadOrcaTaskTitles
+} from './live/orca-db'
 import {
   AGY_STALE_THRESHOLD_MS,
   AUTO_QUOTA_SYNC_INTERVAL_MS,
@@ -23,11 +41,14 @@ import {
   MANAGED_BLOCK_START,
   ModelRouterError,
   clearAccountQuotaCache,
+  clearCliModelsCache,
+  clearCliModelsOnlyCache,
   collectAccountQuotas,
   collectDiagnostics,
   createSingleFlightCache,
   discoverHermesConfigModels,
   extractReferencedOrcaProviders,
+  findOrcaCliBinary,
   hasStrictSignedBlock,
   inspectMarkers,
   normalizeRoutingInput,
@@ -43,6 +64,8 @@ import {
   setAccountQuotaRunnerForTest,
   setAgyUsageRunnerForTest,
   setBeforeBackupPublishHookForTest,
+  setCliModelsRunnerForTest,
+  setHermesCliRunnerForTest,
   syncToDisk,
   upsertManagedBlock,
   validateStoredConfig,
@@ -2736,4 +2759,438 @@ print("PY_ESCALATION_HELPER_OK")
   } finally {
     fs.rmSync(td, { recursive: true, force: true })
   }
+})
+
+test('v2.4.7 collectDiagnostics runs hermes health, account quotas, and CLI model discovery concurrently', async () => {
+  await withTempHome(async (homeDir) => {
+    const config = makeSampleConfig('en')
+    const events: string[] = []
+    let activeCount = 0
+    let maxConcurrent = 0
+
+    const runDelayed = async <T>(name: string, delayMs: number, result: T): Promise<T> => {
+      activeCount += 1
+      if (activeCount > maxConcurrent) maxConcurrent = activeCount
+      events.push(`start:${name}`)
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      events.push(`end:${name}`)
+      activeCount -= 1
+      return result
+    }
+
+    clearCliModelsCache()
+    setHermesCliRunnerForTest(async () =>
+      runDelayed('hermes', 45, { stdout: 'provider-a\n  #1 ok\n' })
+    )
+    setAccountQuotaRunnerForTest(async () =>
+      runDelayed(
+        'quotas',
+        45,
+        JSON.stringify({
+          ok: true,
+          result: {
+            rateLimits: {
+              codex: {
+                status: 'ok',
+                session: { usedPercent: 10, windowMinutes: 300 }
+              }
+            }
+          }
+        })
+      )
+    )
+    setCliModelsRunnerForTest(async () =>
+      runDelayed(
+        'models',
+        45,
+        JSON.stringify({
+          ok: true,
+          result: [{ agent: 'codex', models: [{ id: 'gpt-5', efforts: ['low', 'medium', 'high'] }] }]
+        })
+      )
+    )
+
+    try {
+      const diag = await collectDiagnostics(config, {
+        homeDir,
+        forceRefresh: true,
+        now: 1_766_121_600_000
+      })
+      assert.equal(maxConcurrent, 3, `expected all 3 probes concurrent, got maxConcurrent=${maxConcurrent} (${events.join(', ')})`)
+      assert.ok(diag.discoveredModels.some((m) => m.value === 'codex/gpt-5'))
+      assert.equal(diag.hermesAccounts.length, 1)
+      assert.equal(diag.accountQuotas?.fetchState, 'ok')
+    } finally {
+      setHermesCliRunnerForTest(null)
+      setAccountQuotaRunnerForTest(null)
+      setCliModelsRunnerForTest(null)
+      clearCliModelsCache()
+    }
+  })
+})
+
+test('v2.4.7 findOrcaCliBinary memoizes by ORCA_CLI_COMMAND and clears on cache reset', () => {
+  const prevEnv = process.env.ORCA_CLI_COMMAND
+  try {
+    clearCliModelsOnlyCache()
+    process.env.ORCA_CLI_COMMAND = '/custom/bin/orca-one'
+    assert.equal(findOrcaCliBinary(), '/custom/bin/orca-one')
+    assert.equal(findOrcaCliBinary(), '/custom/bin/orca-one')
+
+    process.env.ORCA_CLI_COMMAND = '/custom/bin/orca-two'
+    assert.equal(findOrcaCliBinary(), '/custom/bin/orca-two')
+
+    clearCliModelsOnlyCache()
+    delete process.env.ORCA_CLI_COMMAND
+    const fallback = findOrcaCliBinary()
+    assert.ok(typeof fallback === 'string' && fallback.length > 0)
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.ORCA_CLI_COMMAND
+    } else {
+      process.env.ORCA_CLI_COMMAND = prevEnv
+    }
+    clearCliModelsOnlyCache()
+  }
+})
+
+test('v2.4.7 orca-db fingerprint memoization caches hits/misses until DB mtime/size or WAL changes', async () => {
+  await withTempHome(async (homeDir) => {
+    clearOrcaDbCache()
+    const sessionDbPath = path.join(homeDir, 'agent-session-domain.db')
+    const orchDbPath = path.join(homeDir, 'orchestration.db')
+
+    const sdb = new DatabaseSync(sessionDbPath)
+    sdb.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)')
+    sdb
+      .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      .run(
+        '11111111-2222-4333-8444-555555555555',
+        JSON.stringify({ provider: 'codex', options: { model: 'gpt-5', effort: 'high' } })
+      )
+    sdb.close()
+
+    const odb = new DatabaseSync(orchDbPath)
+    odb.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT)')
+    odb
+      .prepare('INSERT INTO tasks (id, task_title, display_name) VALUES (?, ?, ?)')
+      .run('task_cache_1', 'TitleAlpha', 'FallbackAlpha')
+    odb.close()
+
+    try {
+      const fixedTime = new Date(1_766_121_600_000)
+      fs.utimesSync(sessionDbPath, fixedTime, fixedTime)
+      fs.utimesSync(orchDbPath, fixedTime, fixedTime)
+      const origSStat = fs.statSync(sessionDbPath)
+      const origOStat = fs.statSync(orchDbPath)
+      assert.ok(computeSqliteFileFingerprint(sessionDbPath))
+
+      // 1. Initial read populates cache (including miss for unknown ID)
+      const firstSessions = await loadOrcaSessionModels(sessionDbPath, [
+        'orca_session_id:11111111-2222-4333-8444-555555555555',
+        'orca_session_id:99999999-2222-4333-8444-555555555555'
+      ])
+      assert.equal(
+        firstSessions.get('orca_session_id:11111111-2222-4333-8444-555555555555')?.model,
+        'gpt-5'
+      )
+      assert.equal(
+        firstSessions.has('orca_session_id:99999999-2222-4333-8444-555555555555'),
+        false
+      )
+
+      const firstTitles = await loadOrcaTaskTitles(orchDbPath, ['task_cache_1', 'task_missing'])
+      assert.equal(firstTitles.get('task_cache_1'), 'TitleAlpha')
+      assert.equal(firstTitles.has('task_missing'), false)
+
+      // 2. Mutate same-length values in-place & restore exact mtimeMs (same size + same mtimeMs -> cache hit, no DB read)
+      const sdb2 = new DatabaseSync(sessionDbPath)
+      sdb2
+        .prepare('UPDATE agent_session_records SET record_json = ? WHERE session_id = ?')
+        .run(
+          JSON.stringify({ provider: 'codex', options: { model: 'gpt-6', effort: 'high' } }),
+          '11111111-2222-4333-8444-555555555555'
+        )
+      sdb2.close()
+      fs.utimesSync(sessionDbPath, fixedTime, fixedTime)
+
+      const odb2 = new DatabaseSync(orchDbPath)
+      odb2
+        .prepare('UPDATE tasks SET task_title = ? WHERE id = ?')
+        .run('TitleBravo', 'task_cache_1')
+      odb2.close()
+      fs.utimesSync(orchDbPath, fixedTime, fixedTime)
+
+      assert.equal(fs.statSync(sessionDbPath).size, origSStat.size)
+      assert.equal(fs.statSync(orchDbPath).size, origOStat.size)
+
+      const cachedSessions = await loadOrcaSessionModels(sessionDbPath, [
+        'orca_session_id:11111111-2222-4333-8444-555555555555'
+      ])
+      assert.equal(
+        cachedSessions.get('orca_session_id:11111111-2222-4333-8444-555555555555')?.model,
+        'gpt-5',
+        'unchanged (mtimeMs, size) must serve cached session model without re-reading SQLite'
+      )
+
+      const cachedTitles = await loadOrcaTaskTitles(orchDbPath, ['task_cache_1'])
+      assert.equal(
+        cachedTitles.get('task_cache_1'),
+        'TitleAlpha',
+        'unchanged (mtimeMs, size) must serve cached task title without re-reading SQLite'
+      )
+
+      // 3. Bump mtimeMs -> immediate cache invalidation
+      const bumpedTime = new Date(origSStat.mtimeMs + 3_000)
+      fs.utimesSync(sessionDbPath, bumpedTime, bumpedTime)
+      fs.utimesSync(orchDbPath, bumpedTime, bumpedTime)
+
+      const refreshedSessions = await loadOrcaSessionModels(sessionDbPath, [
+        'orca_session_id:11111111-2222-4333-8444-555555555555'
+      ])
+      assert.equal(
+        refreshedSessions.get('orca_session_id:11111111-2222-4333-8444-555555555555')?.model,
+        'gpt-6'
+      )
+
+      const refreshedTitles = await loadOrcaTaskTitles(orchDbPath, ['task_cache_1'])
+      assert.equal(refreshedTitles.get('task_cache_1'), 'TitleBravo')
+
+      // 4. WAL file creation/change also invalidates fingerprint immediately
+      const walBefore = computeSqliteFileFingerprint(sessionDbPath)
+      fs.writeFileSync(`${sessionDbPath}-wal`, Buffer.alloc(16, 1))
+      const walAfter = computeSqliteFileFingerprint(sessionDbPath)
+      assert.notEqual(walBefore, walAfter)
+    } finally {
+      clearOrcaDbCache()
+    }
+  })
+})
+
+test('v2.4.7 hermes-sessions fingerprint memoization returns cached map and invalidates on state.db or session file change', async () => {
+  await withTempHome(async (homeDir) => {
+    clearHermesSessionCache()
+    const hermesHome = path.join(homeDir, '.hermes')
+    const sessionsDir = path.join(hermesHome, 'orca-sessions')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+
+    const orcaId = 'orca_session_id:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const scratchHash = scratchDirHashForOrcaSessionId(orcaId)
+    const sessionJsonPath = path.join(sessionsDir, 'hermes_s1.json')
+    fs.writeFileSync(
+      sessionJsonPath,
+      JSON.stringify({ ORCA_CHAT_SCRATCH_DIR: `/tmp/scratch/${scratchHash}` }),
+      'utf8'
+    )
+
+    const stateDbPath = path.join(hermesHome, 'state.db')
+    const db = new DatabaseSync(stateDbPath)
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, prompt_cache_clock TEXT)')
+    db.prepare('INSERT INTO sessions (id, model, prompt_cache_clock) VALUES (?, ?, ?)').run(
+      'hermes_s1',
+      'model-alpha',
+      ''
+    )
+    db.close()
+
+    try {
+      const fixedTime = new Date(1_766_121_600_000)
+      fs.utimesSync(stateDbPath, fixedTime, fixedTime)
+      const origDbStat = fs.statSync(stateDbPath)
+      const first = await loadHermesSessionModels({ homeDir: hermesHome })
+      assert.equal(first.get(scratchHash), 'model-alpha')
+
+      // Mutate same-length model in-place & restore exact mtimeMs -> must return cached map without re-reading DB
+      const db2 = new DatabaseSync(stateDbPath)
+      db2.prepare('UPDATE sessions SET model = ? WHERE id = ?').run('model-bravo', 'hermes_s1')
+      db2.close()
+      fs.utimesSync(stateDbPath, fixedTime, fixedTime)
+      assert.equal(fs.statSync(stateDbPath).size, origDbStat.size)
+
+      const cached = await loadHermesSessionModels({ homeDir: hermesHome })
+      assert.equal(cached, first, 'unchanged fingerprint should return the exact cached ReadonlyMap')
+      assert.equal(cached.get(scratchHash), 'model-alpha')
+
+      // Bump state.db mtime -> invalidates immediately
+      const bumpedTime = new Date(origDbStat.mtimeMs + 3_000)
+      fs.utimesSync(stateDbPath, bumpedTime, bumpedTime)
+      const afterDbChange = await loadHermesSessionModels({ homeDir: hermesHome })
+      assert.equal(afterDbChange.get(scratchHash), 'model-bravo')
+
+      // Updating session JSON file -> invalidates immediately
+      const orcaId2 = 'orca_session_id:11111111-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+      const scratchHash2 = scratchDirHashForOrcaSessionId(orcaId2)
+      fs.writeFileSync(
+        sessionJsonPath,
+        JSON.stringify({ ORCA_CHAT_SCRATCH_DIR: `/tmp/scratch/${scratchHash2}`, v: 2 }),
+        'utf8'
+      )
+      const afterFileChange = await loadHermesSessionModels({ homeDir: hermesHome })
+      assert.equal(afterFileChange.get(scratchHash2), 'model-bravo')
+      assert.equal(afterFileChange.has(scratchHash), false)
+    } finally {
+      clearHermesSessionCache()
+    }
+  })
+})
+
+test('v2.4.7 collector extracts terminalId, indexes dispatches in order, and caches loadStageDispatchRuns', async () => {
+  await withTempHome(async (homeDir) => {
+    clearLiveCollectorCache()
+    const runsDir = path.join(homeDir, 'stage-runs')
+    fs.mkdirSync(runsDir, { recursive: true })
+
+    const runFile = path.join(runsDir, 'run1.json')
+    const nowMs = 1_766_121_600_000
+    fs.writeFileSync(
+      runFile,
+      JSON.stringify({
+        runId: 'r1',
+        stage: 'build',
+        repo: 'alpha',
+        status: 'running',
+        startedAt: nowMs - 1000,
+        updatedAt: nowMs - 500,
+        usedModel: 'codex/gpt-5'
+      }),
+      'utf8'
+    )
+    const fixedTime = new Date(1_766_121_600_000)
+    fs.utimesSync(runFile, fixedTime, fixedTime)
+    const origRunStat = fs.statSync(runFile)
+    const runs1 = loadStageDispatchRuns(nowMs, runsDir)
+    assert.equal(runs1.length, 1)
+    assert.equal(runs1[0]?.usedModel, 'codex/gpt-5')
+
+    // Same size & restored mtime -> served from file cache
+    fs.writeFileSync(
+      runFile,
+      JSON.stringify({
+        runId: 'r1',
+        stage: 'build',
+        repo: 'alpha',
+        status: 'running',
+        startedAt: nowMs - 1000,
+        updatedAt: nowMs - 500,
+        usedModel: 'codex/gpt-6'
+      }),
+      'utf8'
+    )
+    fs.utimesSync(runFile, fixedTime, fixedTime)
+    const runsCached = loadStageDispatchRuns(nowMs, runsDir)
+    assert.equal(runsCached[0]?.usedModel, 'codex/gpt-5')
+
+    // Bump mtime -> invalidates immediately
+    const bumped = new Date(origRunStat.mtimeMs + 2000)
+    fs.utimesSync(runFile, bumped, bumped)
+    const runsRefreshed = loadStageDispatchRuns(nowMs, runsDir)
+    assert.equal(runsRefreshed[0]?.usedModel, 'codex/gpt-6')
+
+    // Verify terminalId extraction + indexed workspace dispatch order preservation
+    const runner: LiveCommandRunner = {
+      async exec(bin, args) {
+        if (bin === 'ps') {
+          return { stdout: 'PID ELAPSED COMMAND\n100 00:05 /usr/bin/node server.js\n' }
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    worktreeId: 'repoA::/tmp/repoA',
+                    repoId: 'repoA',
+                    repo: 'repoA',
+                    displayName: 'repoA',
+                    path: '/tmp/repoA',
+                    branch: 'main',
+                    status: 'working',
+                    isActive: true,
+                    isMainWorktree: true,
+                    childWorktreeIds: ['repoA::/tmp/repoA-child'],
+                    agents: [
+                      {
+                        paneKey: 'pane-1',
+                        orcaSessionId: 'orca_session_id:aaaa',
+                        terminalId: 'term_abc123',
+                        agentType: 'codex',
+                        state: 'working',
+                        updatedAt: nowMs - 5000
+                      }
+                    ]
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                workers: [
+                  {
+                    dispatchId: 'ctx_1',
+                    taskId: 'task_1',
+                    state: 'working',
+                    liveness: 'live',
+                    agent: 'codex/gpt-5',
+                    workspace: 'repoA::/tmp/repoA-orphan'
+                  },
+                  {
+                    dispatchId: 'ctx_2',
+                    taskId: 'task_2',
+                    state: 'working',
+                    liveness: 'live',
+                    agent: 'codex/gpt-5',
+                    workspace: 'repoA::/tmp/repoA'
+                  },
+                  {
+                    dispatchId: 'ctx_3',
+                    taskId: 'task_3',
+                    state: 'working',
+                    liveness: 'live',
+                    agent: 'codex/gpt-5',
+                    workspace: 'repoA::/tmp/repoA-child'
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const idx = args.indexOf('--dispatch')
+          const dispatchId = idx >= 0 ? args[idx + 1] : 'ctx_1'
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { dispatchId, state: 'working', liveness: 'live' }
+            })
+          }
+        }
+        return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+      }
+    }
+
+    const snap = await collectLiveMonitorSnapshot({
+      runner,
+      orcaBin: 'orca',
+      nowMs,
+      stageRunsDir: runsDir
+    })
+    assert.equal(snap.workspaces.length, 1)
+    const ws = snap.workspaces[0]!
+    assert.equal(
+      (ws.agents[0] as unknown as { terminalId?: string })?.terminalId,
+      'term_abc123'
+    )
+    assert.deepEqual(
+      ws.dispatches.map((d) => d.dispatchId),
+      ['ctx_1', 'ctx_2', 'ctx_3']
+    )
+    assert.equal(snap.hermesProcesses.length, 0)
+    clearLiveCollectorCache()
+  })
 })

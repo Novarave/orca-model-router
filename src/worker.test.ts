@@ -19,8 +19,13 @@ import { setCodexUsageRunnerForTest } from './storage/probes-accounts'
 import { createEmptyConfig, type RouterSnapshot } from './types'
 import * as worker from './worker'
 import {
+  canRunLiveFocusCli,
   computeIdleSnapshotKey,
   createLiveMonitorController,
+  getLiveStagesDiskReadCountForTest,
+  readCurrentStagesAndLocale,
+  resetLiveStagesCacheForTest,
+  setLiveFocusCliRunnerForTest,
   setLiveNowForTest,
   snapshotHasActiveWork
 } from './worker/live-service'
@@ -41,6 +46,8 @@ function createIsolatedEnv(): { homeDir: string; cleanup: () => void } {
       worker.setWatcherFactoryForTest(null)
       worker.setDiagnosticsCollectorForTest(null)
       worker.setLiveCommandRunnerForTest(null)
+      setLiveFocusCliRunnerForTest(null)
+      resetLiveStagesCacheForTest()
       setLiveNowForTest(null)
       setAccountQuotaRunnerForTest(null)
       setCodexUsageRunnerForTest(null)
@@ -1756,5 +1763,601 @@ test('v2.4.6 R2 P1-2: handleLiveGet retries consecutive focus switches (A -> B -
       await deactivateRuntime()
       env.cleanup()
     }
+  }
+})
+
+function createFocusMockOrca(options: {
+  methods?: string[]
+  onAgentsList?: (params?: { workspaceId?: string }) => Promise<{
+    agents: Array<{
+      terminalId: string | null
+      title: string | null
+      agent: string | null
+      state: 'working' | 'blocked' | 'waiting' | 'done'
+      stateStartedAt: number
+      sessionId?: string | null
+    }>
+  }>
+  onTerminalFocus?: (params: { terminalId: string }) => Promise<{ focused: boolean }>
+  onWorkspaceOpen?: (params: { workspaceId: string }) => Promise<{ opened: true }>
+  onWorkspaceList?: () => Promise<{
+    workspaces: Array<{ id: string; path: string; kind: 'worktree' | 'folder'; name: string; branch: string | null; hostId: string | null }>
+    truncated: boolean
+  }>
+}): {
+  orca: OrcaWorkerApi
+  calls: Array<{ method: string; params: unknown }>
+} {
+  const allowed = new Set(options.methods ?? [])
+  const calls: Array<{ method: string; params: unknown }> = []
+
+  const orca = {
+    grantedCapabilities: [
+      'storage:own',
+      'notifications:show',
+      'workspace:read',
+      'workspace:write',
+      'agent:read'
+    ],
+    log: () => undefined,
+    host: {
+      has: (method: string) => allowed.has(method),
+      call: async (method: string, params?: unknown) => {
+        calls.push({ method, params })
+        if (method === 'agents.list' && options.onAgentsList) {
+          return options.onAgentsList(params as { workspaceId?: string } | undefined)
+        }
+        if (method === 'terminal.focus' && options.onTerminalFocus) {
+          return options.onTerminalFocus(params as { terminalId: string })
+        }
+        if (method === 'workspace.open' && options.onWorkspaceOpen) {
+          return options.onWorkspaceOpen(params as { workspaceId: string })
+        }
+        if (method === 'workspace.list' && options.onWorkspaceList) {
+          return options.onWorkspaceList()
+        }
+        throw Object.assign(new Error(`unexpected host call: ${method}`), {
+          code: 'unknown_method'
+        })
+      }
+    },
+    events: {
+      on: (): Disposable => ({ dispose: () => undefined })
+    },
+    panels: {
+      post: () => undefined
+    }
+  } as unknown as OrcaWorkerApi
+
+  return { orca, calls }
+}
+
+test('v2.4.7 live.focusTarget: terminal.focus direct hit, term_ paneKey, and agents.list (orcaSessionId -> terminalId) resolution', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  const harness = createFocusMockOrca({
+    methods: ['agents.list', 'terminal.focus', 'workspace.open'],
+    onAgentsList: async () => ({
+      agents: [
+        {
+          terminalId: 'term_from_agents_list',
+          title: 'Main Chat',
+          agent: 'antigravity',
+          state: 'working',
+          stateStartedAt: Date.now(),
+          sessionId: 'sess-target-1'
+        }
+      ]
+    }),
+    onTerminalFocus: async ({ terminalId }) => ({
+      focused:
+        terminalId === 'term_direct_1' ||
+        terminalId === 'term_from_pane' ||
+        terminalId === 'term_from_agents_list'
+    }),
+    onWorkspaceOpen: async () => ({ opened: true })
+  })
+  const controller = createLiveMonitorController(harness.orca, epoch)
+
+  try {
+    // 1. Direct terminalId hits terminal.focus without calling agents.list or workspace.open
+    const directRes = await controller.handleLiveFocusTarget({
+      kind: 'chat',
+      workspaceId: 'repo1::/tmp/demo',
+      terminalId: 'term_direct_1'
+    })
+    assert.deepEqual(directRes, { ok: true, mode: 'terminal' })
+    assert.deepEqual(
+      harness.calls.map((c) => c.method),
+      ['terminal.focus']
+    )
+
+    // 2. paneKey starting with term_ resolves directly without agents.list
+    harness.calls.length = 0
+    const paneRes = await controller.handleLiveFocusTarget({
+      kind: 'chat',
+      workspaceId: 'repo1::/tmp/demo',
+      paneKey: 'term_from_pane'
+    })
+    assert.deepEqual(paneRes, { ok: true, mode: 'terminal' })
+    assert.deepEqual(
+      harness.calls.map((c) => c.method),
+      ['terminal.focus']
+    )
+
+    // 3. orcaSessionId resolves terminalId via agents.list({ workspaceId }) then calls terminal.focus
+    harness.calls.length = 0
+    const resolvedRes = await controller.handleLiveFocusTarget({
+      kind: 'chat',
+      workspaceId: 'repo1::/tmp/demo',
+      paneKey: 'pane-non-term',
+      orcaSessionId: 'sess-target-1'
+    })
+    assert.deepEqual(resolvedRes, { ok: true, mode: 'terminal' })
+    assert.deepEqual(
+      harness.calls.map((c) => c.method),
+      ['agents.list', 'terminal.focus']
+    )
+    assert.deepEqual(harness.calls[0]!.params, { workspaceId: 'repo1::/tmp/demo' })
+    assert.deepEqual(harness.calls[1]!.params, { terminalId: 'term_from_agents_list' })
+
+    // 4. Invalid empty workspaceId returns invalid_target
+    const invalidRes = await controller.handleLiveFocusTarget({
+      kind: 'workspace',
+      workspaceId: '   '
+    })
+    assert.deepEqual(invalidRes, { ok: false, mode: 'none', reason: 'invalid_target' })
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.7 live.focusTarget: workspace.open direct hit, workspace.list path fallback, capability_denied -> CLI activate fallback, and RPC wiring', async () => {
+  const env = createIsolatedEnv()
+  const existingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-focus-ws-'))
+  try {
+    // Part A: Direct workspace.open hit
+    {
+      const { epoch } = beginActivation()
+      const harness = createFocusMockOrca({
+        methods: ['workspace.open'],
+        onWorkspaceOpen: async () => ({ opened: true })
+      })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'workspace',
+          workspaceId: `repo1::${existingDir}`,
+          workspacePath: existingDir
+        })
+        assert.deepEqual(res, { ok: true, mode: 'workspace' })
+        assert.deepEqual(harness.calls, [
+          { method: 'workspace.open', params: { workspaceId: `repo1::${existingDir}` } }
+        ])
+      } finally {
+        controller.dispose()
+        await deactivateRuntime()
+      }
+    }
+
+    // Part B: workspace.open fails (non-capability) -> workspace.list matches normalized path -> re-opens matched workspace id
+    {
+      const { epoch } = beginActivation()
+      const openedIds: string[] = []
+      const harness = createFocusMockOrca({
+        methods: ['workspace.open', 'workspace.list'],
+        onWorkspaceOpen: async ({ workspaceId }) => {
+          openedIds.push(workspaceId)
+          if (workspaceId === 'stale-ws-id') {
+            throw Object.assign(new Error('not found'), { code: 'action_failed' })
+          }
+          return { opened: true }
+        },
+        onWorkspaceList: async () => ({
+          workspaces: [
+            {
+              id: 'canonical-ws-id',
+              path: `${existingDir}/`,
+              kind: 'worktree',
+              name: 'demo',
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        })
+      })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'workspace',
+          workspaceId: 'stale-ws-id',
+          workspacePath: existingDir
+        })
+        assert.deepEqual(res, { ok: true, mode: 'workspace' })
+        assert.deepEqual(openedIds, ['stale-ws-id', 'canonical-ws-id'])
+      } finally {
+        controller.dispose()
+        await deactivateRuntime()
+      }
+    }
+
+    // Part C: capability_denied on workspace.open -> falls back to orca worktree activate CLI
+    {
+      const { epoch } = beginActivation()
+      const cliCalls: Array<{ bin: string; args: readonly string[]; timeout: number }> = []
+      setLiveFocusCliRunnerForTest(async (bin, args, opts) => {
+        cliCalls.push({ bin, args: [...args], timeout: opts.timeout })
+        return { stdout: JSON.stringify({ ok: true }) }
+      })
+      const harness = createFocusMockOrca({
+        methods: ['workspace.open', 'workspace.list'],
+        onWorkspaceOpen: async () => {
+          throw Object.assign(new Error('capability denied'), { code: 'capability_denied' })
+        },
+        onWorkspaceList: async () => {
+          throw new Error('workspace.list must not be called on capability_denied')
+        }
+      })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'dispatch',
+          workspaceId: `repo1::${existingDir}`,
+          workspacePath: existingDir,
+          dispatchId: 'disp_123'
+        })
+        assert.deepEqual(res, { ok: true, mode: 'workspace' })
+        assert.equal(cliCalls.length, 1)
+        assert.deepEqual(cliCalls[0]!.args, [
+          'worktree',
+          'activate',
+          '--worktree',
+          `id:repo1::${existingDir}`,
+          '--json'
+        ])
+        assert.equal(cliCalls[0]!.timeout, 4_000)
+      } finally {
+        controller.dispose()
+        setLiveFocusCliRunnerForTest(null)
+        await deactivateRuntime()
+      }
+    }
+
+    // Part D: End-to-end RPC handler registration via mountWorker
+    {
+      const cliCalls: string[][] = []
+      setLiveFocusCliRunnerForTest(async (_bin, args) => {
+        cliCalls.push([...args])
+        return { stdout: JSON.stringify({ ok: true }) }
+      })
+      const host = mockHost({
+        capabilities: [
+          'storage:own',
+          'notifications:show',
+          'workspace:read',
+          'workspace:write',
+          'agent:read'
+        ]
+      })
+      const mounted = await mountWorker(worker, { host })
+      try {
+        const rpcRes = await mounted.request('live.focusTarget', {
+          kind: 'workspace',
+          workspaceId: 'ws-rpc-id',
+          workspacePath: existingDir
+        })
+        assert.deepEqual(rpcRes, { ok: true, mode: 'workspace' })
+        assert.equal(cliCalls.length, 1)
+        assert.deepEqual(cliCalls[0], [
+          'worktree',
+          'activate',
+          '--worktree',
+          `path:${existingDir}`,
+          '--json'
+        ])
+      } finally {
+        await mounted.deactivate()
+        setLiveFocusCliRunnerForTest(null)
+      }
+    }
+  } finally {
+    fs.rmSync(existingDir, { recursive: true, force: true })
+    env.cleanup()
+  }
+})
+
+test('v2.4.7 live.focusTarget: deleted local child worktree returns workspace_closed without bogus CLI activation', async () => {
+  const env = createIsolatedEnv()
+  const missingDir = path.join(os.tmpdir(), `orca-deleted-child-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  try {
+    // 1. workspace.open fails + workspace.list (untruncated) has no match -> workspace_closed
+    {
+      const { epoch } = beginActivation()
+      const harness = createFocusMockOrca({
+        methods: ['workspace.open', 'workspace.list'],
+        onWorkspaceOpen: async () => {
+          throw Object.assign(new Error('not found'), { code: 'action_failed' })
+        },
+        onWorkspaceList: async () => ({ workspaces: [], truncated: false })
+      })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'dispatch',
+          workspaceId: `repo1::${missingDir}`,
+          workspacePath: missingDir
+        })
+        assert.deepEqual(res, { ok: false, mode: 'none', reason: 'workspace_closed' })
+      } finally {
+        controller.dispose()
+        await deactivateRuntime()
+      }
+    }
+
+    // 2. capability_denied on workspace.open + deleted local path -> returns workspace_closed before invoking CLI
+    {
+      const { epoch } = beginActivation()
+      let cliCalled = false
+      setLiveFocusCliRunnerForTest(async () => {
+        cliCalled = true
+        return { stdout: JSON.stringify({ ok: true }) }
+      })
+      const harness = createFocusMockOrca({
+        methods: ['workspace.open'],
+        onWorkspaceOpen: async () => {
+          throw Object.assign(new Error('denied'), { code: 'capability_denied' })
+        }
+      })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'workspace',
+          workspaceId: `repo1::${missingDir}`
+        })
+        assert.deepEqual(res, { ok: false, mode: 'none', reason: 'workspace_closed' })
+        assert.equal(cliCalled, false)
+      } finally {
+        controller.dispose()
+        setLiveFocusCliRunnerForTest(null)
+        await deactivateRuntime()
+      }
+    }
+
+    // 3. CLI reports not_found on non-path workspaceId -> workspace_closed
+    {
+      const { epoch } = beginActivation()
+      setLiveFocusCliRunnerForTest(async () => ({
+        stdout: JSON.stringify({ ok: false, error: 'worktree not_found' })
+      }))
+      const harness = createFocusMockOrca({ methods: [] })
+      const controller = createLiveMonitorController(harness.orca, epoch)
+      try {
+        const res = await controller.handleLiveFocusTarget({
+          kind: 'workspace',
+          workspaceId: 'deleted-remote-id'
+        })
+        assert.deepEqual(res, { ok: false, mode: 'none', reason: 'workspace_closed' })
+      } finally {
+        controller.dispose()
+        setLiveFocusCliRunnerForTest(null)
+        await deactivateRuntime()
+      }
+    }
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('v2.4.7 live.focusTarget: concurrent rapid click 2 supersedes slow agents.list of click 1 (click 1 never calls workspace.open)', async () => {
+  const env = createIsolatedEnv()
+  const { epoch } = beginActivation()
+  let agentsListEntered!: () => void
+  const agentsListEnteredPromise = new Promise<void>((resolve) => {
+    agentsListEntered = resolve
+  })
+  let releaseAgentsList!: (val: {
+    agents: Array<{
+      terminalId: string | null
+      title: string | null
+      agent: string | null
+      state: 'working'
+      stateStartedAt: number
+      sessionId?: string | null
+    }>
+  }) => void
+
+  const openedWorkspaceIds: string[] = []
+  const focusedTerminalIds: string[] = []
+
+  const harness = createFocusMockOrca({
+    methods: ['agents.list', 'terminal.focus', 'workspace.open'],
+    onAgentsList: () => {
+      agentsListEntered()
+      return new Promise((resolve) => {
+        releaseAgentsList = resolve
+      })
+    },
+    onTerminalFocus: async ({ terminalId }) => {
+      focusedTerminalIds.push(terminalId)
+      return { focused: true }
+    },
+    onWorkspaceOpen: async ({ workspaceId }) => {
+      openedWorkspaceIds.push(workspaceId)
+      return { opened: true }
+    }
+  })
+
+  const controller = createLiveMonitorController(harness.orca, epoch)
+  try {
+    // Click 1 starts slow agents.list lookup for ws-1
+    const click1Promise = controller.handleLiveFocusTarget({
+      kind: 'chat',
+      workspaceId: 'repo1::/tmp/ws-1',
+      orcaSessionId: 'sess-slow-1'
+    })
+    await agentsListEnteredPromise
+
+    // Click 2 arrives immediately for ws-2 and wins
+    const click2Res = await controller.handleLiveFocusTarget({
+      kind: 'workspace',
+      workspaceId: 'repo2::/tmp/ws-2'
+    })
+    assert.deepEqual(click2Res, { ok: true, mode: 'workspace' })
+
+    // Release slow agents.list of click 1 -> MUST return superseded and never call terminal.focus or workspace.open for ws-1
+    releaseAgentsList({
+      agents: [
+        {
+          terminalId: 'term_stale_1',
+          title: 'Stale Chat',
+          agent: 'antigravity',
+          state: 'working',
+          stateStartedAt: Date.now(),
+          sessionId: 'sess-slow-1'
+        }
+      ]
+    })
+    const click1Res = await click1Promise
+    assert.deepEqual(click1Res, { ok: false, mode: 'none', reason: 'superseded' })
+    assert.deepEqual(focusedTerminalIds, [])
+    assert.deepEqual(openedWorkspaceIds, ['repo2::/tmp/ws-2'])
+  } finally {
+    controller.dispose()
+    await deactivateRuntime()
+    env.cleanup()
+  }
+})
+
+test('v2.4.7 live.focusTarget: ORCA_MODEL_ROUTER_SKIP_CLI=1 guard blocks CLI invocation even when live collector mock runner is active', async () => {
+  const env = createIsolatedEnv()
+  const existingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-focus-skip-'))
+  const { epoch } = beginActivation()
+  try {
+    process.env.ORCA_MODEL_ROUTER_SKIP_CLI = '1'
+    setLiveFocusCliRunnerForTest(null)
+    // Even if live monitor collector has a test runner active, focus CLI guard remains strictly independent
+    worker.setLiveCommandRunnerForTest(makeTwoWorkspaceLiveRunner())
+    assert.equal(canRunLiveFocusCli(), false)
+
+    // 1. Host without workspace.open/terminal.focus returns skipped_isolated cleanly without spawning CLI
+    const isolatedHarness = createFocusMockOrca({ methods: [] })
+    const isolatedController = createLiveMonitorController(isolatedHarness.orca, epoch)
+    try {
+      const res = await isolatedController.handleLiveFocusTarget({
+        kind: 'workspace',
+        workspaceId: `repo1::${existingDir}`,
+        workspacePath: existingDir
+      })
+      assert.deepEqual(res, { ok: true, mode: 'skipped_isolated' })
+    } finally {
+      isolatedController.dispose()
+    }
+
+    // 2. Host with workspace.open rejecting capability_denied does NOT spawn CLI when SKIP_CLI=1
+    const deniedHarness = createFocusMockOrca({
+      methods: ['workspace.open'],
+      onWorkspaceOpen: async () => {
+        throw Object.assign(new Error('denied'), { code: 'capability_denied' })
+      }
+    })
+    const deniedController = createLiveMonitorController(deniedHarness.orca, epoch)
+    try {
+      const res = await deniedController.handleLiveFocusTarget({
+        kind: 'workspace',
+        workspaceId: `repo1::${existingDir}`,
+        workspacePath: existingDir
+      })
+      assert.deepEqual(res, { ok: false, mode: 'none', reason: 'unavailable' })
+    } finally {
+      deniedController.dispose()
+    }
+  } finally {
+    await deactivateRuntime()
+    fs.rmSync(existingDir, { recursive: true, force: true })
+    env.cleanup()
+  }
+})
+
+test('v2.4.7 live-service: readCurrentStagesAndLocale caches by mtimeMs/size and invalidates on file change, removal, or dispose', async () => {
+  const env = createIsolatedEnv()
+  try {
+    // Save a valid routing config to disk via mounted worker
+    const host = mockHost({ capabilities: ['storage:own', 'notifications:show'] })
+    const mounted = await mountWorker(worker, { host })
+    const savedEn = await mounted.request('routing.save', {
+      locale: 'en',
+      syncGlobalRules: false,
+      stages: {
+        plan: { strategy: 'primary_fallback', models: [], note: '' },
+        build: {
+          strategy: 'primary_fallback',
+          models: [{ model: 'antigravity/gemini-2.5-pro', effort: 'high' }],
+          note: ''
+        },
+        review: { strategy: 'risk_tiered', models: [], note: '' },
+        ops: { strategy: 'primary_fallback', models: [], note: '' }
+      },
+      expectedUpdatedAt: null
+    })
+    await mounted.deactivate()
+
+    const routingJsonPath = path.join(env.homeDir, '.orca', 'model-routing.json')
+    resetLiveStagesCacheForTest()
+
+    // 1. First read populates cache (1 disk read)
+    const first = readCurrentStagesAndLocale()
+    assert.equal(first.locale, 'en')
+    assert.equal(first.stages.build.models[0]?.model, 'antigravity/gemini-2.5-pro')
+    assert.equal(getLiveStagesDiskReadCountForTest(), 1)
+
+    // 2. Repeated reads with unchanged mtimeMs & size hit cache (0 additional disk reads)
+    const second = readCurrentStagesAndLocale()
+    const third = readCurrentStagesAndLocale()
+    assert.equal(second.locale, 'en')
+    assert.equal(third.stages.build.models[0]?.model, 'antigravity/gemini-2.5-pro')
+    assert.equal(getLiveStagesDiskReadCountForTest(), 1)
+
+    // 3. Modify file content & mtime -> cache invalidates and re-reads from disk (count = 2)
+    const updatedCfg = {
+      ...savedEn.config,
+      locale: 'zh',
+      updatedAt: savedEn.config.updatedAt + 1_000
+    }
+    fs.writeFileSync(routingJsonPath, JSON.stringify(updatedCfg, null, 2) + '\n', 'utf8')
+    const statNow = fs.statSync(routingJsonPath)
+    const futureSec = statNow.mtimeMs / 1000 + 5
+    fs.utimesSync(routingJsonPath, futureSec, futureSec)
+
+    const afterEdit = readCurrentStagesAndLocale()
+    assert.equal(afterEdit.locale, 'zh')
+    assert.equal(getLiveStagesDiskReadCountForTest(), 2)
+
+    // Subsequent unchanged read hits updated cache (count stays 2)
+    const afterEditCached = readCurrentStagesAndLocale()
+    assert.equal(afterEditCached.locale, 'zh')
+    assert.equal(getLiveStagesDiskReadCountForTest(), 2)
+
+    // 4. controller.dispose() clears cache -> next read hits disk again (count = 3)
+    const { epoch } = beginActivation()
+    const focusHarness = createFocusMockOrca({ methods: [] })
+    const controller = createLiveMonitorController(focusHarness.orca, epoch)
+    controller.dispose()
+    await deactivateRuntime()
+
+    const afterDispose = readCurrentStagesAndLocale()
+    assert.equal(afterDispose.locale, 'zh')
+    assert.equal(getLiveStagesDiskReadCountForTest(), 3)
+
+    // 5. Removing routing file invalidates cache and falls back cleanly to empty config
+    fs.unlinkSync(routingJsonPath)
+    const afterDelete = readCurrentStagesAndLocale()
+    assert.equal(afterDelete.locale, 'en')
+    assert.equal(afterDelete.stages.build.models.length, 0)
+    assert.equal(getLiveStagesDiskReadCountForTest(), 4)
+  } finally {
+    env.cleanup()
   }
 })

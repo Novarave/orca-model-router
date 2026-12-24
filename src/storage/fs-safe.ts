@@ -90,12 +90,6 @@ export interface EnvironmentCheckOptions {
   skipDiskWrites?: boolean
 }
 
-export interface ExclusiveCreateTestHooks {
-  forceLinkFallback?: boolean
-  onFallbackWrite?: (fd: number, targetPath: string) => void
-  onFallbackFsync?: (fd: number, targetPath: string) => void
-}
-
 export interface AtomicWriteExtraOptions {
   /** When set, enforces this exact mode (e.g. 0o600 for canonical files) even on existing files. */
   enforceMode?: number
@@ -116,22 +110,12 @@ export interface BackupFenceOptions {
   expectedParentIno?: number
 }
 
-let beforeRenameHookForTest: ((targetPath: string) => void) | null = null
 let beforeBackupPublishHookForTest: ((backupPath: string) => void) | null = null
-let exclusiveCreateHooksForTest: ExclusiveCreateTestHooks | null = null
-
-export function setBeforeRenameHookForTest(hook: ((targetPath: string) => void) | null): void {
-  beforeRenameHookForTest = hook
-}
 
 export function setBeforeBackupPublishHookForTest(
   hook: ((backupPath: string) => void) | null
 ): void {
   beforeBackupPublishHookForTest = hook
-}
-
-export function setExclusiveCreateTestHooksForTest(hooks: ExclusiveCreateTestHooks | null): void {
-  exclusiveCreateHooksForTest = hooks
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -608,13 +592,6 @@ export function writeBackupExclusive(
     verifyBackupFence()
 
     try {
-      if (exclusiveCreateHooksForTest?.forceLinkFallback) {
-        const simulated = new Error(
-          'Simulated ENOTSUP for backup linkSync fallback test'
-        ) as NodeJS.ErrnoException
-        simulated.code = 'ENOTSUP'
-        throw simulated
-      }
       fs.linkSync(tmpPath, backupPath)
       return true
     } catch (linkError) {
@@ -639,7 +616,6 @@ export function writeBackupExclusive(
           )
           createdTarget = true
           createdStat = fs.fstatSync(fallbackFd)
-          exclusiveCreateHooksForTest?.onFallbackWrite?.(fallbackFd, backupPath)
           fs.writeFileSync(fallbackFd, rawBytes)
           try {
             fs.fchmodSync(fallbackFd, backupMode)
@@ -647,11 +623,7 @@ export function writeBackupExclusive(
             // ignore fchmod failures
           }
           try {
-            if (exclusiveCreateHooksForTest?.onFallbackFsync) {
-              exclusiveCreateHooksForTest.onFallbackFsync(fallbackFd, backupPath)
-            } else {
-              fs.fsyncSync(fallbackFd)
-            }
+            fs.fsyncSync(fallbackFd)
           } catch (fsyncError) {
             const fsyncCode = getErrnoCode(fsyncError)
             if (!fsyncCode || !UNSUPPORTED_FSYNC_ERRNOS.has(fsyncCode)) {
@@ -814,18 +786,9 @@ export function writeFileAtomicChecked(
     fs.closeSync(fd)
     fd = null
 
-    beforeRenameHookForTest?.(expectedIdentity.filePath)
-
     if (exclusiveCreate) {
       verifyCommitFences()
       try {
-        if (exclusiveCreateHooksForTest?.forceLinkFallback) {
-          const simulated = new Error(
-            'Simulated ENOTSUP for linkSync fallback test'
-          ) as NodeJS.ErrnoException
-          simulated.code = 'ENOTSUP'
-          throw simulated
-        }
         fs.linkSync(tmpPath, targetRealPath)
       } catch (linkError) {
         if (isNodeErrno(linkError, 'EEXIST')) {
@@ -852,7 +815,6 @@ export function writeFileAtomicChecked(
             )
             createdTarget = true
             createdStat = fs.fstatSync(createFd)
-            exclusiveCreateHooksForTest?.onFallbackWrite?.(createFd, targetRealPath)
             fs.writeFileSync(createFd, payloadBytes)
             try {
               fs.fchmodSync(createFd, finalMode)
@@ -860,11 +822,7 @@ export function writeFileAtomicChecked(
               // ignore fchmod failures
             }
             try {
-              if (exclusiveCreateHooksForTest?.onFallbackFsync) {
-                exclusiveCreateHooksForTest.onFallbackFsync(createFd, targetRealPath)
-              } else {
-                fs.fsyncSync(createFd)
-              }
+              fs.fsyncSync(createFd)
             } catch (fsyncError) {
               const fsyncCode = getErrnoCode(fsyncError)
               if (!fsyncCode || !UNSUPPORTED_FSYNC_ERRNOS.has(fsyncCode)) {

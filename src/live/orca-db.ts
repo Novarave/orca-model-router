@@ -20,6 +20,7 @@ export const ORCA_SESSION_DB_MODEL_SOURCE = 'orca-session-db'
 const SAFE_ORCA_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 const SQL_VARIABLE_CHUNK = 500
 const SQLITE_READ_TIMEOUT_MS = 500
+const MAX_ORCA_DB_CACHE_ENTRIES = 2048
 const MAX_PROVIDER_LENGTH = 60
 const MAX_MODEL_LENGTH = 120
 const MAX_EFFORT_LENGTH = 32
@@ -113,38 +114,91 @@ function extractCoreSessionId(safeId: string): string {
   return core
 }
 
-function isReadableRegularFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile()
-  } catch {
-    return false
-  }
+interface PerDbCache<V> {
+  path: string
+  fingerprint: string
+  entries: Map<string, V>
 }
 
-function resolveReadableDbPath(
+let cachedDatabaseSyncPromise: Promise<SqliteDatabaseSyncConstructor | null> | null = null
+let cachedSessionModels: PerDbCache<OrcaSessionModelRecord | null> | null = null
+let cachedTaskTitles: PerDbCache<string | null> | null = null
+
+export function clearOrcaDbCache(): void {
+  cachedSessionModels = null
+  cachedTaskTitles = null
+}
+
+function setBoundedCacheEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= MAX_ORCA_DB_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey)
+    }
+  }
+  map.set(key, value)
+}
+
+export function computeSqliteFileFingerprint(dbPath: string): string | null {
+  let mainStat: ReturnType<typeof statSync>
+  try {
+    mainStat = statSync(dbPath)
+  } catch {
+    return null
+  }
+  if (!mainStat.isFile()) return null
+
+  let walPart = 'no-wal'
+  try {
+    const walStat = statSync(`${dbPath}-wal`)
+    if (walStat.isFile()) {
+      walPart = `${walStat.mtimeMs}:${walStat.size}`
+    }
+  } catch {
+    // ignore missing WAL file
+  }
+
+  return `${mainStat.mtimeMs}:${mainStat.size}|${walPart}`
+}
+
+function resolveReadableDbWithFingerprint(
   explicitDbPath: string | null | undefined,
   defaultPathFactory: () => string
-): string | null {
+): { resolvedPath: string; fingerprint: string } | null {
   if (explicitDbPath !== undefined) {
     if (explicitDbPath === null) return null
     const trimmed = explicitDbPath.trim()
     if (!trimmed) return null
-    return isReadableRegularFile(trimmed) ? trimmed : null
+    const fingerprint = computeSqliteFileFingerprint(trimmed)
+    return fingerprint ? { resolvedPath: trimmed, fingerprint } : null
   }
   // Never read the host's real Orca databases during automated test / plugin check runs.
   if (isIsolatedCheckOrTestHost()) {
     return null
   }
   const fallback = defaultPathFactory()
-  return isReadableRegularFile(fallback) ? fallback : null
+  const fingerprint = computeSqliteFileFingerprint(fallback)
+  return fingerprint ? { resolvedPath: fallback, fingerprint } : null
+}
+
+function getDatabaseSyncConstructor(): Promise<SqliteDatabaseSyncConstructor | null> {
+  if (cachedDatabaseSyncPromise === null) {
+    cachedDatabaseSyncPromise = import('node:sqlite')
+      .then((sqlite) => {
+        const DatabaseSync = (sqlite as unknown as { DatabaseSync?: SqliteDatabaseSyncConstructor })
+          .DatabaseSync
+        return typeof DatabaseSync === 'function' ? DatabaseSync : null
+      })
+      .catch(() => null)
+  }
+  return cachedDatabaseSyncPromise
 }
 
 async function openReadOnlySqlite(dbPath: string): Promise<SqliteDatabase | null> {
   try {
-    const sqlite = (await import('node:sqlite')) as unknown as {
-      DatabaseSync?: SqliteDatabaseSyncConstructor
-    }
-    const DatabaseSync = sqlite.DatabaseSync
+    const DatabaseSync = await getDatabaseSyncConstructor()
     if (typeof DatabaseSync !== 'function') return null
     return new DatabaseSync(dbPath, {
       readOnly: true,
@@ -178,6 +232,49 @@ export async function loadOrcaSessionModels(
     return out
   }
 
+  const uniqueSafeIds: string[] = []
+  const seenSafeIds = new Set<string>()
+  for (const rawId of orcaSessionIds) {
+    const safeId = sanitizeSafeOrcaId(rawId)
+    if (!safeId || seenSafeIds.has(safeId)) continue
+    seenSafeIds.add(safeId)
+    uniqueSafeIds.push(safeId)
+  }
+
+  if (uniqueSafeIds.length === 0) {
+    return out
+  }
+
+  const resolved = resolveReadableDbWithFingerprint(dbPath, defaultOrcaSessionDbPath)
+  if (!resolved) {
+    return out
+  }
+
+  const { resolvedPath, fingerprint } = resolved
+  if (
+    cachedSessionModels === null ||
+    cachedSessionModels.path !== resolvedPath ||
+    cachedSessionModels.fingerprint !== fingerprint
+  ) {
+    cachedSessionModels = { path: resolvedPath, fingerprint, entries: new Map() }
+  }
+
+  const missingSafeIds: string[] = []
+  for (const safeId of uniqueSafeIds) {
+    if (cachedSessionModels.entries.has(safeId)) {
+      const cached = cachedSessionModels.entries.get(safeId)
+      if (cached) {
+        out.set(safeId, cached)
+      }
+    } else {
+      missingSafeIds.push(safeId)
+    }
+  }
+
+  if (missingSafeIds.length === 0) {
+    return out
+  }
+
   // Build candidate DB session_id keys -> input orcaSessionIds (strict allowlist only)
   const candidateToInputs = new Map<string, Set<string>>()
   const registerCandidate = (candidate: string, inputId: string): void => {
@@ -190,9 +287,7 @@ export async function loadOrcaSessionModels(
     set.add(inputId)
   }
 
-  for (const rawId of orcaSessionIds) {
-    const safeId = sanitizeSafeOrcaId(rawId)
-    if (!safeId) continue
+  for (const safeId of missingSafeIds) {
     registerCandidate(safeId, safeId)
     const coreId = extractCoreSessionId(safeId)
     if (coreId) {
@@ -205,11 +300,8 @@ export async function loadOrcaSessionModels(
     return out
   }
 
-  const resolvedPath = resolveReadableDbPath(dbPath, defaultOrcaSessionDbPath)
-  if (!resolvedPath) {
-    return out
-  }
-
+  const fetched = new Map<string, OrcaSessionModelRecord>()
+  let querySucceeded = false
   let db: SqliteDatabase | null = null
   try {
     db = await openReadOnlySqlite(resolvedPath)
@@ -245,17 +337,34 @@ export async function loadOrcaSessionModels(
         for (const targetId of targets) {
           if (row.session_id === targetId) {
             exactMatchTargets.add(targetId)
-            out.set(targetId, record)
-          } else if (!exactMatchTargets.has(targetId) && !out.has(targetId)) {
-            out.set(targetId, record)
+            fetched.set(targetId, record)
+          } else if (!exactMatchTargets.has(targetId) && !fetched.has(targetId)) {
+            fetched.set(targetId, record)
           }
         }
       }
     }
+    querySucceeded = true
   } catch {
     return out
   } finally {
     closeSqliteQuietly(db)
+  }
+
+  if (querySucceeded) {
+    const canCache =
+      cachedSessionModels !== null &&
+      cachedSessionModels.path === resolvedPath &&
+      cachedSessionModels.fingerprint === fingerprint
+    for (const safeId of missingSafeIds) {
+      const rec = fetched.get(safeId) ?? null
+      if (canCache && cachedSessionModels) {
+        setBoundedCacheEntry(cachedSessionModels.entries, safeId, rec)
+      }
+      if (rec) {
+        out.set(safeId, rec)
+      }
+    }
   }
 
   return out
@@ -287,18 +396,47 @@ export async function loadOrcaTaskTitles(
     return out
   }
 
-  const resolvedPath = resolveReadableDbPath(dbPath, defaultOrcaOrchestrationDbPath)
-  if (!resolvedPath) {
+  const resolved = resolveReadableDbWithFingerprint(dbPath, defaultOrcaOrchestrationDbPath)
+  if (!resolved) {
     return out
   }
 
+  const { resolvedPath, fingerprint } = resolved
+  if (
+    cachedTaskTitles === null ||
+    cachedTaskTitles.path !== resolvedPath ||
+    cachedTaskTitles.fingerprint !== fingerprint
+  ) {
+    cachedTaskTitles = { path: resolvedPath, fingerprint, entries: new Map() }
+  }
+
+  const missingSafeIds: string[] = []
+  const missingSet = new Set<string>()
+  for (const safeId of uniqueSafeIds) {
+    if (cachedTaskTitles.entries.has(safeId)) {
+      const cached = cachedTaskTitles.entries.get(safeId)
+      if (cached) {
+        out.set(safeId, cached)
+      }
+    } else {
+      missingSafeIds.push(safeId)
+      missingSet.add(safeId)
+    }
+  }
+
+  if (missingSafeIds.length === 0) {
+    return out
+  }
+
+  const fetched = new Map<string, string>()
+  let querySucceeded = false
   let db: SqliteDatabase | null = null
   try {
     db = await openReadOnlySqlite(resolvedPath)
     if (!db) return out
 
-    for (let offset = 0; offset < uniqueSafeIds.length; offset += SQL_VARIABLE_CHUNK) {
-      const chunk = uniqueSafeIds.slice(offset, offset + SQL_VARIABLE_CHUNK)
+    for (let offset = 0; offset < missingSafeIds.length; offset += SQL_VARIABLE_CHUNK) {
+      const chunk = missingSafeIds.slice(offset, offset + SQL_VARIABLE_CHUNK)
       const placeholders = chunk.map(() => '?').join(', ')
       const rows = db
         .prepare(
@@ -308,18 +446,35 @@ export async function loadOrcaTaskTitles(
 
       for (const row of rows) {
         if (!isPlainObject(row) || typeof row.id !== 'string') continue
-        if (!seen.has(row.id)) continue
+        if (!missingSet.has(row.id)) continue
         const title =
           sanitizeRawTaskTitle(row.task_title) ?? sanitizeRawTaskTitle(row.display_name)
         if (title) {
-          out.set(row.id, title)
+          fetched.set(row.id, title)
         }
       }
     }
+    querySucceeded = true
   } catch {
     return out
   } finally {
     closeSqliteQuietly(db)
+  }
+
+  if (querySucceeded) {
+    const canCache =
+      cachedTaskTitles !== null &&
+      cachedTaskTitles.path === resolvedPath &&
+      cachedTaskTitles.fingerprint === fingerprint
+    for (const safeId of missingSafeIds) {
+      const title = fetched.get(safeId) ?? null
+      if (canCache && cachedTaskTitles) {
+        setBoundedCacheEntry(cachedTaskTitles.entries, safeId, title)
+      }
+      if (title) {
+        out.set(safeId, title)
+      }
+    }
   }
 
   return out

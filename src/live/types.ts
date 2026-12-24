@@ -22,6 +22,7 @@ export interface LiveStageAssessment {
 export interface LiveAgentSession {
   paneKey: string
   orcaSessionId: string | null
+  terminalId?: string | null
   agentType: string
   state: LiveAgentState
   conversationName: string | null
@@ -117,4 +118,22 @@ export interface LiveMonitorSnapshot {
   pinnedWorkspaceId?: string | null
   worktreeTruncated?: boolean
   pendingOpenLiveTab?: boolean
+}
+
+export type LiveFocusTargetKind = 'workspace' | 'chat' | 'dispatch'
+
+export interface LiveFocusTargetInput {
+  kind: LiveFocusTargetKind
+  workspaceId: string
+  workspacePath?: string | null
+  paneKey?: string | null
+  orcaSessionId?: string | null
+  terminalId?: string | null
+  dispatchId?: string | null
+}
+
+export interface LiveFocusTargetResult {
+  ok: boolean
+  mode: 'terminal' | 'workspace' | 'skipped_isolated' | 'none'
+  reason?: 'workspace_closed' | 'superseded' | 'invalid_target' | 'unavailable'
 }

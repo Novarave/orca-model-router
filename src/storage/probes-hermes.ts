@@ -26,6 +26,7 @@ import {
   isNodeErrno,
   isPluginCheckEnvironment,
   isRecord,
+  resolveHomeDir,
   resolvePaths,
   sha256Hex,
   type RouterPaths
@@ -372,13 +373,6 @@ function readHermesAuthHealthWithMeta(
   return { accounts, truncated }
 }
 
-export function readHermesAuthHealth(
-  hermesAuthPath: string,
-  now = Date.now()
-): HermesAccountHealth[] {
-  return readHermesAuthHealthWithMeta(hermesAuthPath, now).accounts
-}
-
 /**
  * Stable sanitized auth.json digest for external file watcher:
  * zero PII, zero tokens, zero raw timestamps.
@@ -586,42 +580,54 @@ function shouldSkipHermesCli(options?: { skipCliDiscovery?: boolean }): boolean 
   return false
 }
 
-function findHermesCliBinary(): string | null {
-  const pathEnv = process.env.PATH ?? ''
-  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
-  for (const dir of dirs) {
-    const candidate = path.join(dir, 'hermes')
-    try {
-      if (fs.existsSync(candidate)) {
-        return candidate
-      }
-    } catch {
-      // ignore inaccessible PATH entries
-    }
-  }
-  for (const fallback of ['/opt/homebrew/bin/hermes', '/usr/local/bin/hermes']) {
-    try {
-      if (fs.existsSync(fallback)) {
-        return fallback
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return null
-}
+let cachedHermesCliBinary: { envKey: string; resolved: string | null } | null = null
 
-export function isHermesInstalled(homeDirInput?: string): boolean {
-  if (findHermesCliBinary() !== null) {
-    return true
+function findHermesCliBinary(): string | null {
+  const envBin = process.env.HERMES_BIN?.trim() ?? ''
+  const pathEnv = process.env.PATH ?? ''
+  const envKey = `${process.env.HERMES_BIN ?? ''}|${pathEnv}|${resolveHomeDir()}`
+  if (cachedHermesCliBinary !== null && cachedHermesCliBinary.envKey === envKey) {
+    return cachedHermesCliBinary.resolved
   }
-  const paths = resolvePaths(homeDirInput)
-  const hermesDir = path.dirname(paths.hermesAuthPath)
-  try {
-    return fs.statSync(hermesDir).isDirectory()
-  } catch {
-    return false
+
+  let resolved: string | null = null
+  if (envBin) {
+    try {
+      if (fs.existsSync(envBin)) {
+        resolved = envBin
+      }
+    } catch {
+      // ignore inaccessible HERMES_BIN path
+    }
   }
+  if (resolved === null) {
+    const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+    for (const dir of dirs) {
+      const candidate = path.join(dir, 'hermes')
+      try {
+        if (fs.existsSync(candidate)) {
+          resolved = candidate
+          break
+        }
+      } catch {
+        // ignore inaccessible PATH entries
+      }
+    }
+  }
+  if (resolved === null) {
+    for (const fallback of ['/opt/homebrew/bin/hermes', '/usr/local/bin/hermes']) {
+      try {
+        if (fs.existsSync(fallback)) {
+          resolved = fallback
+          break
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  cachedHermesCliBinary = { envKey, resolved }
+  return resolved
 }
 
 async function runHermesCliCommand(
@@ -670,11 +676,13 @@ const hermesCliHealthCache = createSingleFlightCache<CachedHermesCliProbe>(
 )
 
 export function clearHermesHealthCache(): void {
+  cachedHermesCliBinary = null
   hermesCliHealthCache.clear()
 }
 
 export function setHermesCliRunnerForTest(runner: HermesCliRunner | null): void {
   customHermesCliRunnerForTest = runner
+  cachedHermesCliBinary = null
   hermesCliHealthCache.clear()
 }
 

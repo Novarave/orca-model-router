@@ -4,6 +4,23 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.7] - 2026-12-24
+
+### Live Monitor Click-to-Jump Navigation, Child-Chat Selection Persistence & Hot-Path Performance Optimizations / 实时监控点击直达跳转、同项目子对话选中保鲜与热路径性能优化
+- **Click-to-Jump Navigation Across All 3 Live Monitor Surfaces (`orca-plugin.json`, `src/live/types.ts`, `src/protocol.ts`, `src/worker/live-service.ts`, `src/worker/handlers.ts`, `src/panel/view-live.tsx`)**:
+  - Added the `workspace:write` capability and typed `'live.focusTarget'` RPC (`LiveFocusTargetInput` / `LiveFocusTargetResult`) to focus exact terminal panes or workspaces directly from Live Monitor cards, chat tabs, dispatched task rows, and project list rows.
+  - Worker `handleLiveFocusTarget` enforces monotonic last-click-wins cancellation (`superseded`), resolves terminal IDs via explicit `terminalId`, `term_*` `paneKey`, or `agents.list` (`orcaSessionId -> terminalId`) for `terminal.focus` / `orca terminal switch` precision focus, falls back cleanly to `workspace.open` / `workspace.list` path matching / `orca worktree activate` CLI (including `capability_denied` fallback), detects deleted/closed local worktrees (`workspace_closed`), and isolates CLI execution behind an independent `canRunLiveFocusCli()` safety guard (`ORCA_MODEL_ROUTER_SKIP_CLI=1` / `ORCA_MODEL_ROUTER_DISABLE_LIVE=1` / test-check runtime).
+  - 新增 `workspace:write` 权限与 `'live.focusTarget'` 类型化 RPC，支持在实时监控三大视图（当前项目卡片/对话标签、派发子任务项、全部活跃项目列表）中一键点击直达对应 Orca 工作区或精准终端窗格；后台内置单调最新点击优先防竞态（`superseded`）、`terminalId` / `term_*` / `agents.list` 精准窗格定位、`workspace.open` → `workspace.list` 路径兜底 → `orca worktree activate` CLI 兜底（含未授权 `capability_denied` 降级）、已删除本地子工作区 `workspace_closed` 识别与独立 `canRunLiveFocusCli()` 测试/环境隔离护栏。
+- **Same-Workspace Child-Chat Selection Persistence (`src/panel/state.ts`, `src/panel/view-live.tsx`)**:
+  - Preserves your pinned/selected child-chat tab across background `live.updated` refreshes within the same workspace instead of unexpectedly snapping back to another chat while inspecting logs or subtasks.
+  - 修复同项目后台 `live.updated` 刷新期间子对话选中状态容易被重置的问题，持续保持当前选中的聊天标签，便于稳定查看子任务进展。
+- **SQLite, Collector & Config Hot-Path Performance Optimizations & Dead-Code Cleanup (`src/worker/live-service.ts`, `src/live/collector.ts`, `src/live/orca-db.ts`, `src/live/hermes-sessions.ts`)**:
+  - Added lightweight `mtimeMs`/`size` stat caching to `readCurrentStagesAndLocale()` in `live-service.ts` (cleared on `dispose()` and file removal/modification) so 3–4s live polling avoids redundant disk reads, SHA-256 hashing, and full schema re-validation when `model-routing.json` has not changed.
+  - Optimized SQLite/collector hot paths and removed dead code across live data collectors to cut idle and active polling overhead.
+  - 在 `live-service.ts` 的 `readCurrentStagesAndLocale()` 中新增基于 `mtimeMs`/`size` 的轻量缓存（卸载或文件变更/删除自动失效），避免高频实时轮询反复读盘、计算 SHA-256 与重复 schema 校验；同步优化 SQLite 与采集器热路径并清理无用冗余代码，显著降低轮询开销。
+
+---
+
 ## [2.4.6] - 2026-12-24
 
 ### Live Monitor Large-Workspace Focus Fix, "Current Project" Force-Refresh, "All Active" Top Drill-Down & Background Task Visibility / 实时监控超 200 工作区焦点修复、「当前项目」强制刷新、「全部活跃」顶部详情下钻与后台任务准确展示

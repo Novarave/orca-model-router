@@ -46,6 +46,7 @@ let lastAppliedRpcSeq = 0
 let instanceEpochRpcFloor = 0
 let tabChangeSeq = 0
 let liveRequestSeq = 0
+let liveFocusRequestSeq = 0
 let queuedLiveLoadOptions: QueuedLiveLoadOptions | null = null
 
 export function beginLiveRequest(): number {
@@ -55,6 +56,15 @@ export function beginLiveRequest(): number {
 
 export function getLiveRequestSeq(): number {
   return liveRequestSeq
+}
+
+export function beginLiveFocusRequest(): number {
+  liveFocusRequestSeq += 1
+  return liveFocusRequestSeq
+}
+
+export function getLiveFocusRequestSeq(): number {
+  return liveFocusRequestSeq
 }
 
 export function enqueueLiveLoadOptions(options?: QueuedLiveLoadOptions): void {
@@ -127,6 +137,10 @@ export const liveChatPinnedAtom = atom<boolean>(false)
 export const liveSelectedWorkspaceIdAtom = atom<string | null>(null)
 export const liveLoadingAtom = atom<boolean>(false)
 export const liveErrorAtom = atom<string | null>(null)
+export const liveFocusNoticeAtom = atom<string | null>(null)
+export const liveExplicitAgentSelectionAtom = atom<{ workspaceId: string; paneKey: string } | null>(
+  null
+)
 
 export function getActiveLocale(): UiLocale {
   return read(draftAtom)?.locale ?? read(snapshotAtom)?.config.locale ?? DEFAULT_LOCALE
@@ -242,7 +256,9 @@ export function readPanelState() {
     liveChatPinned: read(liveChatPinnedAtom),
     liveSelectedWorkspaceId: read(liveSelectedWorkspaceIdAtom),
     liveLoading: read(liveLoadingAtom),
-    liveError: read(liveErrorAtom)
+    liveError: read(liveErrorAtom),
+    liveFocusNotice: read(liveFocusNoticeAtom),
+    liveExplicitAgentSelection: read(liveExplicitAgentSelectionAtom)
   }
 }
 
@@ -254,6 +270,7 @@ export function resetPanelState(signal: AbortSignal): void {
   instanceEpochRpcFloor = 0
   tabChangeSeq = 0
   liveRequestSeq = 0
+  liveFocusRequestSeq = 0
   queuedLiveLoadOptions = null
   set(snapshotAtom, null)
   set(draftAtom, null)
@@ -286,14 +303,28 @@ export function resetPanelState(signal: AbortSignal): void {
   set(liveSelectedWorkspaceIdAtom, null)
   set(liveLoadingAtom, false)
   set(liveErrorAtom, null)
+  set(liveFocusNoticeAtom, null)
+  set(liveExplicitAgentSelectionAtom, null)
 }
 
 export function resolveVisibleWorkspaceAgents(
-  workspace: LiveWorkspaceView | null
+  workspace: LiveWorkspaceView | null,
+  explicitSelection: { workspaceId: string; paneKey: string } | null = null
 ): LiveAgentSession[] {
   if (!workspace || workspace.agents.length === 0) return []
   const nonChild = workspace.agents.filter((a) => !a.isChild)
-  return nonChild.length > 0 ? nonChild : workspace.agents
+  const base = nonChild.length > 0 ? nonChild : workspace.agents
+  if (
+    explicitSelection &&
+    explicitSelection.workspaceId === workspace.worktreeId &&
+    !base.some((a) => a.paneKey === explicitSelection.paneKey)
+  ) {
+    const explicitAgent = workspace.agents.find((a) => a.paneKey === explicitSelection.paneKey)
+    if (explicitAgent) {
+      return [...base, explicitAgent]
+    }
+  }
+  return base
 }
 
 export function pickMostRecentActiveAgent(
@@ -340,6 +371,7 @@ export function applyLiveSnapshot(incoming: LiveMonitorSnapshot): void {
   const prevFocusedId = read(liveSnapshotAtom)?.focusedWorkspaceId ?? null
   const scope = read(liveScopeAtom)
   const inspectingAll = read(liveInspectingAllProjectAtom)
+  const explicitSel = read(liveExplicitAgentSelectionAtom)
   set(liveSnapshotAtom, incoming)
   set(liveErrorAtom, null)
 
@@ -349,6 +381,19 @@ export function applyLiveSnapshot(incoming: LiveMonitorSnapshot): void {
       const targetWs = selectedWsId
         ? (incoming.workspaces.find((w) => w.worktreeId === selectedWsId) ?? null)
         : null
+      if (
+        explicitSel &&
+        targetWs &&
+        targetWs.worktreeId === explicitSel.workspaceId &&
+        targetWs.agents.some((a) => a.paneKey === explicitSel.paneKey)
+      ) {
+        set(liveChatPinnedAtom, true)
+        set(liveSelectedPaneKeyAtom, explicitSel.paneKey)
+        return
+      }
+      if (explicitSel) {
+        set(liveExplicitAgentSelectionAtom, null)
+      }
       const visible = resolveVisibleWorkspaceAgents(targetWs)
       const pinned = read(liveChatPinnedAtom)
       const currentPaneKey = read(liveSelectedPaneKeyAtom)
@@ -365,8 +410,19 @@ export function applyLiveSnapshot(incoming: LiveMonitorSnapshot): void {
     set(liveScopeAtom, 'current')
     set(liveInspectingAllProjectAtom, false)
     set(liveSelectedWorkspaceIdAtom, incoming.focusedWorkspaceId)
-    set(liveChatPinnedAtom, false)
     const focusedWs = incoming.workspaces.find((w) => w.isFocused) ?? null
+    if (
+      explicitSel &&
+      explicitSel.workspaceId === incoming.focusedWorkspaceId &&
+      focusedWs?.agents.some((a) => a.paneKey === explicitSel.paneKey)
+    ) {
+      set(liveChatPinnedAtom, true)
+      set(liveSelectedPaneKeyAtom, explicitSel.paneKey)
+      return
+    }
+    set(liveExplicitAgentSelectionAtom, null)
+    set(liveFocusNoticeAtom, null)
+    set(liveChatPinnedAtom, false)
     const autoPicked = pickMostRecentActiveAgent(resolveVisibleWorkspaceAgents(focusedWs))
     set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
     return
@@ -389,6 +445,19 @@ export function applyLiveSnapshot(incoming: LiveMonitorSnapshot): void {
           incoming.workspaces[0] ??
           null)
       : (incoming.workspaces.find((w) => w.isFocused) ?? null)
+
+  if (explicitSel !== null) {
+    if (
+      targetWs !== null &&
+      targetWs.worktreeId === explicitSel.workspaceId &&
+      targetWs.agents.some((a) => a.paneKey === explicitSel.paneKey)
+    ) {
+      set(liveChatPinnedAtom, true)
+      set(liveSelectedPaneKeyAtom, explicitSel.paneKey)
+      return
+    }
+    set(liveExplicitAgentSelectionAtom, null)
+  }
 
   const visible = resolveVisibleWorkspaceAgents(targetWs)
   const pinned = read(liveChatPinnedAtom)
@@ -656,6 +725,7 @@ export function clearTransientNotices(): void {
   set(errorMessageAtom, null)
   set(conflictErrorAtom, false)
   set(feedbackNoticeAtom, null)
+  set(liveFocusNoticeAtom, null)
 }
 
 export function accountStatusLabel(

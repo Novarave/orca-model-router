@@ -1906,16 +1906,18 @@ export async function collectDiagnostics(
     : discoverHermesConfigModels(paths.homeDir)
 
   const hermesDetected = !isolated && hasHermesEnvironment(paths, config)
-  const [hermesHealth, accountQuotas] = isolated
+  const [hermesHealth, accountQuotas, discovered] = isolated
     ? [
         { accounts: [], truncated: false, quotaSummary: null },
-        { fetchState: 'skipped' as const, providers: [], hiddenUnconfiguredCount: 0, checkedAt: null }
+        { fetchState: 'skipped' as const, providers: [], hiddenUnconfiguredCount: 0, checkedAt: null },
+        await discoverModels(config, hermesConfigDiscovery.models, options)
       ]
     : await Promise.all([
         hermesDetected
           ? collectHermesHealth(paths, { ...options, config })
           : Promise.resolve({ accounts: [], truncated: false, quotaSummary: null }),
-        collectAccountQuotas(config, options)
+        collectAccountQuotas(config, options),
+        discoverModels(config, hermesConfigDiscovery.models, options)
       ])
 
   const hermesAccounts = hermesHealth.accounts
@@ -1926,7 +1928,6 @@ export async function collectDiagnostics(
     ? buildIsolatedSyncTargets(paths, config, options?.isolatedStale)
     : inspectSyncTargets(config, paths, diskReadResult)
   const syncTargets = mergeSyncTargets(rawSyncTargets, options?.syncTargetsOverride)
-  const discovered = await discoverModels(config, hermesConfigDiscovery.models, options)
   const discoveredModels = discovered.models
   const openCodeProviders = isolated ? [] : discovered.openCodeProviders
   const syncState = computeSyncState({

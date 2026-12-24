@@ -728,7 +728,13 @@ test('live worker + panel integration: live.get, openLive command, tab switch, c
   workerMain.setLiveCommandRunnerForTest(mockRunner)
   workerMain.setOpenPanelRunner(async () => undefined)
   const workerHost = mockHost({
-    capabilities: ['storage:own', 'notifications:show', 'workspace:read', 'agent:read']
+    capabilities: [
+      'storage:own',
+      'notifications:show',
+      'workspace:read',
+      'workspace:write',
+      'agent:read'
+    ]
   })
   const mountedWorker = await mountWorker(workerMain, { host: workerHost })
   try {
@@ -747,7 +753,8 @@ test('live worker + panel integration: live.get, openLive command, tab switch, c
       requests: {
         'routing.get': () => makeRoutingSnapshot('en'),
         'live.get': () => ({ ...liveSnap, pendingOpenLiveTab: true }),
-        'live.consumeOpenIntent': () => ({ openLive: false })
+        'live.consumeOpenIntent': () => ({ openLive: false }),
+        'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
       }
     })
     const ui = await mount(panel, { host: panelHost })
@@ -966,7 +973,8 @@ test('live privacy regression: redacts raw email addresses and hides short promp
       requests: {
         'routing.get': () => makeRoutingSnapshot('en'),
         'live.get': () => rawUntrustedSnap,
-        'live.consumeOpenIntent': () => ({ openLive: false })
+        'live.consumeOpenIntent': () => ({ openLive: false }),
+        'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
       }
     })
     const ui = await mount(panel, { host: panelHost })
@@ -1659,7 +1667,8 @@ test('v2.4.1 live collector + panel: backfills main-chat model/effort and redact
         requests: {
           'routing.get': () => makeRoutingSnapshot('en'),
           'live.get': () => ({ ...snap, pendingOpenLiveTab: true }),
-          'live.consumeOpenIntent': () => ({ openLive: false })
+          'live.consumeOpenIntent': () => ({ openLive: false }),
+          'live.focusTarget': () => ({ ok: true, mode: 'workspace' as const })
         }
       })
     })

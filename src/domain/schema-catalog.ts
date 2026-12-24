@@ -86,9 +86,6 @@ export interface StageDispatchConfig {
   targets: DispatchTarget[]
 }
 
-/** Alias kept for clarity across modules. */
-export type StageDispatch = StageDispatchConfig
-
 export interface RoutingConfig {
   schemaVersion: 3
   locale: UiLocale
@@ -443,25 +440,6 @@ export const GEMINI_XHIGH_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = 
   'medium',
   'high',
   'xhigh'
-] as const
-
-export const CODEX_FULL_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-  'persistent'
-] as const
-
-export const CODEX_STD_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra'
 ] as const
 
 export const DEEPSEEK_V4_EFFORTS: readonly Exclude<EffortLevel, 'default'>[] = [

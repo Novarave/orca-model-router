@@ -875,7 +875,7 @@ export function registerWorkerHandlers(
       })
     }),
 
-    // 7. Live route monitor snapshot & one-shot open-tab intent (strictly read-only)
+    // 7. Live route monitor snapshot, one-shot open-tab intent, and click-to-jump focus target
     ...(liveController
       ? [
           orca.panels.handle('live.get', async (input) => {
@@ -883,6 +883,9 @@ export function registerWorkerHandlers(
           }),
           orca.panels.handle('live.consumeOpenIntent', async () => {
             return { openLive: liveController.consumeOpenLiveIntent() }
+          }),
+          orca.panels.handle('live.focusTarget', async (input) => {
+            return liveController.handleLiveFocusTarget(input)
           })
         ]
       : []),

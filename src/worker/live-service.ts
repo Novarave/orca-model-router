@@ -1,4 +1,7 @@
-// Live route monitor background service, event subscriptions, adaptive polling, and status bar sync (v2.3.3).
+// Live route monitor background service, event subscriptions, adaptive polling, and status bar sync (v2.4.7).
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import { promisify } from 'node:util'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import '../protocol'
 import {
@@ -7,8 +10,17 @@ import {
   type LiveCommandRunner
 } from '../live/collector'
 import { formatLiveStatusBar } from '../live/status-bar'
-import type { LiveMonitorSnapshot } from '../live/types'
-import { isIsolatedCheckOrTestHost, readFromDisk } from '../storage-sync'
+import type {
+  LiveFocusTargetInput,
+  LiveFocusTargetResult,
+  LiveMonitorSnapshot
+} from '../live/types'
+import {
+  findOrcaCliBinary,
+  isIsolatedCheckOrTestHost,
+  readFromDisk,
+  resolvePaths
+} from '../storage-sync'
 import {
   DEFAULT_LOCALE,
   createEmptyConfig,
@@ -19,6 +31,8 @@ import {
 } from '../types'
 import { isEpochActive } from './runtime'
 import { isAutomatedTestOrCheckRuntime } from './watcher'
+
+const execFileAsync = promisify(execFile)
 
 export const LIVE_STATUS_BAR_ID = 'live-route'
 
@@ -31,9 +45,28 @@ const AGENT_EVENT_DEBOUNCE_MS = 300
 const LIFECYCLE_EVENT_DEBOUNCE_MS = 400
 const OPEN_LIVE_INTENT_TTL_MS = 15_000
 const MAX_LIVE_GET_FOCUS_RETRIES = 3
+const FOCUS_TERMINAL_CLI_TIMEOUT_MS = 3_000
+const FOCUS_WORKTREE_CLI_TIMEOUT_MS = 4_000
+
+export type LiveFocusCliRunner = (
+  bin: string,
+  args: readonly string[],
+  options: { timeout: number }
+) => Promise<{ stdout: string; stderr?: string }>
+
+type CachedStagesAndLocale = {
+  path: string
+  mtimeMs: number
+  size: number
+  stages: Record<StageId, StageConfig>
+  locale: UiLocale
+}
 
 let customLiveRunnerForTest: LiveCommandRunner | null = null
+let customFocusCliRunnerForTest: LiveFocusCliRunner | null = null
 let customNowForTest: (() => number) | null = null
+let cachedStagesAndLocale: CachedStagesAndLocale | null = null
+let stagesDiskReadCountForTest = 0
 
 function currentNowMs(): number {
   return customNowForTest ? customNowForTest() : Date.now()
@@ -45,7 +78,30 @@ export function setLiveNowForTest(clock: (() => number) | null): void {
 
 export function setLiveCommandRunnerForTest(runner: LiveCommandRunner | null): void {
   customLiveRunnerForTest = runner
+  cachedStagesAndLocale = null
   clearLiveCollectorCache()
+}
+
+export function setLiveFocusCliRunnerForTest(runner: LiveFocusCliRunner | null): void {
+  customFocusCliRunnerForTest = runner
+}
+
+export function resetLiveStagesCacheForTest(): void {
+  cachedStagesAndLocale = null
+  stagesDiskReadCountForTest = 0
+}
+
+export function getLiveStagesDiskReadCountForTest(): number {
+  return stagesDiskReadCountForTest
+}
+
+export function canRunLiveFocusCli(): boolean {
+  if (customFocusCliRunnerForTest !== null) return true
+  const skipEnv = process.env.ORCA_MODEL_ROUTER_SKIP_CLI?.trim().toLowerCase()
+  if (skipEnv === '1' || skipEnv === 'true') return false
+  if (process.env.ORCA_MODEL_ROUTER_DISABLE_LIVE?.trim() === '1') return false
+  if (isAutomatedTestOrCheckRuntime() || isIsolatedCheckOrTestHost()) return false
+  return true
 }
 
 export function shouldStartLiveMonitor(): boolean {
@@ -65,6 +121,7 @@ export interface LiveMonitorController {
     includeAll?: boolean
     forceRefresh?: boolean
   }) => Promise<LiveMonitorSnapshot>
+  handleLiveFocusTarget: (input: LiveFocusTargetInput) => Promise<LiveFocusTargetResult>
   markOpenLiveIntent: (nowMs?: number) => void
   consumeOpenLiveIntent: (nowMs?: number) => boolean
   start: () => Disposable[]
@@ -76,20 +133,91 @@ function normalizeOptionalId(value: string | null | undefined): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
 
-function readCurrentStagesAndLocale(): {
+function normalizeComparePathSimple(p: string | null | undefined): string {
+  if (!p) return ''
+  const trimmed = p.trim()
+  if (!trimmed) return ''
+  const normalized = trimmed.replace(/\\/g, '/')
+  if (/^\/+$/.test(normalized)) return '/'
+  if (/^[a-zA-Z]:\/+$/.test(normalized)) return `${normalized.slice(0, 2)}/`
+  return normalized.replace(/\/+$/, '')
+}
+
+function parseCliOkFlag(stdout: string): boolean | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed) as { ok?: unknown } | null
+    if (parsed && typeof parsed === 'object' && typeof parsed.ok === 'boolean') {
+      return parsed.ok
+    }
+  } catch {
+    // Non-JSON output; rely on exit code
+  }
+  return null
+}
+
+function isWorkspaceNotFoundText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return (
+    lower.includes('not_found') ||
+    lower.includes('no worktree') ||
+    lower.includes('does not exist')
+  )
+}
+
+export function readCurrentStagesAndLocale(): {
   stages: Record<StageId, StageConfig>
   locale: UiLocale
 } {
   if (isIsolatedCheckOrTestHost() && customLiveRunnerForTest === null) {
+    cachedStagesAndLocale = null
     const empty = createEmptyConfig(DEFAULT_LOCALE)
     return { stages: empty.stages, locale: empty.locale }
   }
+  const routingPath = resolvePaths().routingJsonPath
+  let stat: fs.Stats | null = null
   try {
-    const disk = readFromDisk()
-    if (disk.kind === 'ok') {
-      return { stages: disk.config.stages, locale: disk.config.locale }
+    const candidate = fs.statSync(routingPath)
+    if (candidate.isFile()) {
+      stat = candidate
+      if (
+        cachedStagesAndLocale !== null &&
+        cachedStagesAndLocale.path === routingPath &&
+        cachedStagesAndLocale.mtimeMs === candidate.mtimeMs &&
+        cachedStagesAndLocale.size === candidate.size
+      ) {
+        return {
+          stages: cachedStagesAndLocale.stages,
+          locale: cachedStagesAndLocale.locale
+        }
+      }
+    } else {
+      cachedStagesAndLocale = null
     }
   } catch {
+    cachedStagesAndLocale = null
+  }
+  try {
+    stagesDiskReadCountForTest += 1
+    const disk = readFromDisk()
+    if (disk.kind === 'ok') {
+      if (stat !== null) {
+        cachedStagesAndLocale = {
+          path: routingPath,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          stages: disk.config.stages,
+          locale: disk.config.locale
+        }
+      } else {
+        cachedStagesAndLocale = null
+      }
+      return { stages: disk.config.stages, locale: disk.config.locale }
+    }
+    cachedStagesAndLocale = null
+  } catch {
+    cachedStagesAndLocale = null
     // Fall back cleanly to empty config
   }
   const empty = createEmptyConfig(DEFAULT_LOCALE)
@@ -202,6 +330,7 @@ export function createLiveMonitorController(
   let lastStatusBarKey: string | null = null
   let lastBroadcastIdleKey: string | null = null
   let focusSeq = 0
+  let focusTargetSeq = 0
   let lastAuthoritativeFocusSeq = -1
   let cachedFocusedWorkspaceId: string | null = null
   let cachedFocusedDisplayName: string | null = null
@@ -637,7 +766,255 @@ export function createLiveMonitorController(
     debounceTimer.unref?.()
   }
 
+  const runFocusCli = async (
+    args: readonly string[],
+    timeout: number
+  ): Promise<{ stdout: string; stderr?: string }> => {
+    const orcaBin = findOrcaCliBinary()
+    if (customFocusCliRunnerForTest !== null) {
+      return customFocusCliRunnerForTest(orcaBin, args, { timeout })
+    }
+    const res = await execFileAsync(orcaBin, [...args], {
+      timeout,
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024
+    })
+    return {
+      stdout: typeof res.stdout === 'string' ? res.stdout : String(res.stdout ?? ''),
+      stderr: typeof res.stderr === 'string' ? res.stderr : String(res.stderr ?? '')
+    }
+  }
+
   return {
+    async handleLiveFocusTarget(input: LiveFocusTargetInput): Promise<LiveFocusTargetResult> {
+      if (!isAlive()) {
+        return { ok: false, mode: 'none', reason: 'unavailable' }
+      }
+      const workspaceId = normalizeOptionalId(input?.workspaceId)
+      if (!workspaceId) {
+        return { ok: false, mode: 'none', reason: 'invalid_target' }
+      }
+
+      if (
+        !canRunLiveFocusCli() &&
+        !orca.host.has('workspace.open') &&
+        !orca.host.has('terminal.focus')
+      ) {
+        return { ok: true, mode: 'skipped_isolated' }
+      }
+
+      const mySeq = ++focusTargetSeq
+      const isSuperseded = (): boolean => !isAlive() || mySeq !== focusTargetSeq
+
+      // Step A — Terminal Pane Precision Focus
+      let resolvedTerminalId = normalizeOptionalId(input?.terminalId)
+      if (!resolvedTerminalId) {
+        const paneKey = normalizeOptionalId(input?.paneKey)
+        const sessionId = normalizeOptionalId(input?.orcaSessionId)
+        if (paneKey && paneKey.startsWith('term_')) {
+          resolvedTerminalId = paneKey
+        } else if (sessionId && orca.host.has('agents.list')) {
+          try {
+            const listed = await orca.host.call('agents.list', { workspaceId })
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            const matchedAgent = listed?.agents?.find(
+              (a) =>
+                a.sessionId === sessionId &&
+                typeof a.terminalId === 'string' &&
+                a.terminalId.trim().length > 0
+            )
+            if (matchedAgent?.terminalId) {
+              resolvedTerminalId = matchedAgent.terminalId.trim()
+            }
+          } catch {
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            // Ignore agents.list errors and continue to Step B
+          }
+        }
+      }
+
+      if (resolvedTerminalId) {
+        if (isSuperseded()) {
+          return { ok: false, mode: 'none', reason: 'superseded' }
+        }
+        if (orca.host.has('terminal.focus')) {
+          try {
+            const res = await orca.host.call('terminal.focus', {
+              terminalId: resolvedTerminalId
+            })
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            if (res?.focused === true) {
+              scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
+              return { ok: true, mode: 'terminal' }
+            }
+          } catch {
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            // Fall through to CLI or Step B
+          }
+        }
+        if (canRunLiveFocusCli()) {
+          if (isSuperseded()) {
+            return { ok: false, mode: 'none', reason: 'superseded' }
+          }
+          try {
+            const res = await runFocusCli(
+              ['terminal', 'switch', '--terminal', resolvedTerminalId, '--json'],
+              FOCUS_TERMINAL_CLI_TIMEOUT_MS
+            )
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            if (parseCliOkFlag(res.stdout) !== false) {
+              scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
+              return { ok: true, mode: 'terminal' }
+            }
+          } catch {
+            if (isSuperseded()) {
+              return { ok: false, mode: 'none', reason: 'superseded' }
+            }
+            // Fall through to Step B
+          }
+        }
+      }
+
+      // Step B — Workspace Open / Activate
+      const isRemoteWorkspaceId =
+        workspaceId.startsWith('ssh:') ||
+        workspaceId.startsWith('runtime:') ||
+        workspaceId.startsWith('wsl:')
+      let candidatePath = normalizeOptionalId(input?.workspacePath)
+      if (!candidatePath && !isRemoteWorkspaceId && workspaceId.includes('::')) {
+        candidatePath = normalizeOptionalId(workspaceId.slice(workspaceId.indexOf('::') + 2))
+      }
+      const localPath =
+        !isRemoteWorkspaceId &&
+        candidatePath &&
+        (candidatePath.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(candidatePath))
+          ? candidatePath
+          : null
+      const matchPath = candidatePath
+      const isLocalPathMissing = (): boolean => Boolean(localPath && !fs.existsSync(localPath))
+
+      if (isSuperseded()) {
+        return { ok: false, mode: 'none', reason: 'superseded' }
+      }
+
+      if (orca.host.has('workspace.open')) {
+        try {
+          const opened = await orca.host.call('workspace.open', { workspaceId })
+          if (isSuperseded()) {
+            return { ok: false, mode: 'none', reason: 'superseded' }
+          }
+          if (opened?.opened === true) {
+            scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
+            return { ok: true, mode: 'workspace' }
+          }
+        } catch (err) {
+          if (isSuperseded()) {
+            return { ok: false, mode: 'none', reason: 'superseded' }
+          }
+          const errCode = (err as { code?: string } | null)?.code
+          if (errCode !== 'capability_denied' && errCode !== 'not_permitted') {
+            if (orca.host.has('workspace.list')) {
+              try {
+                const listRes = await orca.host.call('workspace.list')
+                if (isSuperseded()) {
+                  return { ok: false, mode: 'none', reason: 'superseded' }
+                }
+                const matched = listRes?.workspaces?.find(
+                  (w) =>
+                    w.id === workspaceId ||
+                    (matchPath !== null &&
+                      normalizeComparePathSimple(w.path) ===
+                        normalizeComparePathSimple(matchPath))
+                )
+                if (matched && matched.id !== workspaceId) {
+                  try {
+                    const openedAlt = await orca.host.call('workspace.open', {
+                      workspaceId: matched.id
+                    })
+                    if (isSuperseded()) {
+                      return { ok: false, mode: 'none', reason: 'superseded' }
+                    }
+                    if (openedAlt?.opened === true) {
+                      scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
+                      return { ok: true, mode: 'workspace' }
+                    }
+                  } catch {
+                    if (isSuperseded()) {
+                      return { ok: false, mode: 'none', reason: 'superseded' }
+                    }
+                  }
+                } else if (!matched && listRes?.truncated !== true) {
+                  return { ok: false, mode: 'none', reason: 'workspace_closed' }
+                }
+              } catch {
+                if (isSuperseded()) {
+                  return { ok: false, mode: 'none', reason: 'superseded' }
+                }
+              }
+            }
+            if (isLocalPathMissing()) {
+              return { ok: false, mode: 'none', reason: 'workspace_closed' }
+            }
+          }
+        }
+      }
+
+      if (canRunLiveFocusCli()) {
+        if (isSuperseded()) {
+          return { ok: false, mode: 'none', reason: 'superseded' }
+        }
+        if (isLocalPathMissing()) {
+          return { ok: false, mode: 'none', reason: 'workspace_closed' }
+        }
+        const selector = workspaceId.includes('::')
+          ? `id:${workspaceId}`
+          : localPath
+            ? `path:${localPath}`
+            : workspaceId
+        try {
+          const res = await runFocusCli(
+            ['worktree', 'activate', '--worktree', selector, '--json'],
+            FOCUS_WORKTREE_CLI_TIMEOUT_MS
+          )
+          if (isSuperseded()) {
+            return { ok: false, mode: 'none', reason: 'superseded' }
+          }
+          if (parseCliOkFlag(res.stdout) !== false) {
+            scheduleDebouncedRefresh(WORKSPACE_EVENT_DEBOUNCE_MS)
+            return { ok: true, mode: 'workspace' }
+          }
+          const combined = `${res.stdout}\n${res.stderr ?? ''}`
+          if (isWorkspaceNotFoundText(combined) || isLocalPathMissing()) {
+            return { ok: false, mode: 'none', reason: 'workspace_closed' }
+          }
+        } catch (err) {
+          if (isSuperseded()) {
+            return { ok: false, mode: 'none', reason: 'superseded' }
+          }
+          const errObj = err as { message?: string; stdout?: string; stderr?: string } | null
+          const combined = `${errObj?.message ?? ''}\n${errObj?.stdout ?? ''}\n${errObj?.stderr ?? ''}`
+          if (isWorkspaceNotFoundText(combined) || isLocalPathMissing()) {
+            return { ok: false, mode: 'none', reason: 'workspace_closed' }
+          }
+        }
+      }
+
+      if (isLocalPathMissing()) {
+        return { ok: false, mode: 'none', reason: 'workspace_closed' }
+      }
+      return { ok: false, mode: 'none', reason: 'unavailable' }
+    },
+
     async handleLiveGet(input) {
       if (input && 'pinnedWorkspaceId' in input) {
         activePinnedWorkspaceId = normalizeOptionalId(input.pinnedWorkspaceId)
@@ -836,7 +1213,9 @@ export function createLiveMonitorController(
       lastStatusBarKey = null
       lastBroadcastIdleKey = null
       focusSeq = 0
+      focusTargetSeq = 0
       lastAuthoritativeFocusSeq = -1
+      cachedStagesAndLocale = null
       activePinnedWorkspaceId = null
       cachedFocusedWorkspaceId = null
       cachedFocusedDisplayName = null

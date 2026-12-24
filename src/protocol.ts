@@ -1,5 +1,9 @@
 // Panel <-> worker typed RPC & event contract for novarave.model-router (v2.3.3).
-import type { LiveMonitorSnapshot } from './live/types'
+import type {
+  LiveFocusTargetInput,
+  LiveFocusTargetResult,
+  LiveMonitorSnapshot
+} from './live/types'
 import type { RouterSnapshot, RoutingConfig, StageConfig, StageId, UiLocale } from './types'
 
 export {}
@@ -84,6 +88,11 @@ declare module 'orca' {
     /** Consume one-shot intent to open the live monitor tab after model-router.openLive. */
     'live.consumeOpenIntent': {
       output: { openLive: boolean }
+    }
+    /** Focus/open a workspace or terminal pane in Orca when clicking a Live Monitor card or tag. */
+    'live.focusTarget': {
+      input: LiveFocusTargetInput
+      output: LiveFocusTargetResult
     }
   }
 

@@ -1,8 +1,8 @@
 // Strictly read-only live route monitor collector for novarave.model-router (v2.3.3).
 // Invokes Orca CLI & `ps` via execFile (never shell) with bounded timeouts, concurrency, and settled worker-show LRU cache.
 import { execFile } from 'node:child_process'
-import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { findOrcaCliBinary, isIsolatedCheckOrTestHost, resolveHomeDir } from '../storage-sync'
 import {
@@ -26,12 +26,14 @@ import {
 } from './classifier'
 import {
   HERMES_SESSION_MODEL_SOURCE,
+  clearHermesSessionCache,
   loadHermesSessionModels,
   scratchDirHashForOrcaSessionId,
   type HermesSessionModelMap
 } from './hermes-sessions'
 import {
   ORCA_SESSION_DB_MODEL_SOURCE,
+  clearOrcaDbCache,
   defaultOrcaOrchestrationDbPath,
   defaultOrcaSessionDbPath,
   loadOrcaSessionModels,
@@ -83,6 +85,12 @@ export interface StageDispatchRunRecord {
 
 const STAGE_DISPATCH_RUN_STALE_MS = 3 * 3600_000
 const STAGE_DISPATCH_RUN_KEEP_MS = 6 * 3600_000
+const MAX_STAGE_DISPATCH_RUN_FILE_CACHE = 512
+
+const stageDispatchRunFileCache = new Map<
+  string,
+  { mtimeMs: number; size: number; parsed: StageDispatchRunRecord | null }
+>()
 
 function parseStageDispatchRun(raw: unknown): StageDispatchRunRecord | null {
   if (!raw || typeof raw !== 'object') return null
@@ -122,17 +130,49 @@ export function loadStageDispatchRuns(
   dir: string = process.env.MODEL_ROUTER_STAGE_RUNS_DIR ||
     join(resolveHomeDir(), '.orca', 'stage-dispatch-runs')
 ): StageDispatchRunRecord[] {
+  const dirPrefix = dir.endsWith(sep) ? dir : `${dir}${sep}`
   let names: string[] = []
   try {
     names = readdirSync(dir)
   } catch {
+    for (const key of stageDispatchRunFileCache.keys()) {
+      if (key.startsWith(dirPrefix)) {
+        stageDispatchRunFileCache.delete(key)
+      }
+    }
     return []
   }
+
+  if (stageDispatchRunFileCache.size > MAX_STAGE_DISPATCH_RUN_FILE_CACHE) {
+    stageDispatchRunFileCache.clear()
+  }
+
+  const seenPaths = new Set<string>()
   const out: StageDispatchRunRecord[] = []
   for (const name of names) {
     if (!name.endsWith('.json')) continue
+    const filePath = join(dir, name)
+    seenPaths.add(filePath)
     try {
-      const parsed = parseStageDispatchRun(JSON.parse(readFileSync(join(dir, name), 'utf8')))
+      const st = statSync(filePath)
+      const cached = stageDispatchRunFileCache.get(filePath)
+      let parsed: StageDispatchRunRecord | null
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        parsed = cached.parsed
+      } else {
+        parsed = parseStageDispatchRun(JSON.parse(readFileSync(filePath, 'utf8')))
+        if (
+          stageDispatchRunFileCache.size >= MAX_STAGE_DISPATCH_RUN_FILE_CACHE &&
+          !stageDispatchRunFileCache.has(filePath)
+        ) {
+          stageDispatchRunFileCache.clear()
+        }
+        stageDispatchRunFileCache.set(filePath, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          parsed
+        })
+      }
       if (!parsed) continue
       if (nowMs - parsed.updatedAt > STAGE_DISPATCH_RUN_KEEP_MS) continue
       out.push(parsed)
@@ -140,6 +180,13 @@ export function loadStageDispatchRuns(
       // ignore malformed / concurrently-replaced run files
     }
   }
+
+  for (const key of stageDispatchRunFileCache.keys()) {
+    if (key.startsWith(dirPrefix) && !seenPaths.has(key)) {
+      stageDispatchRunFileCache.delete(key)
+    }
+  }
+
   out.sort((a, b) => b.updatedAt - a.updatedAt)
   return out
 }
@@ -287,6 +334,9 @@ let collectorCacheEpoch = 0
 export function clearLiveCollectorCache(): void {
   collectorCacheEpoch += 1
   settledWorkerShowCache.clear()
+  stageDispatchRunFileCache.clear()
+  clearOrcaDbCache()
+  clearHermesSessionCache()
 }
 
 export function getSettledWorkerShowCacheSize(): number {
@@ -921,7 +971,8 @@ function parseAgentEntry(
   if (!isRecord(raw)) return []
   const orcaSessionId = readString(raw.orcaSessionId)
   const rawAddress = readString(raw.address)
-  const rawTerminal = readString(raw.terminal) ?? readString(raw.terminalId)
+  const terminalId = readString(raw.terminalId)
+  const rawTerminal = readString(raw.terminal) ?? terminalId
   const rawConversationId = readString(raw.conversationId)
   const rawRunId = readString(raw.runId)
   const paneKey = readString(raw.paneKey) ?? rawAddress ?? orcaSessionId ?? fallbackKeyPrefix
@@ -1071,7 +1122,7 @@ function parseAgentEntry(
       ? linkedDispatch.stageAssessment
       : computedAssessment
 
-  const currentSession: LiveAgentSession = {
+  const currentSession = {
     paneKey,
     orcaSessionId,
     agentType,
@@ -1091,9 +1142,10 @@ function parseAgentEntry(
     ...(resolvedEffort ? { effort: resolvedEffort } : {}),
     ...(resolvedModelSource ? { modelSource: resolvedModelSource } : {}),
     ...(linkedDispatch ? { linkedDispatchId: linkedDispatch.dispatchId } : {}),
+    ...(terminalId ? { terminalId } : {}),
     isChild: isSubworker,
     childrenCount: rawChildren.length
-  }
+  } as LiveAgentSession
 
   agentHandlesMap.set(currentSession, new Set(ownHandles))
   if (rawRunId) {
@@ -1492,13 +1544,32 @@ export interface CollectLiveSnapshotOptions {
   orcaOrchestrationDbPath?: string | null
 }
 
+function hasHermesRawAgent(rawAgents: readonly unknown[]): boolean {
+  for (const raw of rawAgents) {
+    if (!isRecord(raw)) continue
+    const agentType = readString(raw.agentType)
+    if (agentType && agentType.toLowerCase().includes('hermes')) {
+      return true
+    }
+    if (Array.isArray(raw.children) && raw.children.length > 0 && hasHermesRawAgent(raw.children)) {
+      return true
+    }
+  }
+  return false
+}
+
 async function resolveHermesSessionModelsForCollection(
-  options: CollectLiveSnapshotOptions
+  options: CollectLiveSnapshotOptions,
+  worktrees: readonly RawWorktreeEntry[]
 ): Promise<HermesSessionModelMap | null> {
-  if (options.hermesHomeDir !== undefined && options.hermesHomeDir !== null) {
+  if (options.hermesHomeDir !== undefined) {
+    if (options.hermesHomeDir === null) return null
     return loadHermesSessionModels({ homeDir: options.hermesHomeDir })
   }
   if (isIsolatedCheckOrTestHost()) {
+    return null
+  }
+  if (!worktrees.some((wt) => hasHermesRawAgent(wt.rawAgents))) {
     return null
   }
   return loadHermesSessionModels()
@@ -1611,8 +1682,11 @@ export async function collectLiveMonitorSnapshot(
     workerListRes.status === 'fulfilled' ? parseWorkerList(workerListRes.value.stdout) : null
   const inboxEntries =
     inboxRes.status === 'fulfilled' ? parseInbox(inboxRes.value.stdout) : null
+  const psStdout = psRes.status === 'fulfilled' ? psRes.value.stdout : ''
   const hermesProcesses: LiveHermesProcess[] =
-    psRes.status === 'fulfilled' ? parseHermesPsOutput(psRes.value.stdout, stages, locale) : []
+    psStdout && psStdout.toLowerCase().includes('hermes')
+      ? parseHermesPsOutput(psStdout, stages, locale)
+      : []
 
   const anyOrcaSucceeded = worktrees !== null || workers !== null || inboxEntries !== null
   if (!anyOrcaSucceeded || worktrees === null) {
@@ -1739,7 +1813,7 @@ export async function collectLiveMonitorSnapshot(
   }
 
   const [hermesSessionModels, orcaSessionModels, orcaTaskTitles] = await Promise.all([
-    resolveHermesSessionModelsForCollection(options),
+    resolveHermesSessionModelsForCollection(options, worktrees),
     resolveOrcaSessionModelsForCollection(options, [...lookupSessionIds]),
     resolveOrcaTaskTitlesForCollection(options, [...lookupTaskIds])
   ])
@@ -1912,40 +1986,80 @@ export async function collectLiveMonitorSnapshot(
   const rawStallByAgent = new Map<LiveAgentSession, LiveStallLevel>()
   const draftByWorktreeId = new Map<string, WorkspaceDraft>()
 
+  // Pre-index allDispatches once in O(D) to avoid O(W * D * C) nested linear scans.
+  interface IndexedDispatch {
+    index: number
+    dispatch: LiveDispatchRecord
+  }
+  const dispatchesByWorkspace = new Map<string, IndexedDispatch[]>()
+  const dispatchesByRepoId = new Map<string, IndexedDispatch[]>()
+  for (let i = 0; i < allDispatches.length; i += 1) {
+    const d = allDispatches[i]!
+    if (!d.workspace) continue
+    const entry: IndexedDispatch = { index: i, dispatch: d }
+    let byWs = dispatchesByWorkspace.get(d.workspace)
+    if (!byWs) {
+      byWs = []
+      dispatchesByWorkspace.set(d.workspace, byWs)
+    }
+    byWs.push(entry)
+    const sepIdx = d.workspace.indexOf('::')
+    if (sepIdx > 0) {
+      const repoPrefix = d.workspace.slice(0, sepIdx)
+      let byRepo = dispatchesByRepoId.get(repoPrefix)
+      if (!byRepo) {
+        byRepo = []
+        dispatchesByRepoId.set(repoPrefix, byRepo)
+      }
+      byRepo.push(entry)
+    }
+  }
+
   // Pass 1: match dispatches per workspace and parse agents with raw stall levels.
   const workspaceDrafts: WorkspaceDraft[] = rawWorktrees.map((wt, index) => {
     const isFocused = index === focusedIndex
-    const matchedDispatches: LiveDispatchRecord[] = []
+    const matchedEntries: IndexedDispatch[] = []
     const matchedDispatchIds = new Set<string>()
-    const addDispatch = (d: LiveDispatchRecord): void => {
+    const addIndexedDispatch = (entry: IndexedDispatch): void => {
+      const d = entry.dispatch
       if (!matchedDispatchIds.has(d.dispatchId)) {
         matchedDispatchIds.add(d.dispatchId)
-        matchedDispatches.push(d)
+        matchedEntries.push(entry)
         if (d.workspace && d.workspace !== wt.worktreeId) {
           knownChildWorktreeIds.add(d.workspace)
         }
       }
     }
 
-    for (const d of allDispatches) {
-      if (!d.workspace) continue
-      if (d.workspace === wt.worktreeId) {
-        addDispatch(d)
-        continue
-      }
-      if (wt.childWorktreeIds.includes(d.workspace)) {
-        addDispatch(d)
-        continue
-      }
-      if (
-        wt.repoId &&
-        !wt.repoId.startsWith('folder-workspace:') &&
-        d.workspace.startsWith(`${wt.repoId}::`) &&
-        (wt.isMainWorktree || !existingWorktreeIds.has(d.workspace))
-      ) {
-        addDispatch(d)
+    const directMatches = dispatchesByWorkspace.get(wt.worktreeId)
+    if (directMatches) {
+      for (const entry of directMatches) {
+        addIndexedDispatch(entry)
       }
     }
+    for (const childId of wt.childWorktreeIds) {
+      const childMatches = dispatchesByWorkspace.get(childId)
+      if (childMatches) {
+        for (const entry of childMatches) {
+          addIndexedDispatch(entry)
+        }
+      }
+    }
+    if (wt.repoId && !wt.repoId.startsWith('folder-workspace:')) {
+      const repoMatches = dispatchesByRepoId.get(wt.repoId)
+      if (repoMatches) {
+        for (const entry of repoMatches) {
+          const ws = entry.dispatch.workspace
+          if (ws && (wt.isMainWorktree || !existingWorktreeIds.has(ws))) {
+            addIndexedDispatch(entry)
+          }
+        }
+      }
+    }
+    if (matchedEntries.length > 1) {
+      matchedEntries.sort((a, b) => a.index - b.index)
+    }
+    const matchedDispatches: LiveDispatchRecord[] = matchedEntries.map((entry) => entry.dispatch)
 
     const workspaceDispatchByTaskId = new Map<string, LiveDispatchRecord>()
     for (const d of matchedDispatches) {

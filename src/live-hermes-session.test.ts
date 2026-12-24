@@ -450,7 +450,8 @@ test('v2.3.3 collector + custom-provider ps leaf matching + view-live rendering'
       requests: {
         'routing.get': makeRoutingSnapshot('en'),
         'live.get': async () => ({ ...snap, pendingOpenLiveTab: true }),
-        'live.consumeOpenIntent': async () => ({ openLive: false })
+        'live.consumeOpenIntent': async () => ({ openLive: false }),
+        'live.focusTarget': async () => ({ ok: true, mode: 'workspace' as const })
       }
     })
   })
