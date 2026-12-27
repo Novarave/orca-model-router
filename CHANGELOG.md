@@ -4,6 +4,19 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.11] - 2026-12-27
+
+### Marketplace Description Polish & Indexer Hygiene / 商店简介优化与审核细节清理
+- **Concise Marketplace Description (`orca-plugin.json`)**:
+  - Rewrote the plugin `description` to be concise and scannable on Orca's community marketplace card (focusing on 4-stage multi-model routing, automatic quota failover, live task & duration monitoring, cross-family review checks, and EN/ZH UI).
+  - Removed the deprecated `publisher` field (since `engines.orca` is `>=1.4.248` and Orca derives it from the repository owner).
+  - 精简优化插件商店卡片简介文案，突出核心价值；按官方索引器提示移除已弃用的 `publisher` 字段。
+- **Align Generated Rule Text (`src/storage/render.ts`)**:
+  - Updated the two OpenCode handbook lines in `src/storage/render.ts` to accurately state that `--auto` is off by default and only enabled with explicit `--auto-approve` when not in `readonly` mode (resolving the non-blocking note from community review Issue #1).
+  - 同步修正 `src/storage/render.ts` 中两处生成规则文案，准确说明 `--auto` 默认关闭、仅显式传入 `--auto-approve` 且非 `readonly` 时启用。
+
+---
+
 ## [2.4.10] - 2026-12-27
 
 ### Security Hardening for `bin/stage-dispatch.py` / `bin/stage-dispatch.py` 安全加固（社区审核修复）

@@ -1,10 +1,9 @@
 {
   "manifestVersion": 2,
-  "publisher": "novarave",
   "id": "model-router",
   "name": "Multi-Model Dynamic Router",
-  "version": "2.4.10",
-  "description": "Global 4-stage multi-model routing panel (Plan / Build / Review / Ops) with blank-guided setup, EN/ZH bilingual UI, live route monitor, Hermes session model lookup, stage-dispatch failover runner, official Antigravity effort mapping, multi-provider quota overview, auto-generated stage notes, and safe atomic global rule sync.",
+  "version": "2.4.11",
+  "description": "Orchestrate Plan, Build, Review, and Ops across multiple AI models in Orca. Track quotas across Antigravity, Codex, OpenCode, and Hermes with automatic failover (stage-dispatch.py, opt-in --auto-approve), cross-family review checks, and dispatch simulation. Includes a Live Monitor with run and task duration tracking, click-to-jump navigation, atomic global rule sync, and a bilingual EN/ZH UI.",
   "author": {
     "name": "Novarave",
     "url": "https://github.com/Novarave"
