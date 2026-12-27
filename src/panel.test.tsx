@@ -1721,7 +1721,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.8')
+  assert.equal(PLUGIN_VERSION, '2.4.9')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1969,7 +1969,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.8' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.9' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -3639,5 +3639,105 @@ test('v2.4.7 cross-workspace dispatch drill-down in All Active and out-of-order 
     assert.deepEqual(ui.refusals, [])
   } finally {
     await ui.unmount()
+  }
+})
+
+test('v2.4.9 Live Monitor displays project single-run total duration and per-dispatch duration (EN & ZH)', async () => {
+  const now = 1_800_500_000_000
+  const baseSnapshot: LiveMonitorSnapshot = {
+    generatedAt: now,
+    focusedWorkspaceId: 'ws-dur',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    hermesProcesses: [],
+    statusBarText: 'Live: Idle',
+    statusBarTone: 'neutral',
+    statusBarTooltip: 'Idle',
+    pendingOpenLiveTab: true,
+    workspaces: [
+      {
+        worktreeId: 'ws-dur',
+        repo: 'demo-repo',
+        displayName: 'main',
+        path: '/tmp/demo-repo',
+        branch: 'main',
+        status: 'idle',
+        isFocused: true,
+        workspaceKind: 'main',
+        activeAgentCount: 0,
+        stalledCount: 0,
+        waitingCount: 0,
+        latestVerdict: 'PASS',
+        runStartedAt: now - 255_000,
+        runCompletedAt: now,
+        totalDurationMs: 255_000,
+        isRunActive: false,
+        activeStageAssessment: { stage: 'review', confidence: 'exact', reason: 'test' },
+        agents: [],
+        dispatches: [
+          {
+            dispatchId: 'disp-dur-1',
+            taskId: 'task-dur-1',
+            runId: 'run-dur-1',
+            workspace: 'ws-dur',
+            workspaceRepo: 'demo-repo',
+            state: 'succeeded',
+            stage: 'settled',
+            liveness: 'exited',
+            waitingOnHuman: null,
+            model: 'antigravity/claude-opus-5-5',
+            effort: 'medium',
+            modelSource: 'worker-show',
+            verdict: 'PASS',
+            subjectSnippet: 'Review changes',
+            from: 'worker-1',
+            followUpOf: null,
+            stageAssessment: { stage: 'review', confidence: 'exact', reason: 'test' },
+            startedAt: now - 165_000,
+            completedAt: now,
+            durationMs: 165_000
+          }
+        ]
+      }
+    ]
+  }
+
+  // EN
+  const hostEn = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'en' }),
+      'live.get': () => baseSnapshot,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+  const uiEn = await mount(panel, { host: hostEn })
+  try {
+    await uiEn.settled()
+    assert.ok(uiEn.find({ type: 'Text', text: 'Total duration 4m 15s' }))
+    assert.ok(uiEn.find({ type: 'Text', text: 'Model: claude-opus-5-5 · Duration 2m 45s' }))
+    assert.deepEqual(uiEn.errors, [])
+  } finally {
+    await uiEn.unmount()
+  }
+
+  // ZH
+  const hostZh = mockHost({
+    requests: {
+      'routing.get': () =>
+        makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'zh' }),
+      'live.get': () => baseSnapshot,
+      'live.consumeOpenIntent': () => ({ openLive: false })
+    }
+  })
+  const uiZh = await mount(panel, { host: hostZh })
+  try {
+    await uiZh.settled()
+    assert.ok(uiZh.find({ type: 'Text', text: '本轮总用时 4 分 15 秒' }))
+    assert.ok(uiZh.find({ type: 'Text', text: '用的模型：claude-opus-5-5 · 用时 2 分 45 秒' }))
+    assert.deepEqual(uiZh.errors, [])
+  } finally {
+    await uiZh.unmount()
   }
 })

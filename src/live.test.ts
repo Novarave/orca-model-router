@@ -36,7 +36,9 @@ import { formatLiveStatusBar } from './live/status-bar'
 import {
   ORCA_SESSION_DB_MODEL_SOURCE,
   loadOrcaSessionModels,
+  loadOrcaTaskTimings,
   loadOrcaTaskTitles,
+  parseOrcaDbTimestampMs,
   sanitizeSafeOrcaId
 } from './live/orca-db'
 import type { LiveMonitorSnapshot } from './live/types'
@@ -3890,6 +3892,251 @@ test('pickActiveStageDispatchRun ignores settled dispatches, dead PIDs, and unkn
     assert.equal(loaded[0]?.pid, 42424)
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('parseOrcaDbTimestampMs and loadOrcaTaskTimings compute single-run project and dispatch durations', async () => {
+  // 1) Timestamp normalization (SQLite UTC without Z, ISO-8601, epoch ms, invalid)
+  assert.equal(
+    parseOrcaDbTimestampMs('2026-12-25 12:00:00'),
+    Date.parse('2026-12-25T12:00:00Z')
+  )
+  assert.equal(
+    parseOrcaDbTimestampMs('2026-12-25T12:05:30.500Z'),
+    Date.parse('2026-12-25T12:05:30.500Z')
+  )
+  assert.equal(parseOrcaDbTimestampMs(1_800_000_000_123), 1_800_000_000_123)
+  assert.equal(parseOrcaDbTimestampMs(''), null)
+  assert.equal(parseOrcaDbTimestampMs('not-a-date'), null)
+  assert.equal(parseOrcaDbTimestampMs(-10), null)
+
+  // 2) Read-only SQLite lookup + collector single-run aggregation
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-timings-'))
+  const dbPath = path.join(tmpDir, 'orchestration.db')
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        task_title TEXT,
+        display_name TEXT,
+        created_at TEXT,
+        completed_at TEXT
+      );
+      INSERT INTO tasks (id, task_title, display_name, created_at, completed_at) VALUES
+        ('task_done_1', 'Build backend', 'Build backend', '2026-12-25 12:00:00', '2026-12-25T12:02:00.000Z'),
+        ('task_done_2', 'Review backend', 'Review backend', '2026-12-25 12:01:30', '2026-12-25T12:04:15.000Z'),
+        ('task_old_run', 'Old task', 'Old task', '2026-12-24 08:00:00', '2026-12-24T08:10:00.000Z');
+    `)
+    db.close()
+
+    clearLiveCollectorCache()
+    const timingMap = await loadOrcaTaskTimings(dbPath, ['task_done_1', 'task_done_2'])
+    assert.equal(timingMap.get('task_done_1')?.startedAt, Date.parse('2026-12-25T12:00:00Z'))
+    assert.equal(timingMap.get('task_done_1')?.completedAt, Date.parse('2026-12-25T12:02:00.000Z'))
+
+    const nowMs = Date.parse('2026-12-25T12:10:00.000Z')
+    const runner: LiveCommandRunner = {
+      async exec(_bin, args) {
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    worktreeId: 'repo-a::/tmp/repo-a',
+                    repoId: 'repo-a',
+                    repo: 'repo-a',
+                    displayName: 'main',
+                    path: '/tmp/repo-a',
+                    branch: 'main',
+                    status: 'idle',
+                    isActive: true,
+                    isMainWorktree: true,
+                    agents: []
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                workers: [
+                  {
+                    dispatchId: 'ctx_1',
+                    taskId: 'task_done_1',
+                    runId: 'run_latest',
+                    state: 'succeeded',
+                    liveness: 'exited',
+                    workspace: 'repo-a::/tmp/repo-a'
+                  },
+                  {
+                    dispatchId: 'ctx_2',
+                    taskId: 'task_done_2',
+                    runId: 'run_latest',
+                    state: 'succeeded',
+                    liveness: 'exited',
+                    workspace: 'repo-a::/tmp/repo-a'
+                  },
+                  {
+                    dispatchId: 'ctx_old',
+                    taskId: 'task_old_run',
+                    runId: 'run_old',
+                    state: 'succeeded',
+                    liveness: 'exited',
+                    workspace: 'repo-a::/tmp/repo-a'
+                  }
+                ]
+              }
+            })
+          }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+        }
+        return { stdout: '' }
+      }
+    }
+
+    const snap = await collectLiveMonitorSnapshot({
+      runner,
+      orcaBin: 'orca',
+      nowMs,
+      stages: makeSampleStages('en'),
+      locale: 'en',
+      orcaOrchestrationDbPath: dbPath
+    })
+    const ws = snap.workspaces.find((w) => w.worktreeId === 'repo-a::/tmp/repo-a')
+    assert.ok(ws)
+    // Single-run duration for run_latest = 12:04:15 - 12:00:00 = 255_000 ms (4m 15s), NOT including run_old!
+    assert.equal(ws.isRunActive, false)
+    assert.equal(ws.runStartedAt, Date.parse('2026-12-25T12:00:00Z'))
+    assert.equal(ws.runCompletedAt, Date.parse('2026-12-25T12:04:15.000Z'))
+    assert.equal(ws.totalDurationMs, 255_000)
+
+    const d1 = ws.dispatches.find((d) => d.dispatchId === 'ctx_1')
+    const d2 = ws.dispatches.find((d) => d.dispatchId === 'ctx_2')
+    assert.equal(d1?.durationMs, 120_000)
+    assert.equal(d2?.durationMs, 165_000)
+
+    // 3) Active stage-dispatch WITHOUT dispatchId must NOT pull in an unrelated older live dispatch's start time
+    const stageRunsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-mr-stage-dur-'))
+    const prevStageRunsEnv = process.env.MODEL_ROUTER_STAGE_RUNS_DIR
+    const liveDbPath = path.join(stageRunsDir, 'orchestration.db')
+    const liveDb = new DatabaseSync(liveDbPath)
+    try {
+      liveDb.exec(`
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, created_at TEXT, completed_at TEXT);
+        INSERT INTO tasks (id, task_title, display_name, created_at, completed_at) VALUES
+          ('task_live_old', 'Earlier live run', 'Earlier live run', '2026-12-25 09:00:00', NULL);
+      `)
+      liveDb.close()
+      const stageStartMs = Date.parse('2026-12-25T10:00:00.000Z')
+      const stageNowMs = Date.parse('2026-12-25T10:05:00.000Z')
+      fs.writeFileSync(
+        path.join(stageRunsDir, 'stage-nodisp.json'),
+        JSON.stringify({
+          runId: 'stage-nodisp-1',
+          stage: 'plan',
+          repo: '/tmp/repo-b',
+          status: 'running',
+          startedAt: stageStartMs,
+          updatedAt: stageNowMs - 5_000,
+          current: { index: 1, model: 'opencode/workbuddy/cn:glm-5.4', dispatchId: null }
+        }),
+        'utf8'
+      )
+      process.env.MODEL_ROUTER_STAGE_RUNS_DIR = stageRunsDir
+      clearLiveCollectorCache()
+      const snap2 = await collectLiveMonitorSnapshot({
+        runner: {
+          async exec(_bin, args) {
+            if (args[0] === 'worktree' && args[1] === 'ps') {
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  result: {
+                    worktrees: [
+                      {
+                        worktreeId: 'repo-b::/tmp/repo-b',
+                        repoId: 'repo-b',
+                        repo: 'repo-b',
+                        displayName: 'main',
+                        path: '/tmp/repo-b',
+                        branch: 'main',
+                        status: 'idle',
+                        isActive: true,
+                        isMainWorktree: true,
+                        agents: []
+                      }
+                    ]
+                  }
+                })
+              }
+            }
+            if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  result: {
+                    workers: [
+                      {
+                        dispatchId: 'ctx_live_old',
+                        taskId: 'task_live_old',
+                        runId: 'run_other',
+                        state: 'running',
+                        liveness: 'live',
+                        workspace: 'repo-b::/tmp/repo-b'
+                      }
+                    ]
+                  }
+                })
+              }
+            }
+            if (args[0] === 'orchestration' && args[1] === 'inbox') {
+              return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }) }
+            }
+            return { stdout: '' }
+          }
+        },
+        orcaBin: 'orca',
+        nowMs: stageNowMs,
+        stages: makeSampleStages('en'),
+        locale: 'en',
+        stageRunsDir,
+        orcaOrchestrationDbPath: liveDbPath
+      })
+      const wsB = snap2.workspaces.find((w) => w.worktreeId === 'repo-b::/tmp/repo-b')
+      assert.ok(wsB)
+      assert.equal(wsB.isRunActive, true)
+      assert.equal(wsB.runStartedAt, stageStartMs)
+      assert.equal(wsB.totalDurationMs, 300_000) // 5m, NOT 65m
+    } finally {
+      if (prevStageRunsEnv === undefined) {
+        delete process.env.MODEL_ROUTER_STAGE_RUNS_DIR
+      } else {
+        process.env.MODEL_ROUTER_STAGE_RUNS_DIR = prevStageRunsEnv
+      }
+      try {
+        liveDb.close()
+      } catch {
+        // already closed
+      }
+      fs.rmSync(stageRunsDir, { recursive: true, force: true })
+    }
+  } finally {
+    try {
+      db.close()
+    } catch {
+      // already closed
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true })
     clearLiveCollectorCache()
   }
 })

@@ -4,6 +4,22 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.9] - 2026-12-25
+
+### Live Monitor Project Total Duration & Per-Dispatch Duration / 实时监控新增项目单次总用时与子任务用时展示
+- **Read-Only Task Timing Lookup (`src/live/orca-db.ts`, `src/live/types.ts`)**:
+  - Added `parseOrcaDbTimestampMs` (normalizing SQLite UTC `'YYYY-MM-DD HH:MM:SS'`, ISO-8601 strings, and epoch ms) and strictly read-only, fingerprint-cached `loadOrcaTaskTimings` querying only `id, created_at, completed_at` from `orchestration.db` (`tasks`, zero PII).
+  - Extended `LiveDispatchRecord` with `startedAt`, `completedAt`, `durationMs`, and `LiveWorkspaceView` with `runStartedAt`, `runCompletedAt`, `totalDurationMs`, `isRunActive`.
+  - 新增 `parseOrcaDbTimestampMs`（兼容 SQLite 无 `Z` 的 UTC 时间字符串、ISO-8601 与毫秒时间戳）与严格只读、指纹缓存的 `loadOrcaTaskTimings`（仅查 `tasks` 表 `id, created_at, completed_at`，零 PII）。
+  - 为 `LiveDispatchRecord` 新增 `startedAt` / `completedAt` / `durationMs`，为 `LiveWorkspaceView` 新增 `runStartedAt` / `runCompletedAt` / `totalDurationMs` / `isRunActive`。
+- **Single-Run Project Total Duration & Bilingual UI (`src/live/collector.ts`, `src/panel/view-live.tsx`)**:
+  - `computeWorkspaceRunTiming` calculates the current/latest single-run total elapsed time (anchored on active `stage-dispatch` run, latest dispatch `runId` group from earliest start to latest completion/`nowMs`, or falling back to active chat `stateStartedAt`) without mixing unrelated historical runs.
+  - Project summary card displays `本轮总用时` / `Total duration` (completed) or `本轮已用时` / `Elapsed` (running); each dispatched task row displays `用时` / `Duration` or `已用时` / `Elapsed`.
+  - `computeWorkspaceRunTiming` 按单轮聚合项目总用时（优先当前活跃 `stage-dispatch`；其次按最新派发所在 `runId` 分组取最早开始到最晚完成或当前时间；无派发记录时回退至当前活跃聊天 `stateStartedAt`），不混入无关历史任务。
+  - 项目概览卡片展示「本轮总用时 / 本轮已用时」（英文 `Total duration / Elapsed`），派出去的任务列表每条任务同步展示「用时 / 已用时」。
+
+---
+
 ## [2.4.8] - 2026-12-24
 
 ### Live Monitor Stale Active Status Fix / 实时监控「全部活跃」误显已完成项目修复

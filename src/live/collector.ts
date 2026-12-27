@@ -37,9 +37,11 @@ import {
   defaultOrcaOrchestrationDbPath,
   defaultOrcaSessionDbPath,
   loadOrcaSessionModels,
+  loadOrcaTaskTimings,
   loadOrcaTaskTitles,
   type OrcaSessionModelMap,
   type OrcaSessionModelRecord,
+  type OrcaTaskTimingMap,
   type OrcaTaskTitleMap
 } from './orca-db'
 import { formatLiveStatusBar } from './status-bar'
@@ -1654,6 +1656,132 @@ async function resolveOrcaTaskTitlesForCollection(
   return loadOrcaTaskTitles(defaultOrcaOrchestrationDbPath(), taskIds)
 }
 
+async function resolveOrcaTaskTimingsForCollection(
+  options: CollectLiveSnapshotOptions,
+  taskIds: readonly string[]
+): Promise<OrcaTaskTimingMap | null> {
+  if (taskIds.length === 0) {
+    return null
+  }
+  if (options.orcaOrchestrationDbPath !== undefined) {
+    if (options.orcaOrchestrationDbPath === null) return null
+    return loadOrcaTaskTimings(options.orcaOrchestrationDbPath, taskIds)
+  }
+  if (isIsolatedCheckOrTestHost()) {
+    return null
+  }
+  return loadOrcaTaskTimings(defaultOrcaOrchestrationDbPath(), taskIds)
+}
+
+function computeWorkspaceRunTiming(
+  agents: readonly LiveAgentSession[],
+  dispatches: readonly LiveDispatchRecord[],
+  stageRun: StageDispatchRunRecord | null,
+  nowMs: number
+): {
+  runStartedAt: number
+  runCompletedAt: number | null
+  totalDurationMs: number
+  isRunActive: boolean
+} | null {
+  // 1) Active stage-dispatch run anchors an active single run.
+  if (stageRun && Number.isFinite(stageRun.startedAt) && stageRun.startedAt > 0) {
+    let minStart = stageRun.startedAt
+    const activeRunId = stageRun.current?.dispatchId
+      ? (dispatches.find((d) => d.dispatchId === stageRun.current?.dispatchId)?.runId ?? null)
+      : null
+    if (activeRunId) {
+      for (const d of dispatches) {
+        if (d.startedAt == null || d.startedAt <= 0) continue
+        if (d.runId === activeRunId && d.startedAt < minStart) {
+          minStart = d.startedAt
+        }
+      }
+    }
+    return {
+      runStartedAt: minStart,
+      runCompletedAt: null,
+      totalDurationMs: Math.max(0, nowMs - minStart),
+      isRunActive: true
+    }
+  }
+
+  // 2) Latest dispatched run (grouped by runId when present) gives single-run total duration.
+  const timedDispatches = dispatches.filter(
+    (d) => typeof d.startedAt === 'number' && Number.isFinite(d.startedAt) && d.startedAt > 0
+  )
+  if (timedDispatches.length > 0) {
+    const liveTimed = timedDispatches.filter((d) => isLiveWorker(d.state, d.liveness))
+    const pool = liveTimed.length > 0 ? liveTimed : timedDispatches
+    let anchor = pool[0]!
+    let anchorTs = anchor.completedAt ?? anchor.startedAt!
+    for (let i = 1; i < pool.length; i++) {
+      const candidate = pool[i]!
+      const ts = candidate.completedAt ?? candidate.startedAt!
+      if (ts > anchorTs) {
+        anchor = candidate
+        anchorTs = ts
+      }
+    }
+    const group = anchor.runId
+      ? timedDispatches.filter((d) => d.runId === anchor.runId)
+      : [anchor]
+    let minStart = group[0]!.startedAt!
+    let maxCompleted: number | null = null
+    let groupActive = false
+    for (const d of group) {
+      if (d.startedAt! < minStart) minStart = d.startedAt!
+      if (isLiveWorker(d.state, d.liveness)) {
+        groupActive = true
+      } else if (typeof d.completedAt === 'number' && Number.isFinite(d.completedAt)) {
+        if (maxCompleted === null || d.completedAt > maxCompleted) {
+          maxCompleted = d.completedAt
+        }
+      }
+    }
+    if (groupActive) {
+      return {
+        runStartedAt: minStart,
+        runCompletedAt: null,
+        totalDurationMs: Math.max(0, nowMs - minStart),
+        isRunActive: true
+      }
+    }
+    if (maxCompleted !== null && maxCompleted >= minStart) {
+      return {
+        runStartedAt: minStart,
+        runCompletedAt: maxCompleted,
+        totalDurationMs: maxCompleted - minStart,
+        isRunActive: false
+      }
+    }
+  }
+
+  // 3) Fallback for active plain chat with no dispatch timing records.
+  let minAgentStart: number | null = null
+  for (const a of agents) {
+    if (a.state !== 'working') continue
+    if (
+      typeof a.stateStartedAt === 'number' &&
+      Number.isFinite(a.stateStartedAt) &&
+      a.stateStartedAt > 0
+    ) {
+      if (minAgentStart === null || a.stateStartedAt < minAgentStart) {
+        minAgentStart = a.stateStartedAt
+      }
+    }
+  }
+  if (minAgentStart !== null) {
+    return {
+      runStartedAt: minAgentStart,
+      runCompletedAt: null,
+      totalDurationMs: Math.max(0, nowMs - minAgentStart),
+      isRunActive: true
+    }
+  }
+  return null
+}
+
 export async function collectLiveMonitorSnapshot(
   options: CollectLiveSnapshotOptions = {}
 ): Promise<LiveMonitorSnapshot> {
@@ -1857,11 +1985,13 @@ export async function collectLiveMonitorSnapshot(
     }
   }
 
-  const [hermesSessionModels, orcaSessionModels, orcaTaskTitles] = await Promise.all([
-    resolveHermesSessionModelsForCollection(options, worktrees),
-    resolveOrcaSessionModelsForCollection(options, [...lookupSessionIds]),
-    resolveOrcaTaskTitlesForCollection(options, [...lookupTaskIds])
-  ])
+  const [hermesSessionModels, orcaSessionModels, orcaTaskTitles, orcaTaskTimings] =
+    await Promise.all([
+      resolveHermesSessionModelsForCollection(options, worktrees),
+      resolveOrcaSessionModelsForCollection(options, [...lookupSessionIds]),
+      resolveOrcaTaskTitlesForCollection(options, [...lookupTaskIds]),
+      resolveOrcaTaskTimingsForCollection(options, [...lookupTaskIds])
+    ])
 
   const worktreeRepoById = new Map<string, string>()
   for (const wt of worktrees ?? []) {
@@ -1942,6 +2072,19 @@ export async function collectLiveMonitorSnapshot(
       locale
     })
 
+    const timing = resolvedTaskId ? (orcaTaskTimings?.get(resolvedTaskId) ?? null) : null
+    const startedAt = timing?.startedAt ?? null
+    const dispatchLive = isLiveWorker(state, liveness)
+    const completedAt = !dispatchLive ? (timing?.completedAt ?? null) : null
+    const durationMs =
+      startedAt !== null
+        ? dispatchLive
+          ? Math.max(0, nowMs - startedAt)
+          : completedAt !== null && completedAt >= startedAt
+            ? completedAt - startedAt
+            : null
+        : null
+
     const record: LiveDispatchRecord = {
       dispatchId: w.dispatchId,
       taskId: resolvedTaskId,
@@ -1962,7 +2105,10 @@ export async function collectLiveMonitorSnapshot(
       ...(progressSnippet ? { progressSnippet } : {}),
       from: inbox?.from ?? show?.terminal ?? w.terminal,
       followUpOf: show?.followUpOf ?? null,
-      stageAssessment
+      stageAssessment,
+      ...(startedAt !== null ? { startedAt } : {}),
+      ...(completedAt !== null ? { completedAt } : {}),
+      ...(durationMs !== null ? { durationMs } : {})
     }
     allDispatches.push(record)
 
@@ -2450,6 +2596,7 @@ export async function collectLiveMonitorSnapshot(
       }
     }
 
+    const runTiming = computeWorkspaceRunTiming(agents, matchedDispatches, stageRun, nowMs)
     const view: LiveWorkspaceView = {
       worktreeId: wt.worktreeId,
       repo: wt.repo,
@@ -2467,7 +2614,15 @@ export async function collectLiveMonitorSnapshot(
       activeAgentCount,
       stalledCount,
       waitingCount,
-      latestVerdict
+      latestVerdict,
+      ...(runTiming
+        ? {
+            runStartedAt: runTiming.runStartedAt,
+            runCompletedAt: runTiming.runCompletedAt,
+            totalDurationMs: runTiming.totalDurationMs,
+            isRunActive: runTiming.isRunActive
+          }
+        : {})
     }
     return { view, draft, stageRun, countedDispatchIds }
   })

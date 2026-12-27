@@ -38,6 +38,13 @@ export interface OrcaSessionModelRecord {
 export type OrcaSessionModelMap = ReadonlyMap<string, OrcaSessionModelRecord>
 export type OrcaTaskTitleMap = ReadonlyMap<string, string>
 
+export interface OrcaTaskTimingRecord {
+  startedAt: number | null
+  completedAt: number | null
+}
+
+export type OrcaTaskTimingMap = ReadonlyMap<string, OrcaTaskTimingRecord>
+
 interface SqliteStatement {
   all(...params: unknown[]): unknown[]
 }
@@ -123,10 +130,30 @@ interface PerDbCache<V> {
 let cachedDatabaseSyncPromise: Promise<SqliteDatabaseSyncConstructor | null> | null = null
 let cachedSessionModels: PerDbCache<OrcaSessionModelRecord | null> | null = null
 let cachedTaskTitles: PerDbCache<string | null> | null = null
+let cachedTaskTimings: PerDbCache<OrcaTaskTimingRecord | null> | null = null
 
 export function clearOrcaDbCache(): void {
   cachedSessionModels = null
   cachedTaskTitles = null
+  cachedTaskTimings = null
+}
+
+/**
+ * Parse SQLite UTC timestamps (`YYYY-MM-DD HH:MM:SS`) or ISO-8601 strings
+ * (and finite positive epoch ms) into epoch milliseconds.
+ */
+export function parseOrcaDbTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : null
+  }
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) && ms > 0 ? ms : null
 }
 
 function setBoundedCacheEntry<V>(map: Map<string, V>, key: string, value: V): void {
@@ -473,6 +500,114 @@ export async function loadOrcaTaskTitles(
       }
       if (title) {
         out.set(safeId, title)
+      }
+    }
+  }
+
+  return out
+}
+
+/**
+ * Look up task start/completion timestamps (`created_at`, `completed_at`) from
+ * `orchestration.db` (`tasks`) for the given task IDs. Strictly read-only, zero PII.
+ */
+export async function loadOrcaTaskTimings(
+  dbPath: string | null | undefined,
+  taskIds: readonly string[]
+): Promise<OrcaTaskTimingMap> {
+  const out = new Map<string, OrcaTaskTimingRecord>()
+  if (!Array.isArray(taskIds) || taskIds.length === 0) {
+    return out
+  }
+
+  const uniqueSafeIds: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of taskIds) {
+    const safeId = sanitizeSafeOrcaId(rawId)
+    if (!safeId || seen.has(safeId)) continue
+    seen.add(safeId)
+    uniqueSafeIds.push(safeId)
+  }
+
+  if (uniqueSafeIds.length === 0) {
+    return out
+  }
+
+  const resolved = resolveReadableDbWithFingerprint(dbPath, defaultOrcaOrchestrationDbPath)
+  if (!resolved) {
+    return out
+  }
+
+  const { resolvedPath, fingerprint } = resolved
+  if (
+    cachedTaskTimings === null ||
+    cachedTaskTimings.path !== resolvedPath ||
+    cachedTaskTimings.fingerprint !== fingerprint
+  ) {
+    cachedTaskTimings = { path: resolvedPath, fingerprint, entries: new Map() }
+  }
+
+  const missingSafeIds: string[] = []
+  const missingSet = new Set<string>()
+  for (const safeId of uniqueSafeIds) {
+    if (cachedTaskTimings.entries.has(safeId)) {
+      const cached = cachedTaskTimings.entries.get(safeId)
+      if (cached) {
+        out.set(safeId, cached)
+      }
+    } else {
+      missingSafeIds.push(safeId)
+      missingSet.add(safeId)
+    }
+  }
+
+  if (missingSafeIds.length === 0) {
+    return out
+  }
+
+  const fetched = new Map<string, OrcaTaskTimingRecord>()
+  let querySucceeded = false
+  let db: SqliteDatabase | null = null
+  try {
+    db = await openReadOnlySqlite(resolvedPath)
+    if (!db) return out
+
+    for (let offset = 0; offset < missingSafeIds.length; offset += SQL_VARIABLE_CHUNK) {
+      const chunk = missingSafeIds.slice(offset, offset + SQL_VARIABLE_CHUNK)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = db
+        .prepare(`SELECT id, created_at, completed_at FROM tasks WHERE id IN (${placeholders})`)
+        .all(...chunk)
+
+      for (const row of rows) {
+        if (!isPlainObject(row) || typeof row.id !== 'string') continue
+        if (!missingSet.has(row.id)) continue
+        const startedAt = parseOrcaDbTimestampMs(row.created_at)
+        const completedAt = parseOrcaDbTimestampMs(row.completed_at)
+        if (startedAt !== null || completedAt !== null) {
+          fetched.set(row.id, { startedAt, completedAt })
+        }
+      }
+    }
+    querySucceeded = true
+  } catch {
+    return out
+  } finally {
+    closeSqliteQuietly(db)
+  }
+
+  if (querySucceeded) {
+    const canCache =
+      cachedTaskTimings !== null &&
+      cachedTaskTimings.path === resolvedPath &&
+      cachedTaskTimings.fingerprint === fingerprint
+    for (const safeId of missingSafeIds) {
+      const timing = fetched.get(safeId) ?? null
+      if (canCache && cachedTaskTimings) {
+        setBoundedCacheEntry(cachedTaskTimings.entries, safeId, timing)
+      }
+      if (timing) {
+        out.set(safeId, timing)
       }
     }
   }

@@ -68,6 +68,9 @@ export interface LiveDispatchRecord {
   from: string | null
   followUpOf: string | null
   stageAssessment: LiveStageAssessment
+  startedAt?: number | null
+  completedAt?: number | null
+  durationMs?: number | null
 }
 
 export interface LiveHermesProcess {
@@ -102,6 +105,10 @@ export interface LiveWorkspaceView {
   stalledCount: number
   waitingCount: number
   latestVerdict: LiveReviewVerdict | null
+  runStartedAt?: number | null
+  runCompletedAt?: number | null
+  totalDurationMs?: number | null
+  isRunActive?: boolean
 }
 
 export interface LiveMonitorSnapshot {

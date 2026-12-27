@@ -362,13 +362,37 @@ function renderProjectSummaryCard(
             `${workingChats} 个聊天 · ${backgroundTasks} 个子任务在运行`
           )
         : pickText(locale, `${workingChats} active chat(s)`, `${workingChats} 个聊天在运行`)
+  const hasTotalDuration =
+    typeof workspace.totalDurationMs === 'number' &&
+    Number.isFinite(workspace.totalDurationMs) &&
+    workspace.totalDurationMs >= 0
+  const totalDurationText = hasTotalDuration
+    ? workspace.isRunActive === true
+      ? pickText(
+          locale,
+          `Elapsed ${formatDuration(workspace.totalDurationMs, locale)}`,
+          `本轮已用时 ${formatDuration(workspace.totalDurationMs, locale)}`
+        )
+      : pickText(
+          locale,
+          `Total duration ${formatDuration(workspace.totalDurationMs, locale)}`,
+          `本轮总用时 ${formatDuration(workspace.totalDurationMs, locale)}`
+        )
+    : null
   return (
     <Card title={workspace.displayName} description={formatWorkspaceSubtitle(workspace, locale)}>
       <Row justify="between" align="center" gap="xs">
         <Box grow={true} minWidth={0}>
-          <Text size="xs" muted={true}>
-            {runningSummaryText}
-          </Text>
+          <Stack gap="none">
+            <Text size="xs" muted={true}>
+              {runningSummaryText}
+            </Text>
+            {totalDurationText ? (
+              <Text size="xs" muted={true}>
+                {totalDurationText}
+              </Text>
+            ) : null}
+          </Stack>
         </Box>
         <Box width={statusColWidth} shrink={false} align="end">
           <Badge tone={statusBadge.tone}>{statusBadge.text}</Badge>
@@ -1057,6 +1081,25 @@ function renderDispatchesCard(
                 : pickText(locale, `Model: ${shortModel}`, `用的模型：${shortModel}`)
               : pickText(locale, 'Model: Not recorded', '用的模型：模型未记录')
 
+            const hasItemDuration =
+              typeof item.durationMs === 'number' &&
+              Number.isFinite(item.durationMs) &&
+              item.durationMs >= 0
+            const durationText = hasItemDuration
+              ? inProgress
+                ? pickText(
+                    locale,
+                    `Elapsed ${formatDuration(item.durationMs, locale)}`,
+                    `已用时 ${formatDuration(item.durationMs, locale)}`
+                  )
+                : pickText(
+                    locale,
+                    `Duration ${formatDuration(item.durationMs, locale)}`,
+                    `用时 ${formatDuration(item.durationMs, locale)}`
+                  )
+              : null
+            const metaText = durationText ? `${modelText} · ${durationText}` : modelText
+
             return (
               <Stack key={item.dispatchId} gap="xs">
                 {idx > 0 ? <Separator /> : null}
@@ -1080,7 +1123,7 @@ function renderDispatchesCard(
                     </Box>
                   </Row>
                   <Text size="xs" muted={true}>
-                    {modelText}
+                    {metaText}
                   </Text>
                 </Stack>
               </Stack>
