@@ -4,6 +4,20 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.10] - 2026-12-27
+
+### Security Hardening for `bin/stage-dispatch.py` / `bin/stage-dispatch.py` 安全加固（社区审核修复）
+- **Never Pass API Keys via CLI Arguments (`bin/stage-dispatch.py`)**:
+  - Removed `--api-key <key>` from `_build_hermes_command()` subprocess `argv` so credentials are never exposed in OS process listings (`ps`).
+  - Added `_hermes_env()` to supply provider credentials strictly via the child process `env=` mapping (or let Hermes load its own credentials from `~/.hermes/.env`).
+  - 移除 `_build_hermes_command()` 中通过命令行参数传递的 `--api-key <key>`，避免凭据暴露在进程列表中；新增 `_hermes_env()` 改为通过子进程 `env=` 注入（或由 Hermes 自行读取 `~/.hermes/.env`）。
+- **Explicit Opt-In for Auto-Approve Flags (`bin/stage-dispatch.py`, `README.md`, `README.zh-CN.md`)**:
+  - Defaulted both `_build_hermes_command()` and `_build_opencode_command()` (and their runners) to non-auto-approve mode (`auto_approve=False`).
+  - Gated `--yolo` (Hermes) and `--auto` (OpenCode) behind an explicit `--auto-approve` opt-in CLI flag (never enabled in `readonly` mode), documented in `--help` and README files.
+  - Hermes 与 OpenCode 派发默认关闭自动批准模式（`auto_approve=False`）；仅在非 `readonly` 且显式传入 `--auto-approve` 时才附加 `--yolo` / `--auto`，并在 `--help` 与中英文 README 中明确说明。
+
+---
+
 ## [2.4.9] - 2026-12-25
 
 ### Live Monitor Project Total Duration & Per-Dispatch Duration / 实时监控新增项目单次总用时与子任务用时展示

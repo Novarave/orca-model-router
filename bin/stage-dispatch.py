@@ -1417,11 +1417,27 @@ def _dotenv_value(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+def _hermes_env(target: dict) -> dict[str, str]:
+    """Build subprocess environment for Hermes, supplying provider credentials via env= instead of CLI argv."""
+    env = os.environ.copy()
+    provider, _ = _split_hermes_model(target["model"])
+    if not provider:
+        provider = target.get("provider", "")
+    if provider and provider != "custom":
+        base_url, key_env = _read_provider_config(provider)
+        if base_url and key_env:
+            key = _dotenv_value(key_env)
+            if key and not env.get(key_env):
+                env[key_env] = key
+    return env
+
+
 def _build_hermes_command(
     target: dict,
     spec: str,
     *,
     redact_key: bool = False,
+    auto_approve: bool = False,
     readonly: bool = False,
 ) -> list[str]:
     resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
@@ -1432,27 +1448,27 @@ def _build_hermes_command(
     isolated = False
     # Isolate Hermes targets from the user's global fallback_providers chain so stage-dispatch
     # strictly controls failover order within the configured stage pool.
+    # Credentials are NEVER passed via --api-key in subprocess argv; they are supplied via env=
+    # (or loaded directly by Hermes from ~/.hermes/.env).
     if provider and provider != "custom":
         base_url, key_env = _read_provider_config(provider)
         if base_url:
             key = _dotenv_value(key_env) if key_env else ""
             if key:
                 cmd += ["--ignore-user-config"]
-                if not readonly:
+                if auto_approve and not readonly:
                     cmd.append("--yolo")
                 cmd += [
                     "--provider",
                     "custom",
                     "--base-url",
                     "<redacted>" if redact_key else base_url,
-                    "--api-key",
-                    "<redacted>" if redact_key else key,
                 ]
                 isolated = True
         else:
             # Built-in / OAuth Hermes provider (no custom base_url in config.yaml)
             cmd += ["--ignore-user-config"]
-            if not readonly:
+            if auto_approve and not readonly:
                 cmd.append("--yolo")
             cmd += ["--provider", provider]
             isolated = True
@@ -1500,7 +1516,7 @@ def _build_opencode_command(
     target: dict,
     spec: str,
     *,
-    auto_approve: bool = True,
+    auto_approve: bool = False,
     readonly: bool = False,
 ) -> list[str]:
     resolved_spec = os.path.abspath(os.path.expanduser(spec)) if spec and not os.path.isabs(spec) else spec
@@ -1723,9 +1739,15 @@ def _run_opencode_target(
     *,
     stall_timeout: float = 120.0,
     terminate_grace: float = 5.0,
+    auto_approve: bool = False,
     readonly: bool = False,
 ) -> dict:
-    cmd = _build_opencode_command(target, spec, auto_approve=not readonly, readonly=readonly)
+    cmd = _build_opencode_command(
+        target,
+        spec,
+        auto_approve=auto_approve and not readonly,
+        readonly=readonly,
+    )
     if not (shutil.which(cmd[0]) or (os.path.isfile(cmd[0]) and os.access(cmd[0], os.X_OK))):
         return {
             "ok": False,
@@ -1982,6 +2004,7 @@ def _run_hermes_process(
     *,
     timeout: float,
     cwd: str | None = None,
+    env: dict[str, str] | None = None,
     terminate_grace: float = 5.0,
 ) -> tuple[int | None, str, str, bool, bool]:
     """Run Hermes subprocess with guaranteed process-group terminate/kill + wait on timeout.
@@ -1994,6 +2017,7 @@ def _run_hermes_process(
         stderr=subprocess.PIPE,
         text=True,
         cwd=cwd,
+        env=env,
         start_new_session=True,
     )
     try:
@@ -2014,18 +2038,26 @@ def _run_hermes_target(
     workdir: str | None,
     *,
     terminate_grace: float = 5.0,
+    auto_approve: bool = False,
     readonly: bool = False,
 ) -> dict:
     _, model = _split_hermes_model(target["model"])
     if not model:
         model = target.get("targetModel", "")
-    cmd = _build_hermes_command(target, spec, redact_key=False, readonly=readonly)
+    cmd = _build_hermes_command(
+        target,
+        spec,
+        redact_key=False,
+        auto_approve=auto_approve and not readonly,
+        readonly=readonly,
+    )
     started = time.time()
     try:
         returncode, stdout, stderr, timed_out, terminated = _run_hermes_process(
             cmd,
             timeout=timeout,
             cwd=workdir,
+            env=_hermes_env(target),
             terminate_grace=terminate_grace,
         )
     except FileNotFoundError:
@@ -2801,6 +2833,12 @@ def main() -> int:
         default=[],
         help="Append a redacted/truncated (<=100 chars) accepted risk note to the task ledger (repeatable)",
     )
+    ap.add_argument(
+        "--auto-approve",
+        action="store_true",
+        default=False,
+        help="Explicitly opt in to auto-approve flags (--yolo for Hermes, --auto for OpenCode) when not in readonly mode (disabled by default)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args()
     if args.mode is None:
@@ -2881,7 +2919,7 @@ def main() -> int:
                     else _build_opencode_command(
                         target,
                         spec_file,
-                        auto_approve=not readonly_ok,
+                        auto_approve=args.auto_approve and not readonly_ok,
                         readonly=readonly_ok,
                     )
                 )
@@ -2901,6 +2939,7 @@ def main() -> int:
                         target,
                         spec_file,
                         redact_key=True,
+                        auto_approve=args.auto_approve and not readonly_ok,
                         readonly=readonly_ok,
                     )
                 )
@@ -3184,6 +3223,7 @@ def main() -> int:
                         args.timeout,
                         cli_workdir,
                         stall_timeout=args.stall_timeout,
+                        auto_approve=args.auto_approve and not readonly_ok,
                         readonly=readonly_ok,
                     )
                 elif target.get("cli") == "hermes":
@@ -3194,6 +3234,7 @@ def main() -> int:
                         spec_file,
                         args.timeout,
                         cli_workdir,
+                        auto_approve=args.auto_approve and not readonly_ok,
                         readonly=readonly_ok,
                     )
                 elif target.get("agent"):

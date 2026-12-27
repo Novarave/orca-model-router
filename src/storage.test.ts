@@ -1024,7 +1024,7 @@ with tempfile.TemporaryDirectory() as td:
     hm_cmd = dry_plan[1]["command"]
     orca_cmd = dry_plan[2]["command"]
     assert oc_cmd[oc_cmd.index("--file") + 1] == expected_abs_spec
-    assert "--auto" in oc_cmd
+    assert "--auto" not in oc_cmd
     assert hm_cmd[hm_cmd.index("--query-file") + 1] == expected_abs_spec
     assert orca_cmd[orca_cmd.index("--spec-file") + 1] == expected_abs_spec
     assert "spec.md" not in oc_cmd and "spec.md" not in hm_cmd and "spec.md" not in orca_cmd
@@ -1069,7 +1069,7 @@ with tempfile.TemporaryDirectory() as td:
     assert json.loads(live_oc.stdout)["ok"] is True
     oc_rec = json.loads(open(capture_oc, encoding="utf-8").read())
     assert oc_rec["cwd"] == expected_sub_dir
-    assert oc_rec["auto"] is True
+    assert oc_rec["auto"] is False
     assert oc_rec["spec"] == expected_abs_spec
     assert oc_rec["content"] == "CALLER_SPEC_CONTENT"
 
