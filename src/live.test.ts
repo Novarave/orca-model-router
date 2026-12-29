@@ -29,6 +29,8 @@ import {
   loadStageDispatchRuns,
   pickActiveStageDispatchRun,
   stripOrcaWorkerBoilerplate,
+  trackAgentTurnDuration,
+  trackWorkspaceWorkflowDuration,
   type LiveCommandRunner,
   type StageDispatchRunRecord
 } from './live/collector'
@@ -4137,6 +4139,77 @@ test('parseOrcaDbTimestampMs and loadOrcaTaskTimings compute single-run project 
       // already closed
     }
     fs.rmSync(tmpDir, { recursive: true, force: true })
+    clearLiveCollectorCache()
+  }
+})
+
+test('trackAgentTurnDuration records working->waiting->done turn duration and updates on next turn', () => {
+  clearLiveCollectorCache()
+  try {
+    const key = 'sess:turn-test-1'
+    const t0 = 1_800_600_000_000
+    // Initial done with no observed working start -> null
+    assert.equal(trackAgentTurnDuration(key, 'done', t0, t0 + 1_000), null)
+    // Turn 1 starts
+    assert.equal(trackAgentTurnDuration(key, 'working', t0 + 10_000, t0 + 12_000), null)
+    // Waiting keeps start
+    assert.equal(trackAgentTurnDuration(key, 'waiting', t0 + 40_000, t0 + 42_000), null)
+    // Turn 1 finishes at t0 + 95_000 -> 85_000 ms (1m 25s)
+    assert.equal(trackAgentTurnDuration(key, 'done', t0 + 95_000, t0 + 96_000), 85_000)
+    // Subsequent done polls preserve frozen 85_000 ms (do NOT reset to idle time)
+    assert.equal(trackAgentTurnDuration(key, 'done', t0 + 95_000, t0 + 500_000), 85_000)
+    // Turn 2 starts and finishes in 30_000 ms
+    assert.equal(trackAgentTurnDuration(key, 'working', t0 + 600_000, t0 + 601_000), 85_000)
+    assert.equal(trackAgentTurnDuration(key, 'done', t0 + 630_000, t0 + 631_000), 30_000)
+  } finally {
+    clearLiveCollectorCache()
+  }
+})
+
+test('trackWorkspaceWorkflowDuration bridges multi-phase idle gaps and freezes at lastBusyAt', () => {
+  clearLiveCollectorCache()
+  try {
+    const ws = 'repo::/tmp/venus'
+    const t0 = 1_800_800_000_000
+    // Never seen busy -> null
+    assert.equal(trackWorkspaceWorkflowDuration(ws, false, t0), null)
+    // Phase 1 busy for 60s
+    const p1Start = trackWorkspaceWorkflowDuration(ws, true, t0)
+    assert.equal(p1Start?.isRunActive, true)
+    assert.equal(p1Start?.totalDurationMs, 0)
+    const p1Mid = trackWorkspaceWorkflowDuration(ws, true, t0 + 60_000)
+    assert.equal(p1Mid?.totalDurationMs, 60_000)
+    // Short 15s idle gap between Phase 1 and Phase 2 (< 30s grace) -> SAME timer, stays active!
+    const gap = trackWorkspaceWorkflowDuration(ws, false, t0 + 75_000)
+    assert.equal(gap?.isRunActive, true)
+    assert.equal(gap?.runStartedAt, t0)
+    assert.equal(gap?.totalDurationMs, 75_000)
+    // Phase 2 resumes and finishes at t0 + 180_000 (total 3m)
+    const p2 = trackWorkspaceWorkflowDuration(ws, true, t0 + 80_000)
+    assert.equal(p2?.runStartedAt, t0)
+    assert.equal(p2?.totalDurationMs, 80_000)
+    trackWorkspaceWorkflowDuration(ws, true, t0 + 180_000)
+    // Truly idle past 30s grace window -> freezes at lastBusyAt (180_000 ms, NO 30s padding!)
+    const frozen = trackWorkspaceWorkflowDuration(ws, false, t0 + 210_000)
+    assert.equal(frozen?.isRunActive, false)
+    assert.equal(frozen?.runCompletedAt, t0 + 180_000)
+    assert.equal(frozen?.totalDurationMs, 180_000)
+    // Further idle polls stay frozen at 180_000 ms
+    const frozenLater = trackWorkspaceWorkflowDuration(ws, false, t0 + 600_000)
+    assert.equal(frozenLater?.isRunActive, false)
+    assert.equal(frozenLater?.totalDurationMs, 180_000)
+
+    // 513+ never-busy idle workspaces must NOT evict an active workflow entry
+    const busyWs = 'repo::/tmp/busy-parent'
+    trackWorkspaceWorkflowDuration(busyWs, true, t0 + 1_000_000)
+    for (let i = 0; i < 600; i++) {
+      assert.equal(trackWorkspaceWorkflowDuration(`idle::/tmp/ws-${i}`, false, t0 + 1_010_000), null)
+    }
+    const stillActive = trackWorkspaceWorkflowDuration(busyWs, false, t0 + 1_015_000)
+    assert.equal(stillActive?.isRunActive, true)
+    assert.equal(stillActive?.runStartedAt, t0 + 1_000_000)
+    assert.equal(stillActive?.totalDurationMs, 15_000)
+  } finally {
     clearLiveCollectorCache()
   }
 })

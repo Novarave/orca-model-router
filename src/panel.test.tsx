@@ -1721,7 +1721,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.11')
+  assert.equal(PLUGIN_VERSION, '2.4.13')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1969,7 +1969,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.11' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.13' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -3739,5 +3739,115 @@ test('v2.4.9 Live Monitor displays project single-run total duration and per-dis
     assert.deepEqual(uiZh.errors, [])
   } finally {
     await uiZh.unmount()
+  }
+})
+
+test('v2.4.12 Live Monitor shows frozen Last turn duration on done chats and hides idle elapsed (EN & ZH)', async () => {
+  const now = 1_800_700_000_000
+  const makeSnap = (lastTurnDurationMs?: number | null): LiveMonitorSnapshot => ({
+    generatedAt: now,
+    focusedWorkspaceId: 'ws-turn',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    hermesProcesses: [],
+    statusBarText: 'Live: Idle',
+    statusBarTone: 'neutral',
+    statusBarTooltip: 'Idle',
+    pendingOpenLiveTab: true,
+    workspaces: [
+      {
+        worktreeId: 'ws-turn',
+        repo: 'demo-repo',
+        displayName: 'main',
+        path: '/tmp/demo-repo',
+        branch: 'main',
+        status: 'idle',
+        isFocused: true,
+        workspaceKind: 'main',
+        activeAgentCount: 0,
+        stalledCount: 0,
+        waitingCount: 0,
+        latestVerdict: null,
+        activeStageAssessment: { stage: null, confidence: 'unknown', reason: 'none' },
+        dispatches: [],
+        agents: [
+          {
+            paneKey: 'pane-turn-1',
+            orcaSessionId: 'sess-turn-1',
+            agentType: 'antigravity',
+            state: 'done',
+            conversationName: 'Turn test',
+            promptSnippet: null,
+            toolName: null,
+            toolInputSnippet: null,
+            lastMessageSnippet: 'All done',
+            stateStartedAt: now - 300_000,
+            updatedAt: now - 300_000,
+            elapsedMs: 300_000,
+            idleMs: 300_000,
+            stallLevel: 'none',
+            stageAssessment: { stage: null, confidence: 'unknown', reason: 'none' },
+            isChild: false,
+            childrenCount: 0,
+            ...(lastTurnDurationMs !== undefined ? { lastTurnDurationMs } : {})
+          }
+        ]
+      }
+    ]
+  })
+
+  const uiEn = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'en' }),
+        'live.get': () => makeSnap(85_000),
+        'live.consumeOpenIntent': () => ({ openLive: false })
+      }
+    })
+  })
+  try {
+    await uiEn.settled()
+    assert.ok(uiEn.find({ type: 'Text', text: 'Last turn: 1m 25s' }))
+    assert.equal(uiEn.find({ type: 'Text', text: 'Elapsed: ' }), null)
+  } finally {
+    await uiEn.unmount()
+  }
+
+  const uiZh = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'zh' }),
+        'live.get': () => makeSnap(85_000),
+        'live.consumeOpenIntent': () => ({ openLive: false })
+      }
+    })
+  })
+  try {
+    await uiZh.settled()
+    assert.ok(uiZh.find({ type: 'Text', text: '本轮耗时：1 分 25 秒' }))
+    assert.equal(uiZh.find({ type: 'Text', text: '本轮已用时：' }), null)
+  } finally {
+    await uiZh.unmount()
+  }
+
+  const uiNoTurn = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'zh' }),
+        'live.get': () => makeSnap(null),
+        'live.consumeOpenIntent': () => ({ openLive: false })
+      }
+    })
+  })
+  try {
+    await uiNoTurn.settled()
+    assert.equal(uiNoTurn.find({ type: 'Text', text: '本轮已用时：' }), null)
+    assert.equal(uiNoTurn.find({ type: 'Text', text: '已进行：' }), null)
+  } finally {
+    await uiNoTurn.unmount()
   }
 })

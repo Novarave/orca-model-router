@@ -378,10 +378,171 @@ interface ParsedWorktreePsResult {
 const settledWorkerShowCache = new Map<string, RawWorkerShowData>()
 let collectorCacheEpoch = 0
 
+interface AgentTurnTrackEntry {
+  workingStartedAt: number | null
+  lastTurnDurationMs: number | null
+}
+
+const MAX_AGENT_TURN_CACHE = 1024
+const agentTurnStateCache = new Map<string, AgentTurnTrackEntry>()
+
+export function trackAgentTurnDuration(
+  key: string,
+  state: LiveAgentState,
+  stateStartedAt: number | null,
+  nowMs: number
+): number | null {
+  if (!key) return null
+  const validStart =
+    typeof stateStartedAt === 'number' && Number.isFinite(stateStartedAt) && stateStartedAt > 0
+      ? stateStartedAt
+      : null
+  let entry = agentTurnStateCache.get(key)
+  if (!entry) {
+    entry = { workingStartedAt: null, lastTurnDurationMs: null }
+    if (agentTurnStateCache.size >= MAX_AGENT_TURN_CACHE) {
+      const oldestKey = agentTurnStateCache.keys().next().value
+      if (oldestKey !== undefined) agentTurnStateCache.delete(oldestKey)
+    }
+    agentTurnStateCache.set(key, entry)
+  } else {
+    // Refresh insertion order for bounded LRU eviction
+    agentTurnStateCache.delete(key)
+    agentTurnStateCache.set(key, entry)
+  }
+
+  if (state === 'working') {
+    if (entry.workingStartedAt === null) {
+      entry.workingStartedAt = validStart ?? nowMs
+    } else if (validStart !== null && validStart > entry.workingStartedAt) {
+      // A newer working turn started without an observed done state in between
+      entry.workingStartedAt = validStart
+    }
+    return entry.lastTurnDurationMs
+  }
+
+  if (state === 'waiting' || state === 'blocked') {
+    // Turn is still in progress while waiting on human confirmation
+    return entry.lastTurnDurationMs
+  }
+
+  // state === 'done': freeze turn duration if we observed the active start
+  if (entry.workingStartedAt !== null) {
+    const endedAt =
+      validStart !== null && validStart >= entry.workingStartedAt ? validStart : nowMs
+    entry.lastTurnDurationMs = Math.max(0, endedAt - entry.workingStartedAt)
+    entry.workingStartedAt = null
+  }
+  return entry.lastTurnDurationMs
+}
+
+interface WorkspaceWorkflowTrackEntry {
+  startedAt: number | null
+  lastBusyAt: number | null
+  endedAt: number | null
+  frozenDurationMs: number | null
+}
+
+export const WORKFLOW_IDLE_GRACE_MS = 30_000
+const MAX_WORKSPACE_WORKFLOW_CACHE = 512
+const workspaceWorkflowCache = new Map<string, WorkspaceWorkflowTrackEntry>()
+
+export function trackWorkspaceWorkflowDuration(
+  worktreeId: string,
+  isBusy: boolean,
+  nowMs: number,
+  graceMs: number = WORKFLOW_IDLE_GRACE_MS,
+  initialStartedAt: number | null = null
+): {
+  runStartedAt: number | null
+  runCompletedAt: number | null
+  totalDurationMs: number
+  isRunActive: boolean
+} | null {
+  if (!worktreeId) return null
+  let entry = workspaceWorkflowCache.get(worktreeId)
+  if (!entry) {
+    if (!isBusy) {
+      // Never cache idle worktrees that have no active or frozen workflow
+      return null
+    }
+    entry = { startedAt: null, lastBusyAt: null, endedAt: null, frozenDurationMs: null }
+    if (workspaceWorkflowCache.size >= MAX_WORKSPACE_WORKFLOW_CACHE) {
+      // Prefer evicting a frozen (inactive) entry before touching any active/grace-window workflow
+      let evictKey: string | undefined
+      for (const [k, v] of workspaceWorkflowCache) {
+        if (v.startedAt === null) {
+          evictKey = k
+          break
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = workspaceWorkflowCache.keys().next().value
+      }
+      if (evictKey !== undefined) workspaceWorkflowCache.delete(evictKey)
+    }
+    workspaceWorkflowCache.set(worktreeId, entry)
+  } else {
+    workspaceWorkflowCache.delete(worktreeId)
+    workspaceWorkflowCache.set(worktreeId, entry)
+  }
+
+  if (isBusy) {
+    if (entry.startedAt === null) {
+      const validSeed =
+        typeof initialStartedAt === 'number' &&
+        Number.isFinite(initialStartedAt) &&
+        initialStartedAt > 0 &&
+        initialStartedAt <= nowMs
+          ? initialStartedAt
+          : null
+      entry.startedAt = validSeed ?? nowMs
+      entry.endedAt = null
+      entry.frozenDurationMs = null
+    }
+    entry.lastBusyAt = nowMs
+    return {
+      runStartedAt: entry.startedAt,
+      runCompletedAt: null,
+      totalDurationMs: Math.max(0, nowMs - entry.startedAt),
+      isRunActive: true
+    }
+  }
+
+  if (entry.startedAt !== null && entry.lastBusyAt !== null) {
+    if (nowMs - entry.lastBusyAt < graceMs) {
+      // Multi-phase handoff grace window: keep ONE continuous workflow timer
+      return {
+        runStartedAt: entry.startedAt,
+        runCompletedAt: null,
+        totalDurationMs: Math.max(0, nowMs - entry.startedAt),
+        isRunActive: true
+      }
+    }
+    // Truly idle past grace window: freeze at lastBusyAt (zero grace padding)
+    entry.frozenDurationMs = Math.max(0, entry.lastBusyAt - entry.startedAt)
+    entry.endedAt = entry.lastBusyAt
+    entry.startedAt = null
+    entry.lastBusyAt = null
+  }
+
+  if (entry.frozenDurationMs !== null) {
+    return {
+      runStartedAt: null,
+      runCompletedAt: entry.endedAt,
+      totalDurationMs: entry.frozenDurationMs,
+      isRunActive: false
+    }
+  }
+  return null
+}
+
 export function clearLiveCollectorCache(): void {
   collectorCacheEpoch += 1
   settledWorkerShowCache.clear()
   stageDispatchRunFileCache.clear()
+  agentTurnStateCache.clear()
+  workspaceWorkflowCache.clear()
   clearOrcaDbCache()
   clearHermesSessionCache()
 }
@@ -1169,6 +1330,9 @@ function parseAgentEntry(
       ? linkedDispatch.stageAssessment
       : computedAssessment
 
+  const turnTrackKey = orcaSessionId ? `sess:${orcaSessionId}` : `pane:${paneKey}`
+  const lastTurnDurationMs = trackAgentTurnDuration(turnTrackKey, state, stateStartedAt, nowMs)
+
   const currentSession = {
     paneKey,
     orcaSessionId,
@@ -1182,6 +1346,7 @@ function parseAgentEntry(
     stateStartedAt,
     updatedAt,
     elapsedMs,
+    ...(lastTurnDurationMs !== null ? { lastTurnDurationMs } : {}),
     idleMs,
     stallLevel,
     stageAssessment,
@@ -2741,6 +2906,29 @@ export async function collectLiveMonitorSnapshot(
 
     if (extraChildActive > 0) {
       meta.view.childActiveCount = extraChildActive
+    }
+  }
+
+  for (const meta of viewMetas) {
+    const v = meta.view
+    const isBusy =
+      v.activeAgentCount > 0 ||
+      (v.childActiveCount ?? 0) > 0 ||
+      v.waitingCount > 0 ||
+      v.hasActiveStageDispatch === true
+    const seedStart = v.isRunActive === true ? (v.runStartedAt ?? null) : null
+    const wf = trackWorkspaceWorkflowDuration(
+      v.worktreeId,
+      isBusy,
+      nowMs,
+      WORKFLOW_IDLE_GRACE_MS,
+      seedStart
+    )
+    if (wf) {
+      v.runStartedAt = wf.runStartedAt
+      v.runCompletedAt = wf.runCompletedAt
+      v.totalDurationMs = wf.totalDurationMs
+      v.isRunActive = wf.isRunActive
     }
   }
 

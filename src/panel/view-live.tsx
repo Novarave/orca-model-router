@@ -572,13 +572,24 @@ function renderCurrentChatCard(
           {pickText(locale, `Activity: ${activityLine}`, `正在做什么：${activityLine}`)}
         </Text>
 
-        {isValidTimestamp(selected.stateStartedAt) ? (
+        {selected.state !== 'done' && isValidTimestamp(selected.stateStartedAt) ? (
           <Row gap="none" align="center">
             <Text size="xs" muted={true}>
-              {pickText(locale, 'Elapsed: ', '已进行：')}
+              {pickText(locale, 'Elapsed: ', '本轮已用时：')}
             </Text>
             <RelativeTime at={selected.stateStartedAt} format="duration" muted={true} />
           </Row>
+        ) : selected.state === 'done' &&
+          typeof selected.lastTurnDurationMs === 'number' &&
+          Number.isFinite(selected.lastTurnDurationMs) &&
+          selected.lastTurnDurationMs >= 0 ? (
+          <Text size="xs" muted={true}>
+            {pickText(
+              locale,
+              `Last turn: ${formatDuration(selected.lastTurnDurationMs, locale)}`,
+              `本轮耗时：${formatDuration(selected.lastTurnDurationMs, locale)}`
+            )}
+          </Text>
         ) : null}
 
         {safePromptSummary ? (

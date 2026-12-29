@@ -33,6 +33,8 @@ export interface LiveAgentSession {
   stateStartedAt: number | null
   updatedAt: number | null
   elapsedMs: number | null
+  /** Frozen duration (ms) of the most recently completed turn observed by the live collector. */
+  lastTurnDurationMs?: number | null
   idleMs: number | null
   stallLevel: LiveStallLevel
   /** True when a working parent chat crossed the idle threshold while waiting on healthy active live child dispatches. */

@@ -4,6 +4,31 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.4.13] - 2026-12-29
+
+### Continuous Project Workflow Duration Across Multi-Phase Handoffs / 项目跨阶段连续总用时追踪
+- **Workspace-Level Continuous Workflow Timer (`src/live/collector.ts`)**:
+  - Added bounded LRU `trackWorkspaceWorkflowDuration()` (30-second idle grace window `WORKFLOW_IDLE_GRACE_MS`) driven by the workspace's full busy state (`activeAgentCount > 0 || childActiveCount > 0 || waitingCount > 0 || hasActiveStageDispatch`).
+  - Prevents multi-phase agent handoffs (e.g. parent briefly `done` while handing off to child worktrees or waking up for the next phase) from prematurely resetting the project total timer, and freezes cleanly at `lastBusyAt` once truly idle past the grace window (zero grace padding, no stale 3-hour `run_id` bleed).
+  - 新增项目级连续流程计时器 `trackWorkspaceWorkflowDuration()`（内置 30 秒跨阶段空窗宽限期 `WORKFLOW_IDLE_GRACE_MS`），综合主会话、子任务、子工作区与 `stage-dispatch` 活跃状态。
+  - 彻底避免多阶段切换间隙误判本轮结束重计，且彻底结束后精准冻结在最后活跃时刻 `lastBusyAt`（不虚增 30 秒宽限时长，也不再被 3 小时前老 `run_id` 污染）。
+
+---
+
+## [2.4.12] - 2026-12-29
+
+### Live Monitor Per-Turn Chat Duration Tracking / 实时监控新增单轮对话耗时冻结显示
+- **In-Memory Turn Duration Tracker (`src/live/types.ts`, `src/live/collector.ts`)**:
+  - Added optional `lastTurnDurationMs?: number | null` to `LiveAgentSession` and a bounded LRU tracker `trackAgentTurnDuration()` (cleared on `clearLiveCollectorCache()`).
+  - Records `workingStartedAt` when a chat enters `working`, keeps tracking across `waiting` / `blocked`, and freezes `lastTurnDurationMs` when the chat transitions to `done` (never resetting to idle time).
+  - 为 `LiveAgentSession` 新增可选 `lastTurnDurationMs`，并在采集器中新增有界 LRU 追踪器 `trackAgentTurnDuration()`：会话进入 `working` 时记录起点，`waiting`/`blocked` 期间保持计入，切换至 `done` 时冻结单轮耗时。
+- **Accurate Chat Card Duration Display (`src/panel/view-live.tsx`)**:
+  - While active (`working` / `waiting` / `blocked`), shows live ticking `本轮已用时：` / `Elapsed: `.
+  - Once finished (`done`), shows frozen `本轮耗时：X` / `Last turn: X` when captured during this session (and stops misleadingly showing idle duration as elapsed time).
+  - 进行中实时显示「本轮已用时」；完成后显示冻结的「本轮耗时」（英文 `Last turn:`），不再把空闲时间误显为「已进行」。
+
+---
+
 ## [2.4.11] - 2026-12-27
 
 ### Marketplace Description Polish & Indexer Hygiene / 商店简介优化与审核细节清理
