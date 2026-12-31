@@ -139,6 +139,30 @@ function cleanChatTitle(text: string): string {
   return withoutVerdict || cleaned
 }
 
+const MAX_DISPATCH_ROW_TITLE_WIDTH = 38
+const MAX_WORKSPACE_ROW_TITLE_WIDTH = 36
+
+function truncateByVisualWidth(text: string, maxWidth: number): string {
+  const input = text.trim()
+  if (!input || maxWidth <= 0) return ''
+  let width = 0
+  let totalWidth = 0
+  for (const ch of input) {
+    const code = ch.codePointAt(0) ?? 0
+    totalWidth += code > 0x2e80 ? 2 : 1
+  }
+  if (totalWidth <= maxWidth) return input
+  let out = ''
+  for (const ch of input) {
+    const code = ch.codePointAt(0) ?? 0
+    const w = code > 0x2e80 ? 2 : 1
+    if (width + w > maxWidth - 1) break
+    out += ch
+    width += w
+  }
+  return `${out.trimEnd()}…`
+}
+
 function truncateTabTitle(text: string, maxChars = MAX_CHAT_TAB_TITLE_CHARS): string {
   const candidate = cleanChatTitle(text)
   if (!candidate) return ''
@@ -381,14 +405,14 @@ function renderProjectSummaryCard(
     : null
   return (
     <Card title={workspace.displayName} description={formatWorkspaceSubtitle(workspace, locale)}>
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="sm">
         <Box grow={true} minWidth={0}>
           <Stack gap="none">
             <Text size="xs" muted={true}>
               {runningSummaryText}
             </Text>
             {totalDurationText ? (
-              <Text size="xs" muted={true}>
+              <Text size="sm" weight="semibold">
                 {totalDurationText}
               </Text>
             ) : null}
@@ -902,7 +926,11 @@ function renderModelCard(
   const stageColWidth = getLiveStageBadgeColWidth(locale)
 
   return (
-    <Card title={pickText(locale, 'Active Model', '正在用哪个模型')}>
+    <Stack gap="xs">
+      <Separator />
+      <Text size="xs" weight="semibold" muted={true}>
+        {pickText(locale, 'Active Model', '正在用哪个模型')}
+      </Text>
       <Stack gap="xs">
         {resolvedModel ? (
           <>
@@ -1001,20 +1029,25 @@ function renderModelCard(
                   <Stack gap="none">
                     <Row justify="between" align="center" gap="xs">
                       <Box grow={true} minWidth={0} align="start">
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          tone="neutral"
-                          tooltip={childLabel}
-                          onPress={() =>
-                            handleLiveSelectDispatch(item.dispatchId, workspace.worktreeId)
-                          }
-                        >
-                          {childLabel}
-                        </Button>
+                        <Row gap="xs" align="center">
+                          <Text size="xs" tone="accent">
+                            ●
+                          </Text>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            tone="neutral"
+                            tooltip={childLabel}
+                            onPress={() =>
+                              handleLiveSelectDispatch(item.dispatchId, workspace.worktreeId)
+                            }
+                          >
+                            {truncateByVisualWidth(childLabel, MAX_DISPATCH_ROW_TITLE_WIDTH)}
+                          </Button>
+                        </Row>
                       </Box>
                       <Box width={stageColWidth} shrink={false} align="end">
-                        <Badge tone="accent">{stageLabel}</Badge>
+                        <Badge tone={stageLabel ? 'neutral' : 'accent'}>{stageLabel}</Badge>
                       </Box>
                     </Row>
                     <Text size="xs" muted={true}>
@@ -1036,7 +1069,7 @@ function renderModelCard(
           </Stack>
         ) : null}
       </Stack>
-    </Card>
+    </Stack>
   )
 }
 
@@ -1049,13 +1082,15 @@ function renderDispatchesCard(
 ): OrcaNode {
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
   return (
-    <Card
-      title={pickText(
-        locale,
-        `Dispatched Tasks (${dispatches.length})`,
-        `派出去的任务（${dispatches.length}）`
-      )}
-    >
+    <Stack gap="xs">
+      <Separator />
+      <Text size="xs" weight="semibold" muted={true}>
+        {pickText(
+          locale,
+          `Dispatched Tasks (${dispatches.length})`,
+          `派出去的任务（${dispatches.length}）`
+        )}
+      </Text>
       {dispatches.length === 0 ? (
         <Text size="xs" muted={true}>
           {pickText(locale, 'No dispatched tasks in this project yet.', '当前项目还没有派出去的任务')}
@@ -1111,23 +1146,36 @@ function renderDispatchesCard(
               : null
             const metaText = durationText ? `${modelText} · ${durationText}` : modelText
 
+            const timelineDot = inProgress
+              ? { glyph: '●', tone: 'accent' as Tone }
+              : statusTone === 'danger'
+                ? { glyph: '×', tone: 'danger' as Tone }
+                : statusTone === 'warning'
+                  ? { glyph: '◐', tone: 'warning' as Tone }
+                  : { glyph: '○', tone: 'neutral' as Tone }
+
             return (
               <Stack key={item.dispatchId} gap="xs">
                 {idx > 0 ? <Separator /> : null}
                 <Stack gap="none">
                   <Row justify="between" align="center" gap="xs">
                     <Box grow={true} minWidth={0} align="start">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        tone="neutral"
-                        tooltip={titleText}
-                        onPress={() =>
-                          handleLiveSelectDispatch(item.dispatchId, workspaceWorktreeId)
-                        }
-                      >
-                        {titleText}
-                      </Button>
+                      <Row gap="xs" align="center">
+                        <Text size="xs" tone={timelineDot.tone}>
+                          {timelineDot.glyph}
+                        </Text>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          tone="neutral"
+                          tooltip={titleText}
+                          onPress={() =>
+                            handleLiveSelectDispatch(item.dispatchId, workspaceWorktreeId)
+                          }
+                        >
+                          {truncateByVisualWidth(titleText, MAX_DISPATCH_ROW_TITLE_WIDTH)}
+                        </Button>
+                      </Row>
                     </Box>
                     <Box width={statusColWidth} shrink={false} align="end">
                       <Badge tone={statusTone}>{statusText}</Badge>
@@ -1142,7 +1190,7 @@ function renderDispatchesCard(
           })}
         </Stack>
       )}
-    </Card>
+    </Stack>
   )
 }
 
@@ -1243,13 +1291,13 @@ function renderWorkspaceRow(
       <Box grow={true} minWidth={0} align="start">
         <Button
           size="xs"
-          variant={isSelected ? 'solid' : 'outline'}
+          variant={isSelected ? 'solid' : 'ghost'}
           tone={isSelected ? 'accent' : 'neutral'}
           icon="folder"
           tooltip={fullButtonLabel}
           onPress={() => handleLiveSelectWorkspace(ws.worktreeId)}
         >
-          {fullButtonLabel}
+          {truncateByVisualWidth(fullButtonLabel, MAX_WORKSPACE_ROW_TITLE_WIDTH)}
         </Button>
       </Box>
       <Box width={statusColWidth} shrink={false} align="end">
@@ -1286,10 +1334,16 @@ function renderAllActiveWorkspacesCard(
   const statusColWidth = getLiveStatusBadgeColWidth(locale)
 
   return (
-    <Card
-      title={pickText(locale, 'All Projects', '所有项目')}
-      description={pickText(locale, 'Click any project to inspect details', '点击任意项目查看详情')}
-    >
+    <Stack gap="xs">
+      <Separator />
+      <Row justify="between" align="center" gap="xs">
+        <Text size="xs" weight="semibold" muted={true}>
+          {pickText(locale, 'All Projects', '所有项目')}
+        </Text>
+        <Text size="xs" muted={true}>
+          {pickText(locale, 'Click to inspect', '点击查看详情')}
+        </Text>
+      </Row>
       {primaryList.length === 0 && overflowIdle.length === 0 ? (
         <Text size="xs" muted={true}>
           {pickText(locale, 'No active projects detected.', '当前没有检测到任何活跃项目')}
@@ -1315,7 +1369,7 @@ function renderAllActiveWorkspacesCard(
           ) : null}
         </Stack>
       )}
-    </Card>
+    </Stack>
   )
 }
 

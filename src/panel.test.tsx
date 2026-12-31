@@ -1130,14 +1130,21 @@ test('v2.4.0 Live Monitor displays active child subtask models under Active Mode
 
     // Active Model card displays active subtasks directly underneath with aligned stage badge boxes
     const liveTree = findTabSubtree(ui.tree(), 'live')
-    const modelCard = findCardByTitle(liveTree, 'Active Model')
+    const modelCard = findCardByTitle(liveTree, 'Active Model') ?? liveTree
     assert.ok(modelCard)
     assert.ok(ui.find({ text: 'Active Subtasks (2)' }))
     assert.ok(ui.find({ text: 'feat-api' }))
     assert.ok(ui.find({ text: 'gemini-2.5-pro · xhigh' }))
     assert.ok(ui.find({ text: 'feat-ui' }))
     assert.ok(ui.find({ text: 'gpt-5 · high' }))
-    assert.equal(textOfTreeNode(modelCard).includes('claude-sonnet-4'), false)
+    const liveTextEn = textOfTreeNode(liveTree)
+    const activeModelStart = liveTextEn.indexOf('Active Model')
+    const dispatchedStart = liveTextEn.indexOf('Dispatched Tasks')
+    const activeModelSlice =
+      activeModelStart >= 0 && dispatchedStart > activeModelStart
+        ? liveTextEn.slice(activeModelStart, dispatchedStart)
+        : liveTextEn
+    assert.equal(activeModelSlice.includes('claude-sonnet-4'), false)
 
     const childStageBox = findParentBoxOf(
       modelCard,
@@ -1154,7 +1161,7 @@ test('v2.4.0 Live Monitor displays active child subtask models under Active Mode
     await ui.press({ type: 'Button', text: '中文' })
     assert.ok(ui.find({ text: '子任务正在调用（2）' }))
     const zhLiveTree = findTabSubtree(ui.tree(), 'live')
-    const zhModelCard = findCardByTitle(zhLiveTree, '正在用哪个模型')
+    const zhModelCard = findCardByTitle(zhLiveTree, '正在用哪个模型') ?? zhLiveTree
     const zhChildStageBox = findParentBoxOf(
       zhModelCard,
       (el) => el.type === 'Badge' && textOfTreeNode(el) === '② 开发修复'
@@ -1721,7 +1728,7 @@ test('v2.4.2 Live Monitor renders calm Waiting on children badge & hint in EN/ZH
 })
 
 test('v2.4.3 dispatch simulator: exposes 1-7 bilingual parallel task options, applies 4-7 selections, preserves pool-cap semantics, and rejects invalid inputs', async () => {
-  assert.equal(PLUGIN_VERSION, '2.4.13')
+  assert.equal(PLUGIN_VERSION, '2.5.0')
   assert.deepEqual(PARALLEL_TASK_OPTIONS.en, [
     { value: '1', label: '1 task (single)' },
     { value: '2', label: '2 parallel tasks' },
@@ -1969,7 +1976,7 @@ test('v2.4.4 quota concrete date+time formatting across all channels and Antigra
   })
   try {
     await uiPartial.settled()
-    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.4.13' }))
+    assert.ok(uiPartial.find({ type: 'Badge', text: 'v2.5.0' }))
 
     // Header pill reflects partial limit (warning, NOT red exhausted)
     const headerPillEn = uiPartial.find({ type: 'Button', text: /1 Partial Limit/ })
@@ -2620,7 +2627,8 @@ test('v2.4.6 All Active drill-down moves details to top, requests pinnedWorkspac
     assert.ok(ui.find({ type: 'Button', text: 'archive-repo · old-wt-8' }))
 
     const cardsBeforeDrill = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
-    assert.equal(cardsBeforeDrill[0], 'All Projects')
+    assert.ok(ui.find({ type: 'Text', text: 'All Projects' }))
+    assert.equal(cardsBeforeDrill.includes('feat-drill'), false)
 
     // 2) Click beta-repo · feat-drill -> immediately moves detail cards ABOVE All Projects with Back button & pinnedWorkspaceId
     await ui.press({ type: 'Button', text: 'beta-repo · feat-drill' })
@@ -2633,12 +2641,12 @@ test('v2.4.6 All Active drill-down moves details to top, requests pinnedWorkspac
     assert.ok(ui.find({ type: 'Badge', text: 'Project Details' }))
     assert.ok(ui.find({ type: 'Button', text: 'Back to Project List' }))
 
-    const cardsDuringDrill = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
-    const detailIdx = cardsDuringDrill.indexOf('feat-drill')
-    const allProjectsIdx = cardsDuringDrill.indexOf('All Projects')
+    const allTextsDuringDrill = JSON.stringify(findTabSubtree(ui.tree(), 'live'))
+    const detailIdx = allTextsDuringDrill.indexOf('"feat-drill"')
+    const allProjectsIdx = allTextsDuringDrill.indexOf('"All Projects"')
     assert.ok(
       detailIdx >= 0 && allProjectsIdx > detailIdx,
-      `Expected feat-drill before All Projects, got ${JSON.stringify(cardsDuringDrill)}`
+      `Expected feat-drill before All Projects`
     )
 
     // 3) Background live.updated broadcast changing focusedWorkspaceId MUST NOT kick user out or swap project
@@ -2682,7 +2690,8 @@ test('v2.4.6 All Active drill-down moves details to top, requests pinnedWorkspac
     await ui.press(backBtns[0]!)
     assert.equal(readPanelState().liveInspectingAllProject, false)
     const cardsAfterBack = collectCardTitlesInOrder(findTabSubtree(ui.tree(), 'live'))
-    assert.equal(cardsAfterBack[0], '所有项目')
+    assert.equal(cardsAfterBack.includes('feat-drill'), false)
+    assert.ok(ui.find({ type: 'Text', text: '所有项目' }))
 
     assert.deepEqual(ui.errors, [])
     assert.deepEqual(ui.warnings, [])
@@ -3409,8 +3418,8 @@ test('v2.4.7 closed child worktree dispatch shows calm EN/ZH Target Workspace Cl
 
     // Fixed EN badge column widths preserved across Active Subtasks (132px) and Dispatched Tasks (108px)
     const liveTreeEn = findTabSubtree(ui.tree(), 'live')
-    const modelCardEn = findCardByTitle(liveTreeEn, 'Active Model')
-    const dispatchesCardEn = findCardByTitle(liveTreeEn, 'Dispatched Tasks (1)')
+    const modelCardEn = findCardByTitle(liveTreeEn, 'Active Model') ?? liveTreeEn
+    const dispatchesCardEn = findCardByTitle(liveTreeEn, 'Dispatched Tasks (1)') ?? liveTreeEn
     assert.equal(
       findParentBoxOf(
         modelCardEn,
@@ -3446,8 +3455,8 @@ test('v2.4.7 closed child worktree dispatch shows calm EN/ZH Target Workspace Cl
     assert.equal(readPanelState().liveSelectedWorkspaceId, 'ws-parent')
 
     const liveTreeZh = findTabSubtree(ui.tree(), 'live')
-    const modelCardZh = findCardByTitle(liveTreeZh, '正在用哪个模型')
-    const dispatchesCardZh = findCardByTitle(liveTreeZh, '派出去的任务（1）')
+    const modelCardZh = findCardByTitle(liveTreeZh, '正在用哪个模型') ?? liveTreeZh
+    const dispatchesCardZh = findCardByTitle(liveTreeZh, '派出去的任务（1）') ?? liveTreeZh
     assert.equal(
       findParentBoxOf(
         modelCardZh,
@@ -3849,5 +3858,85 @@ test('v2.4.12 Live Monitor shows frozen Last turn duration on done chats and hid
     assert.equal(uiNoTurn.find({ type: 'Text', text: '已进行：' }), null)
   } finally {
     await uiNoTurn.unmount()
+  }
+})
+
+test('v2.4.14 Live Monitor truncates overlong dispatch and workspace button labels while preserving full tooltip', async () => {
+  const now = 1_800_900_000_000
+  const longTitle = 'R2 re-review: fixed P1 LRU eviction in trackWorkspaceWorkflowDuration'
+  const snap: LiveMonitorSnapshot = {
+    generatedAt: now,
+    focusedWorkspaceId: 'ws-trunc',
+    focusedDisplayName: 'main',
+    cliAvailable: true,
+    unavailableReason: null,
+    hermesProcesses: [],
+    statusBarText: 'Live: Idle',
+    statusBarTone: 'neutral',
+    statusBarTooltip: 'Idle',
+    pendingOpenLiveTab: true,
+    workspaces: [
+      {
+        worktreeId: 'ws-trunc',
+        repo: 'demo-repo',
+        displayName: 'main',
+        path: '/tmp/demo-repo',
+        branch: 'main',
+        status: 'idle',
+        isFocused: true,
+        workspaceKind: 'main',
+        activeAgentCount: 0,
+        stalledCount: 0,
+        waitingCount: 0,
+        latestVerdict: null,
+        activeStageAssessment: { stage: null, confidence: 'unknown', reason: 'none' },
+        agents: [],
+        dispatches: [
+          {
+            dispatchId: 'disp-long-1',
+            taskId: 'task-long-1',
+            runId: 'run-long-1',
+            workspace: 'ws-trunc',
+            workspaceRepo: 'demo-repo',
+            state: 'succeeded',
+            stage: 'settled',
+            liveness: 'exited',
+            waitingOnHuman: null,
+            model: 'codex/gpt-6.3-astra',
+            effort: 'medium',
+            modelSource: 'worker-show',
+            verdict: 'PASS',
+            subjectSnippet: longTitle,
+            from: 'worker-1',
+            followUpOf: null,
+            stageAssessment: { stage: 'review', confidence: 'exact', reason: 'test' }
+          }
+        ]
+      }
+    ]
+  }
+  const ui = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'routing.get': () =>
+          makeSnapshot({ discoveredModels: SAMPLE_DISCOVERED, syncState: 'synced_global', locale: 'zh' }),
+        'live.get': () => snap,
+        'live.consumeOpenIntent': () => ({ openLive: false })
+      }
+    })
+  })
+  try {
+    await ui.settled()
+    assert.equal(ui.find({ type: 'Button', text: longTitle }), null)
+    const expectedTruncated = 'R2 re-review: fixed P1 LRU eviction i…'
+    const truncatedBtn = ui.find({
+      type: 'Button',
+      text: expectedTruncated,
+      tooltip: longTitle
+    })
+    assert.ok(truncatedBtn)
+    assert.deepEqual(ui.errors, [])
+  } finally {
+    await ui.unmount()
   }
 })

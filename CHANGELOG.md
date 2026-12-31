@@ -4,6 +4,56 @@ All notable changes to **Multi-Model Dynamic Router (`novarave.model-router`)** 
 
 ---
 
+## [2.5.0] - 2027-01-01
+
+### Token Usage & Official API Cost Analytics Tab / 新增「用量」Token 与官方 API 计价统计页
+- **New `Usage` Tab Between `Status` and `Guide` (`src/panel.tsx`, `src/panel/view-usage.tsx`, `src/panel/state.ts`, `src/panel/actions-helpers.ts`)**:
+  - Added time-range filters (`1D` / `3D` / `7D` / `1M` / `1Y`, ZH: `1天` / `3天` / `1周` / `1月` / `1年`).
+  - Displays overall estimated official API cost (USD), total tokens, cache read/write breakdown, cache hit rate, per-model breakdown (token share %, unit price, cost), and per-project multi-model breakdown (each project's total tokens, total cost, and every model's token share bar/percentage and cost).
+  - Follows the theme-adaptive open-canvas timeline aesthetic (zero hardcoded colors, auto light/dark switching).
+  - 在「状态」和「记忆/规则」之间新增 **「用量」** 标签页，支持 **1天 / 3天 / 1周 / 1月 / 1年** 五档统计范围。
+  - 展示整体估算总花费（美元）、总 Token、缓存读取/写入与命中率、按模型汇总及**按项目多模型占比与计价明细**（项目总花费 + 每个模型的 Token 量、占比条/百分比、官方单价与分项费用）。
+- **Strictly Read-Only Multi-Agent Usage Collector & Official Pricing (`src/usage/types.ts`, `src/usage/pricing.ts`, `src/usage/collector.ts`, `src/protocol.ts`, `src/worker/handlers.ts`)**:
+  - Reads local token/cache metrics (retaining only timestamps, project names, model IDs, and numeric counts; zero prompts, replies, emails, or API keys stored or transmitted) with `mtimeMs`/`size` and SQLite `-wal` fingerprint caching across **Antigravity**, **Codex**, **OpenCode (`opencode.db` `session_message` / `session_v2`)**, **Grok (`usage.json` per-turn)**, and **Claude Code (deduplicated by `requestId:message.id`)**.
+  - Normalizes all adapters to canonical uncached `inputTokens` so cached read/write tokens are never double-counted; maps child worktrees under `~/.orca/workspaces/<repo>/...` into `<repo>`.
+  - Official public API list pricing (USD / 1M tokens) covering Claude, GPT/o-series, Gemini, DeepSeek, Qwen, GLM, Kimi, MiniMax, Grok, Mistral, Doubao, and Nova; private/local/unknown models are honestly marked unpriced and excluded from dollar totals.
+  - 新增严格只读、零 PII 的本地多渠道用量采集器（Antigravity / Codex / OpenCode / Grok / Claude Code），按 `mtimeMs`/`size` 缓存加速切换，统一未缓存输入口径杜绝缓存重复计费，并内置主流厂商官方公开 API 计价表（未定价/本地模型明确标记且不乱估）。
+
+---
+
+## [2.4.16] - 2026-12-29
+
+### Live Monitor Open-Canvas Timeline Refinement / 实时监控去嵌套卡片边框（通透时间线）
+- **Open-Canvas Timeline Sections (`src/panel/view-live.tsx`)**:
+  - Removed the heavy outer `<Card>` borders from **Active Model**, **Dispatched Tasks**, and **All Projects**, rendering them directly on the panel canvas separated by clean `<Separator />` hairlines.
+  - Cuts stacked box clutter in half while keeping the focused Project Summary and Chat cards clearly anchored and preserving 100% theme-adaptive light/dark styling.
+  - 移除「正在用哪个模型」「派出去的任务」「所有项目」外层厚重 `<Card>` 边框，改为直接铺在面板底色上的通透时间线分区 + 极细 `<Separator />` 分隔线，大幅减少框套框压迫感，全程随 Orca 明暗主题自动切换。
+
+---
+
+## [2.4.15] - 2026-12-29
+
+### Live Monitor Minimal Timeline UI Polish (Theme-Adaptive) / 实时监控极简时间线界面优化（随系统黑白切换）
+- **Borderless Timeline Layout (`src/panel/view-live.tsx`)**:
+  - Switched non-selected project, active subtask, and dispatched task list rows from `outline` to `ghost` buttons (eliminating stacked nested rounded borders while preserving selected-row `solid` highlight and full `tooltip`s).
+  - Added theme-adaptive timeline dot markers (`●` / `○` / `◐` / `×`) beside active subtasks and dispatched tasks using only Orca semantic tones (`accent`, `neutral`, `warning`, `danger`) so the panel adapts cleanly to both light and dark Orca themes.
+  - Promoted the project total/elapsed duration readout in the summary card to `sm` / `semibold` for clear visual hierarchy.
+  - 将「所有项目」「子任务正在调用」「派出去的任务」中的非选中行按钮从 `outline` 改为 `ghost`，大幅减少框套框视觉噪音；选中项保留 `solid` 高亮与完整 `tooltip`。
+  - 在任务行左侧加入随 Orca 明暗主题自动适配的极简时间线圆点（`●` / `○` / `◐` / `×`），全程使用 Orca 原生语义色（无写死颜色），并突出显示项目概览卡片中的总用时 / 已用时。
+
+---
+
+## [2.4.14] - 2026-12-29
+
+### Live Monitor Long Title Truncation Fix / 实时监控超长任务与项目标题截断防遮挡
+- **Visual-Width Truncation with Full Tooltip (`src/panel/view-live.tsx`)**:
+  - Added `truncateByVisualWidth()` (counting CJK/fullwidth characters as 2 units, ASCII as 1 unit) and applied it to Dispatched Tasks (`MAX_DISPATCH_ROW_TITLE_WIDTH = 38`), Active Subtasks (`38`), and All Projects workspace rows (`MAX_WORKSPACE_ROW_TITLE_WIDTH = 36`).
+  - Prevents long dispatch or workspace names from overflowing across the right-hand status badge (`Completed` / `已完成`, `Blocked` / `被打回`) while preserving the full untruncated title in `tooltip`.
+  - 新增按中英文视觉宽度截断函数 `truncateByVisualWidth()`（中文按 2 宽、英文按 1 宽计算），统一应用于「派出去的任务」「子任务正在调用」及「所有项目」列表按钮文本（分别限制为 38 / 38 / 36 视觉宽度）。
+  - 彻底解决超长任务名/项目名横向溢出压住右侧状态徽章的问题，悬浮 `tooltip` 仍完整保留原始标题。
+
+---
+
 ## [2.4.13] - 2026-12-29
 
 ### Continuous Project Workflow Duration Across Multi-Phase Handoffs / 项目跨阶段连续总用时追踪

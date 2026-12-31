@@ -5,6 +5,7 @@ import type {
   LiveMonitorSnapshot
 } from './live/types'
 import type { RouterSnapshot, RoutingConfig, StageConfig, StageId, UiLocale } from './types'
+import type { UsageRangeId, UsageSnapshot } from './usage/types'
 
 export {}
 
@@ -93,6 +94,11 @@ declare module 'orca' {
     'live.focusTarget': {
       input: LiveFocusTargetInput
       output: LiveFocusTargetResult
+    }
+    /** Read-only local token usage & official API cost analytics across projects and models. */
+    'usage.get': {
+      input: { range?: UsageRangeId; forceRefresh?: boolean } | null | undefined
+      output: UsageSnapshot
     }
   }
 

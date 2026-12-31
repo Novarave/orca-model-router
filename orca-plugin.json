@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "model-router",
   "name": "Multi-Model Dynamic Router",
-  "version": "2.4.13",
+  "version": "2.5.0",
   "description": "Orchestrate Plan, Build, Review, and Ops across multiple AI models in Orca. Track quotas across Antigravity, Codex, OpenCode, and Hermes with automatic failover (stage-dispatch.py, opt-in --auto-approve), cross-family review checks, and dispatch simulation. Includes a Live Monitor with run and task duration tracking, click-to-jump navigation, atomic global rule sync, and a bilingual EN/ZH UI.",
   "author": {
     "name": "Novarave",

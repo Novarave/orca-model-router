@@ -457,7 +457,7 @@ test('v2.3.3 collector + custom-provider ps leaf matching + view-live rendering'
   })
   try {
     await view.settled()
-    assert.ok(view.find({ type: 'Card', label: 'Active Model' }))
+    assert.ok(view.find({ type: 'Text', text: 'Active Model' }))
     assert.ok(view.find({ text: 'Model: hermes/provider-b/deepseek-v4-flash' }))
     assert.ok(view.find({ text: 'Stage: 4. Ops & Deploy' }))
 

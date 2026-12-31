@@ -21,6 +21,7 @@ import {
 } from './panel/state'
 import { renderLiveTab } from './panel/view-live'
 import { renderMemoryTab, renderStatusTab } from './panel/view-secondary'
+import { renderUsageTab } from './panel/view-usage'
 import {
   renderCorruptRecoveryCallout,
   renderLoadingFallback,
@@ -121,6 +122,15 @@ export default function Panel() {
         </Tab>
         <Tab value="status" label={pickText(locale, 'Status', '状态')} icon="activity">
           {renderStatusTab(shared)}
+        </Tab>
+        <Tab value="usage" label={pickText(locale, 'Usage', '用量')} icon="bar-chart-3">
+          {renderUsageTab({
+            snapshot: s.usageSnapshot,
+            range: s.usageRange,
+            loading: s.usageLoading,
+            error: s.usageError,
+            locale
+          })}
         </Tab>
         <Tab value="memory" label={pickText(locale, 'Guide', '规则')} icon="book">
           {renderMemoryTab({

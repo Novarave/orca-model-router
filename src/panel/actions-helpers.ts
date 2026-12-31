@@ -8,6 +8,7 @@ import type {
   LiveWorkspaceView
 } from '../live/types'
 import type { RoutingSaveInput } from '../protocol'
+import type { UsageRangeId } from '../usage/types'
 import {
   ALLOWED_STRATEGIES_BY_STAGE,
   BUILTIN_MODEL_OPTIONS,
@@ -98,6 +99,10 @@ import {
   simulatorRiskAtom,
   simulatorStageAtom,
   snapshotAtom,
+  usageErrorAtom,
+  usageLoadingAtom,
+  usageRangeAtom,
+  usageSnapshotAtom,
   type FeedbackNotice,
   type LiveScope,
   type QueuedLiveLoadOptions
@@ -1009,8 +1014,52 @@ export function handleLiveUnpinChat(): void {
   set(liveSelectedPaneKeyAtom, autoPicked?.paneKey ?? null)
 }
 
+let usageRequestSeq = 0
+
+export async function loadUsageSnapshot(opts: {
+  range?: UsageRangeId
+  forceRefresh?: boolean
+} = {}): Promise<void> {
+  const signal = getActiveSignal()
+  const range = opts.range ?? read(usageRangeAtom)
+  const reqSeq = ++usageRequestSeq
+  set(usageLoadingAtom, true)
+  set(usageErrorAtom, null)
+  try {
+    const snap = await plugin.request('usage.get', {
+      range,
+      forceRefresh: opts.forceRefresh === true
+    })
+    if (!isCurrentMount(signal) || reqSeq !== usageRequestSeq) return
+    set(usageSnapshotAtom, snap)
+  } catch (err) {
+    if (!isCurrentMount(signal) || reqSeq !== usageRequestSeq) return
+    if (read(usageSnapshotAtom)?.range !== range) {
+      set(usageSnapshotAtom, null)
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error')
+    set(usageErrorAtom, msg)
+  } finally {
+    if (isCurrentMount(signal) && reqSeq === usageRequestSeq) {
+      set(usageLoadingAtom, false)
+    }
+  }
+}
+
+export function handleUsageRangeChange(nextRange: UsageRangeId): void {
+  if (read(usageRangeAtom) === nextRange && read(usageSnapshotAtom) !== null) return
+  set(usageRangeAtom, nextRange)
+  void loadUsageSnapshot({ range: nextRange, forceRefresh: false })
+}
+
 export function handleTabChange(nextTab: string): void {
-  if (nextTab !== 'stages' && nextTab !== 'live' && nextTab !== 'status' && nextTab !== 'memory') {
+  if (
+    nextTab !== 'stages' &&
+    nextTab !== 'live' &&
+    nextTab !== 'status' &&
+    nextTab !== 'usage' &&
+    nextTab !== 'memory'
+  ) {
     return
   }
   if (read(activeTabAtom) !== nextTab) {
@@ -1020,6 +1069,8 @@ export function handleTabChange(nextTab: string): void {
     clearTransientNotices()
     if (nextTab === 'live') {
       void loadLiveSnapshot({ forceRefresh: false })
+    } else if (nextTab === 'usage') {
+      void loadUsageSnapshot({ forceRefresh: false })
     }
   }
 }

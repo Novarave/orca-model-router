@@ -32,6 +32,8 @@ import {
   type RoutingConfig,
   type UiLocale
 } from '../types'
+import { collectUsageSnapshot } from '../usage/collector'
+import { USAGE_RANGE_ORDER, type UsageRangeId } from '../usage/types'
 import {
   CONFLICT_CREATED_ERROR_MSG,
   CONFLICT_ERROR_MSG,
@@ -889,6 +891,19 @@ export function registerWorkerHandlers(
           })
         ]
       : []),
+
+    // 8. Read-only local token usage & official API cost analytics
+    orca.panels.handle('usage.get', async (input) => {
+      assertActiveEpoch(epoch)
+      const rawRange = typeof input?.range === 'string' ? input.range : '7d'
+      const range: UsageRangeId = USAGE_RANGE_ORDER.includes(rawRange as UsageRangeId)
+        ? (rawRange as UsageRangeId)
+        : '7d'
+      return collectUsageSnapshot({
+        range,
+        forceRefresh: input?.forceRefresh === true
+      })
+    }),
 
     // Command 1: Open sidebar panel
     orca.commands.register('model-router.openPanel', async () => {

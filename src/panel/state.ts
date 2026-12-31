@@ -2,6 +2,7 @@
 // Strictly imports only 'orca', '../types', and pure '../live/types' (zero node:* or storage-sync imports).
 import { atom, derived, read, set, update, type IconName, type Tone } from 'orca'
 import type { LiveAgentSession, LiveMonitorSnapshot, LiveWorkspaceView } from '../live/types'
+import type { UsageRangeId, UsageSnapshot } from '../usage/types'
 import {
   DEFAULT_LOCALE,
   cloneStages,
@@ -18,7 +19,7 @@ import {
   type UiLocale
 } from '../types'
 
-export type TabValue = 'stages' | 'live' | 'status' | 'memory'
+export type TabValue = 'stages' | 'live' | 'status' | 'usage' | 'memory'
 export type LiveScope = 'current' | 'all'
 
 export type QueuedLiveLoadOptions = {
@@ -141,6 +142,10 @@ export const liveFocusNoticeAtom = atom<string | null>(null)
 export const liveExplicitAgentSelectionAtom = atom<{ workspaceId: string; paneKey: string } | null>(
   null
 )
+export const usageSnapshotAtom = atom<UsageSnapshot | null>(null)
+export const usageRangeAtom = atom<UsageRangeId>('7d')
+export const usageLoadingAtom = atom(false)
+export const usageErrorAtom = atom<string | null>(null)
 
 export function getActiveLocale(): UiLocale {
   return read(draftAtom)?.locale ?? read(snapshotAtom)?.config.locale ?? DEFAULT_LOCALE
@@ -258,7 +263,11 @@ export function readPanelState() {
     liveLoading: read(liveLoadingAtom),
     liveError: read(liveErrorAtom),
     liveFocusNotice: read(liveFocusNoticeAtom),
-    liveExplicitAgentSelection: read(liveExplicitAgentSelectionAtom)
+    liveExplicitAgentSelection: read(liveExplicitAgentSelectionAtom),
+    usageSnapshot: read(usageSnapshotAtom),
+    usageRange: read(usageRangeAtom),
+    usageLoading: read(usageLoadingAtom),
+    usageError: read(usageErrorAtom)
   }
 }
 
@@ -305,6 +314,10 @@ export function resetPanelState(signal: AbortSignal): void {
   set(liveErrorAtom, null)
   set(liveFocusNoticeAtom, null)
   set(liveExplicitAgentSelectionAtom, null)
+  set(usageSnapshotAtom, null)
+  set(usageRangeAtom, '7d')
+  set(usageLoadingAtom, false)
+  set(usageErrorAtom, null)
 }
 
 export function resolveVisibleWorkspaceAgents(
